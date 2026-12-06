@@ -86,6 +86,11 @@ public final class BudPlannerT0 {
 
   static final java.util.Random _rng = new java.util.Random(12345L);
 
+  /** Reseed the planner stream at the start of a run; a static stream otherwise continues across runs in one JVM. */
+  public static void resetRandom(long seed) {
+    _rng.setSeed(seed);
+  }
+
   // ----------------------- Small data containers ----------------------------
   static final class BudStats {
     int nBuds;
@@ -650,11 +655,7 @@ public final class BudPlannerT0 {
     Internode ch = first((* itn (-->)+ j:Internode *));
     if (ch != null) return true;
     // Compatibility fallback: some paths maintain child internodes in ID lists.
-    try {
-      return (itn.getChildInternodeCount() > 0);
-    } catch (Throwable t) {
-      return false;
-    }
+    return itn.hasLiveChildInternode();
   }
 
   static boolean isTrueTerminalInternode(Internode itn){

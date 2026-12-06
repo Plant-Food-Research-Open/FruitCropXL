@@ -125,6 +125,355 @@ public module VirtualFruit extends FruitService {
 	// Preserve compatibility with serialized GroIMP graphs in project storage.
 	private static final long serialVersionUID = 7760587866344920309L;
 
+	// Every candidate starts from the same accepted native state. Only update()
+	// installs a candidate; solver trials never advance the live JFruit2 launcher.
+	private transient byte[] nativeHourStart;
+	private transient JLaunch nativeAcceptedLaunch;
+	private transient int nativePreparedStep = Integer.MIN_VALUE;
+	private transient int nativeCommittedStep = Integer.MIN_VALUE;
+	private transient int nativeNowMin;
+	private transient double[] nativeForcing;
+	private transient double nativeCandidateSugar = Double.NaN;
+	private transient JFruit2CarbonAudit.Trial nativeCandidate;
+	private transient JFruit2CarbonAudit.Audit nativeCandidateAudit;
+	private transient JFruit2CarbonAudit.Audit nativeAcceptedAudit;
+
+	// Opt-in common-pool fruit exchange context (commonPoolFruitExchangeMode =
+	// laggedPredictor). It is owned by one plant-hour solve and honoured only
+	// for its own step, so CTRAM, imposed-sugar and exact callers never inherit
+	// it. 0 = native integration, 1 = previous-hour predictor, 2 = retained
+	// measured exchange of the current native candidate.
+	private transient int commonPoolExchangeMode;
+	private transient int commonPoolExchangeStep = Integer.MIN_VALUE;
+	/** Effective start-frame native input of the prepared hour (mol L-1); NaN before priming. */
+	private transient double nativeHourStartCpmMolPerL = Double.NaN;
+	// Predictor reference: signed components of the immediately preceding
+	// committed native hour (mg C h-1 per fruit) and its hourly forcing estimate
+	// (mol L-1). Tied to the accepted launcher identity; never copied between fruits.
+	private transient int predictorReferenceStep = Integer.MIN_VALUE;
+	private transient JLaunch predictorReferenceLaunch;
+	private transient double predictorReferenceActive, predictorReferenceMassFlow,
+		predictorReferencePassive, predictorReferenceForcingMolPerL;
+	private transient boolean predictorReferenceInward;
+
+	/** Effective capped native sugar input (mol L-1) supplied by a pool sugar mass fraction. */
+	public static double effectiveNativeInputMolPerL(double sugar) {
+		return Math.min(0.69,convertSugarToMol(sugar));
+	}
+
+	/** Active supported native fruit that the common-pool residual evaluates. */
+	public boolean isCommonPoolNativeFruit() {
+		return hasNativeCarbonContract() && calcCarbonAllocation && !fruitServicePending;
+	}
+
+	/** Only the immediately preceding committed hour of this same native
+	 * backend is a trustworthy predictor reference. */
+	public boolean hasCommonPoolPredictorHistory() {
+		return isCommonPoolNativeFruit() && nativeAcceptedLaunch!=null
+			&& predictorReferenceLaunch==nativeAcceptedLaunch
+			&& predictorReferenceStep==step-1 && nativeCommittedStep==step-1
+			&& isFiniteVF(predictorReferenceActive) && isFiniteVF(predictorReferenceMassFlow)
+			&& isFiniteVF(predictorReferencePassive) && predictorReferenceForcingMolPerL>0.0
+			&& isFiniteVF(predictorReferenceForcingMolPerL);
+	}
+
+	/** Exploratory trials use the predictor; no native integration, no candidate change. */
+	public void beginCommonPoolPredictor() {
+		if(!hasCommonPoolPredictorHistory())
+			throw new IllegalStateException("VirtualFruit has no previous-hour predictor reference");
+		prepareNativeCarbonHour();
+		commonPoolExchangeMode=1; commonPoolExchangeStep=step;
+	}
+
+	/** One native integration from the frozen hour start at this pool sugar.
+	 * Its measured signed exchange is then held fixed for residual callbacks. */
+	public double integrateCommonPoolNativeTrial(double sugar) {
+		commonPoolExchangeMode=0;
+		double rate=nativeImportAtSugar(sugar);
+		commonPoolExchangeMode=2; commonPoolExchangeStep=step;
+		return rate;
+	}
+
+	/** Discard provisional work so an exact solve starts from a clean trial context. */
+	public void clearCommonPoolExchange() {
+		commonPoolExchangeMode=0; commonPoolExchangeStep=Integer.MIN_VALUE;
+		if(nativePreparedStep==step && nativeCommittedStep!=step) {
+			nativeCandidate=null; nativeCandidateAudit=null; nativeCandidateSugar=Double.NaN;
+		}
+	}
+
+	public int activeCommonPoolExchangeMode() {
+		return commonPoolExchangeStep==step ? commonPoolExchangeMode : 0;
+	}
+
+	/** Retained current-hour native candidate; null until one was integrated. */
+	public JFruit2CarbonAudit.Audit retainedCarbonCandidateAudit() {
+		return nativePreparedStep==step ? nativeCandidateAudit : null;
+	}
+
+	/** Effective native input (mol L-1) the retained candidate was integrated with. */
+	public double retainedCandidateInputMolPerL() {
+		return nativePreparedStep==step && nativeCandidate!=null
+			? effectiveNativeInputMolPerL(nativeCandidateSugar) : Double.NaN;
+	}
+
+	/** Predicted signed {active, direct mass flow, passive} import, mg C h-1 per fruit.
+	 * Invalid native forcing stays a domain rejection, never a zero exchange. */
+	public double[] predictedCommonPoolComponents(double sugar) {
+		if(!isFiniteVF(sugar) || sugar<0.0) throw new IllegalArgumentException("Invalid native fruit sugar candidate");
+		double end=effectiveNativeInputMolPerL(sugar);
+		if(!(end>0.0)) throw new JFruit2CarbonAudit.NativeFruitDomainException(
+			sugar,new ArithmeticException("Native fruit requires positive phloem molarity"));
+		ParametersFactory parameters=nativeBackend().getParamFct();
+		int method=parameters.getGrowthParam().getOdeMethod();
+		// The first native frame of a fruit is primed with the trial itself.
+		double start=isFiniteVF(nativeHourStartCpmMolPerL) ? nativeHourStartCpmMolPerL : end;
+		double xTrial=JFruit2CarbonAudit.nativeSugarScale(
+			JFruit2CarbonAudit.hourlyForcing(start,end,method),parameters);
+		double xReference=JFruit2CarbonAudit.nativeSugarScale(predictorReferenceForcingMolPerL,parameters);
+		// Without a pedicel Growth uses cV=cP; uaFunc 1-3 share cV/(Km+cV).
+		boolean inlet=!parameters.getGrowthParam().getPedicel();
+		int kinetics=parameters.getGrowthParam().getUaFunc();
+		double[] result=new double[3];
+		result[0]=JFruit2CarbonAudit.predictedActive(predictorReferenceActive,xReference,xTrial,
+			parameters.getGrowthParam().getKm(),inlet && kinetics>=1 && kinetics<=3);
+		result[1]=JFruit2CarbonAudit.predictedMassFlow(predictorReferenceMassFlow,xReference,xTrial,
+			predictorReferenceInward,inlet);
+		result[2]=predictorReferencePassive; // v1: signed persistence
+		return result;
+	}
+
+	/** Native-contract import for the common-pool residual, mg C h-1 per fruit. */
+	private double commonPoolNativeImport(double sugar) {
+		int mode=activeCommonPoolExchangeMode();
+		if(mode==1) {
+			if(!hasCommonPoolPredictorHistory())
+				throw new IllegalStateException("Predictor context lost its previous-hour reference");
+			double[] parts=predictedCommonPoolComponents(sugar);
+			JFruit2CarbonAudit.Counters.predictorEvaluations++;
+			return parts[0]+parts[1]+parts[2];
+		}
+		if(mode==2) {
+			if(nativeCandidateAudit==null || nativePreparedStep!=step)
+				throw new IllegalStateException("Fixed fruit exchange has no retained native candidate");
+			JFruit2CarbonAudit.Counters.fixedFluxEvaluations++;
+			return nativeCandidateAudit.importMgC/nativeCandidateAudit.durationHours;
+		}
+		return nativeImportAtSugar(sugar);
+	}
+
+	/** Supported native integration includes legacy and dry-mass-preserving flower transfer.
+	 * Flower transfer keeps native composition; its carbon difference is a prescribed boundary. */
+	public boolean hasNativeCarbonContract() {
+		return jLaunch != null && calcCarbonAllocation && !inputVesselConditions && "apple".equals(species)
+			&& !"TempLimited".equals(organGrowthMethod)
+			&& ("legacy".equals(fruitInitializationMode) || "fromFlower".equals(fruitInitializationMode))
+			&& JFruit2CarbonAudit.supports(jLaunch.getParamFct());
+	}
+
+	private JLaunch nativeBackend() { return nativeAcceptedLaunch!=null ? nativeAcceptedLaunch : jLaunch; }
+
+	@Override
+	public double[] getRawValues() {
+		return nativeAcceptedLaunch!=null ? nativeAcceptedLaunch.getValues() : super.getRawValues();
+	}
+
+	@Override
+	public ParametersFactory getParamFct() {
+		return nativeAcceptedLaunch!=null ? nativeAcceptedLaunch.getParamFct() : super.getParamFct();
+	}
+
+	/** Selected trial components for diagnostics; never commits a native step. */
+	public JFruit2CarbonAudit.Audit candidateCarbonAuditAtSugar(double sugar) {
+		if(!hasNativeCarbonContract() || fruitServicePending) return null;
+		nativeImportAtSugar(sugar);
+		return nativeCandidateAudit;
+	}
+
+	public JFruit2CarbonAudit.Audit currentHourCarbonAudit() { return nativeAcceptedAudit; }
+	public int currentHourCarbonAuditStep() { return nativeCommittedStep; }
+
+	/** Must run at fresh construction, before native input is primed. */
+	private void installNativeCarbonContract() {
+		nativeHourStart=null; nativeAcceptedLaunch=null; nativeCandidate=null; nativeCandidateAudit=null;
+		nativeAcceptedAudit=null; nativePreparedStep=nativeCommittedStep=Integer.MIN_VALUE;
+		// A (re)initialized backend has no previous accepted hour to predict from.
+		commonPoolExchangeMode=0; commonPoolExchangeStep=predictorReferenceStep=Integer.MIN_VALUE;
+		predictorReferenceLaunch=null; nativeHourStartCpmMolPerL=Double.NaN;
+		if (!hasNativeCarbonContract()) return;
+		if(berryNumPerBunch!=1)
+			throw new IllegalStateException("Exact VirtualFruit carbon currently requires one fruit per service node");
+		if (!JFruit2CarbonAudit.read(jLaunch).supported)
+			JFruit2CarbonAudit.installFreshModel(jLaunch,input,jLaunch.getParamFct());
+		active=jLaunch.getParamFct().getJfruit2Param().getActive();
+		initOutputHeaders();
+		double[] values=((Growth)jLaunch.getFms().get(0)).getOutput();
+		ObjectNode initial=new ObjectMapper().createObjectNode();
+		for(int i=0;i<outputHeader.size();i++) initial.put((String)outputHeader.get(i),values[i]);
+		syncOutputs(initial);
+		carbon_total=JFruit2CarbonAudit.read(jLaunch).physicalStockMgC;
+		maintenanceDM=0.0; growthCost=0.0;
+	}
+
+	private void prepareNativeCarbonHour() {
+		if(nativeHourStart!=null && nativePreparedStep==step) return;
+		if(nativeCommittedStep==step) throw new IllegalStateException("VirtualFruit hour already committed");
+		JFruit2CarbonAudit.Audit current=JFruit2CarbonAudit.read(nativeBackend());
+		if(!current.supported) throw new IllegalStateException("Native fruit state lacks fresh carbon instrumentation");
+		if(Math.abs(carbon_total-current.physicalStockMgC)>1e-8)
+			throw new IllegalStateException("VirtualFruit wrapper/native starting carbon mismatch");
+		if(berryNumPerBunch!=1)
+			throw new IllegalStateException("Exact VirtualFruit carbon currently requires one fruit per service node");
+		nativeNowMin=ageMin;
+		if(DELTA!=60 || DT!=1.0f/24.0f)
+			throw new IllegalStateException("Native carbon contract requires the existing one-hour cadence");
+		if(input.isValid() && input.getAgeM()!=nativeNowMin-DELTA)
+			throw new IllegalStateException("VirtualFruit native and organ clocks are not consecutive");
+		if(!input.isValid() && nativeNowMin<DELTA)
+			throw new IllegalStateException("VirtualFruit initial hour needs a nonnegative previous frame");
+		nativeHourStart=JFruit2CarbonAudit.freeze(nativeBackend(),input);
+		// Actual start frame of this hour: the native input row (mol cm-3 -> mol L-1).
+		nativeHourStartCpmMolPerL=input.isValid() ? input.getData(3)*1000.0 : Double.NaN;
+		commonPoolExchangeMode=0; commonPoolExchangeStep=Integer.MIN_VALUE;
+		nativeForcing=new double[5];
+		double temperature=(Ta>200.0) ? Ta-273.15 : Ta;
+		if(!isFiniteVF(temperature)) temperature=20.0;
+		nativeForcing[0]=temperature+273.15;
+		int humidity=(int)Math.max(0,Math.min(100,(int)(rh*100.0)));
+		nativeForcing[1]=humidity>1 ? humidity/100.0 : humidity;
+		double psi=inputWaterPotential*10.0;
+		if(parentID>0) {
+			Organ parent=getParent();
+			if(parent instanceof GrowingOrgan && ((GrowingOrgan)parent).waterPotential<=0.0)
+				psi=((GrowingOrgan)parent).waterPotential*10.0;
+		}
+		if(!isFiniteVF(psi)) psi=-8.0;
+		nativeForcing[2]=Math.max(-25.0,psi);
+		double localRo=Math.max(roMin,(roMax-roMin)/(1.0+Math.exp(kro*(Math.floor(ageD)-coefRo)))+roMin);
+		nativeForcing[4]=isFiniteVF(localRo) ? localRo : roMin;
+		nativePreparedStep=step; nativeCandidate=null; nativeCandidateAudit=null;
+		nativeCandidateSugar=Double.NaN;
+	}
+
+	/** Actual integrated signed import, in mg C per model hour. */
+	private double nativeImportAtSugar(double sugar) {
+		prepareNativeCarbonHour();
+		if(nativeCandidate!=null && Double.doubleToLongBits(sugar)==Double.doubleToLongBits(nativeCandidateSugar)) {
+			JFruit2CarbonAudit.Counters.identicalSugarReuses++;
+			return nativeCandidateAudit.importMgC/nativeCandidateAudit.durationHours;
+		}
+		if(!isFiniteVF(sugar) || sugar<0.0) throw new IllegalArgumentException("Invalid native fruit sugar candidate");
+		JFruit2CarbonAudit.Trial trial=JFruit2CarbonAudit.restoreTrial(nativeHourStart);
+		double[] values=(double[])nativeForcing.clone();
+		double candidateCpm=Math.min(0.69,convertSugarToMol(sugar));
+		if(!(candidateCpm>0.0)) throw new JFruit2CarbonAudit.NativeFruitDomainException(
+			sugar,new ArithmeticException("Native fruit requires positive phloem molarity"));
+		values[3]=candidateCpm/1000.0;
+		if(!trial.input.isValid()) trial.input.fromArray(nativeNowMin-DELTA,values);
+		trial.input.fromArray(nativeNowMin,values);
+		JFruit2CarbonAudit.Counters.nativeSteps++;
+		try { trial.launcher.step(); }
+		catch(ArithmeticException failure) {
+			throw new JFruit2CarbonAudit.NativeFruitDomainException(sugar,failure);
+		}
+		JFruit2CarbonAudit.Audit audit=JFruit2CarbonAudit.read(trial.launcher);
+		if(!audit.supported || !audit.completed || Math.abs(audit.durationHours-1.0)>1e-12)
+			throw new IllegalStateException("Incomplete native fruit hourly integration");
+		nativeCandidate=trial; nativeCandidateAudit=audit; nativeCandidateSugar=sugar;
+		return audit.importMgC/audit.durationHours;
+	}
+
+	@Override
+	void prepareActualCarbonExchange(double sugar) {
+		if(hasNativeCarbonContract() && calcCarbonAllocation && !fruitServicePending) {
+			prepareNativeCarbonHour();
+			// There is no sugar-independent native import potential. Preparation
+			// freezes the hour only; the network evaluates its own trial domain.
+			structureDM_PRI_PT=structureDM_SEC_PT=maintenanceDM_PT=reserveDM_PT=loading_PT=0.0;
+			return;
+		}
+		super.prepareActualCarbonExchange(sugar);
+	}
+
+	@Override
+	double actualNetDerivativePhi(double phi,double sugar) {
+		if(!hasNativeCarbonContract() || !calcCarbonAllocation || fruitServicePending)
+			return super.actualNetDerivativePhi(phi,sugar);
+		if(!(phi>0.0) || !(sugar>0.0)) return Double.NaN;
+		// Differentiate the actual integrated candidate; do not differentiate a
+		// lagged endpoint rate. Each side uses an independent hour-start clone.
+		double relative=1e-4;
+		double base=nativeImportAtSugar(sugar), low=Double.NaN, high=Double.NaN;
+		JFruit2CarbonAudit.NativeFruitDomainException domainFailure=null;
+		try {
+			try { low=nativeImportAtSugar(sugarFromCp(phi*(1.0-relative))); }
+			catch(JFruit2CarbonAudit.NativeFruitDomainException error) { domainFailure=error; }
+			try { high=nativeImportAtSugar(sugarFromCp(phi*(1.0+relative))); }
+			catch(JFruit2CarbonAudit.NativeFruitDomainException error) { domainFailure=error; }
+			if(isFiniteVF(low) && isFiniteVF(high)) return (high-low)/(2.0*phi*relative);
+			// At a native feasibility boundary use the physical one-sided slope.
+			if(isFiniteVF(high)) return (high-base)/(phi*relative);
+			if(isFiniteVF(low)) return (base-low)/(phi*relative);
+			throw domainFailure;
+		} finally { nativeImportAtSugar(sugar); }
+	}
+
+	@Override
+	void calcGrowthRespiration() {
+		if(hasNativeCarbonContract() && calcCarbonAllocation && !fruitServicePending) {
+			if(nativeCandidateAudit==null || nativePreparedStep!=step)
+				throw new IllegalStateException("Missing accepted native fruit exchange");
+			growthCost=nativeCandidateAudit.growthRespirationMgC;
+			return;
+		}
+		super.calcGrowthRespiration();
+	}
+
+	private void commitNativeCarbonHour() {
+		if(nativeCommittedStep==step) throw new IllegalStateException("Duplicate native fruit hour commit");
+		if(nativeCandidate==null || nativePreparedStep!=step)
+			throw new IllegalStateException("No accepted native fruit candidate to commit");
+		double rate=nativeCandidateAudit.importMgC/nativeCandidateAudit.durationHours;
+		if(Math.abs(unloading-rate)>Math.max(1e-10,32.0*Math.ulp(Math.abs(rate))))
+			throw new IllegalStateException("Accepted fruit transport differs from retained native candidate");
+		nativeAcceptedLaunch=nativeCandidate.launcher;
+		input=nativeCandidate.input;
+		instanceParametersFactory=nativeAcceptedLaunch.getParamFct();
+		lastPushedMin=nativeNowMin; isFirstUpdate=false; delayExecutionFlag=false;
+		lastInputCpmMolPerL=Math.min(0.69,convertSugarToMol(nativeCandidateSugar));
+		if(!(lastInputCpmMolPerL>0.0)) throw new IllegalStateException("Accepted native fruit has nonpositive phloem molarity");
+		lastInputCpmMolPerCm3=lastInputCpmMolPerL/1000.0;
+		lastVirtualFruitInputSugar=virtualFruitSugarFromCpm(lastInputCpmMolPerL);
+		T=nativeForcing[0]-273.15; H_a=(int)Math.round(nativeForcing[1]*100.0);
+		psi_x=nativeForcing[2]; Cpm=lastInputCpmMolPerL; ro=nativeForcing[4];
+		output=getJsonValues(); syncOutputs(output);
+		// Accepted native hour: its measured xylem + phloem uptake (g H2O h-1, one fruit per service).
+		publishAcceptedWaterExchange(waterUptake_xylem,waterUptake_phloem,1.0);
+		carbon_total=nativeCandidateAudit.physicalStockMgC;
+		maintenanceDM=nativeCandidateAudit.maintenanceMgC;
+		growthCost=nativeCandidateAudit.growthRespirationMgC;
+		carbonMobilizationCost=0.0;
+		unloading=rate; unloadingPerFruit=rate;
+		nativeAcceptedAudit=nativeCandidateAudit; nativeCommittedStep=step;
+		// Predictor reference for the next hour, from the fruit's own accepted
+		// forcing (its capped input endpoints), not from the final plant sugar.
+		// Audit amounts are mg C over durationHours; convert to a rate once.
+		double referenceStart=isFiniteVF(nativeHourStartCpmMolPerL)
+			? nativeHourStartCpmMolPerL : lastInputCpmMolPerL;
+		predictorReferenceForcingMolPerL=JFruit2CarbonAudit.hourlyForcing(referenceStart,
+			lastInputCpmMolPerL,nativeAcceptedLaunch.getParamFct().getGrowthParam().getOdeMethod());
+		predictorReferenceActive=nativeCandidateAudit.activeImportMgC/nativeCandidateAudit.durationHours;
+		predictorReferenceMassFlow=nativeCandidateAudit.directMassFlowMgC/nativeCandidateAudit.durationHours;
+		predictorReferencePassive=nativeCandidateAudit.passiveImportMgC/nativeCandidateAudit.durationHours;
+		predictorReferenceInward=nativeCandidateAudit.inwardPhloemFlowAllStages;
+		predictorReferenceStep=step; predictorReferenceLaunch=nativeAcceptedLaunch;
+		commonPoolExchangeMode=0; commonPoolExchangeStep=Integer.MIN_VALUE;
+		if(outputIndividualFruit) {
+			if(nodeID<=0 || outputFilePath==null) initOutputFilePath();
+			writeObjectNodeToCsv(output,outputFilePath,2);
+		}
+	}
+
 	@Override
 	void updateCarbonAllocation(double sugarConcentration) {
 		calcPTCTRAM(sugarConcentration);
@@ -254,6 +603,7 @@ public module VirtualFruit extends FruitService {
 		active = originalParametersFactory.getJfruit2Param().getActive();
 		
 		input = jLaunch.initInput(DELTA);
+		installNativeCarbonContract();
 		inputHeaders = input.getHeader();
 		
 		if(printFlag) {
@@ -330,6 +680,7 @@ public module VirtualFruit extends FruitService {
 		 // Check if parametersFactory is initialized before proceeding
 		
 		super(fruitParams, delta);
+		installNativeCarbonContract();
 		this.length = 2e-2;
 		
         //setOutputHeaders(this.active);
@@ -525,6 +876,7 @@ public module VirtualFruit extends FruitService {
 		jLaunch = new ExtendedJLaunch(instanceParametersFactory);
 		input = jLaunch.initInput(delta);
 		this.active = instanceParametersFactory.getJfruit2Param().getActive();
+		installNativeCarbonContract();
 	}
 
 	@Override
@@ -532,6 +884,30 @@ public module VirtualFruit extends FruitService {
 		FruitService.FruitInitState s = super.captureInitState();
 		populateSugar2InitStateFromParameters(s);
 		return s;
+	}
+
+	@Override
+	public FruitService.FruitInitState buildConfiguredInitState() {
+		FruitService.FruitInitState s = buildDefaultVirtualFruitInitStateFromConfig();
+		s.waterMass_mg = Math.max(0.0, FRUIT_FRESH_WEIGHT - FRUIT_DRY_WEIGHT);
+		return s;
+	}
+
+	/**
+	 * Initialization boundary (flower transfer or prescribed input): synchronize
+	 * FruitService fields and the instance JFruit2 factory/backend, clear stale
+	 * demand references, and express carbon in the VirtualFruit convention (mg C).
+	 */
+	@Override
+	public void applyFruitInitializationState(FruitService.FruitInitState s) {
+		applyInitState(s);
+		if (s == null || !s.valid) return;
+		lastPushedMin = Integer.MIN_VALUE;
+		resetCarbonAllocationOffState();
+		double seed = isFiniteVF(seedDryWeight) ? seedDryWeight : 0.0;
+		carbon_total = hasNativeCarbonContract()
+			? JFruit2CarbonAudit.read(jLaunch).physicalStockMgC
+			: serviceCarbonForDryMass(biomass + seed);
 	}
 
 	@Override
@@ -686,7 +1062,8 @@ public module VirtualFruit extends FruitService {
 		plantNumber = pb.plantNumber;
 		border = pb.border;
 		this.organType = "Fruit";
-		this.plantBaseID = pb.nodeID;
+		this.plantBaseID = pb.getId();
+		storeReproductiveInternodeOwner(N, pb.getId());
 		// Check if N is not null to prevent NullPointerException
 		if (N != null) {
 			this.ID = N.ID;
@@ -1110,9 +1487,9 @@ private static Double firstNum(JsonNode row, String[] keys) {
 			unloadingPerFruit = massFlowUnloadingReference;
 		}
 
-		// Populate realised fields at the accepted/reference state without mutating the frozen reference.
-		calcPTCTRAM(resolveVirtualFruitReferenceSugar());
-		calcUnloading(resolveVirtualFruitReferenceSugar());
+		// These references belong to the next allocation solve. Preserve the
+		// current hour's accepted transport rates through growth/accounting;
+		// preparing and unloading at the new endpoint would overwrite them.
 		
 	}
 	
@@ -1269,10 +1646,22 @@ private double resolveVirtualFruitReferenceSugar() {
 @Override
 void calcPTCTRAM(double sc)
 {
-	if (!calcCarbonAllocation) {
-		resetCarbonAllocationOffState();
+	if (!calcCarbonAllocation || fruitServicePending) {
+		// Pending fruit service: no physiological demand before its initialization event.
+		resetTransientCarbonAllocationOffState();
 		return;
 	}
+
+	if(hasNativeCarbonContract()) {
+		double rate=nativeImportAtSugar(sc);
+		structureDM_PRI_PT=Math.max(0.0,rate);
+		structureDM_SEC_PT=maintenanceDM_PT=reserveDM_PT=loading_PT=0.0;
+		return;
+	}
+
+	if((useCTRAM || passivePhytomerBirth) && ("fromFlower".equals(fruitInitializationMode)
+			|| "flower".equals(fruitInitSource)))
+		throw new IllegalStateException("Exact VirtualFruit carbon requires a supported native Growth+Sugar2 configuration");
 
 	double activeReference = sanitizeVirtualFruitDemand(activeUnloadingReference);
 	double referenceSugar = resolveVirtualFruitReferenceSugar();
@@ -1289,7 +1678,8 @@ void calcPTCTRAM(double sc)
 
 @Override
 double getDirectMassFlowCarbon(double sugarConcentration_phloem) {
-	if (!massFlowUnloadingReferenceInitialized) return 0.0;
+	if(hasNativeCarbonContract()) return 0.0;
+	if (!calcCarbonAllocation || fruitServicePending || !massFlowUnloadingReferenceInitialized) return 0.0;
 	return laggedVirtualFruitMassFlowCarbon(massFlowUnloadingReference,
 		sugarConcentration_phloem_pre, massFlowWaterFlowReference,
 		sugarConcentration_phloem);
@@ -1298,7 +1688,8 @@ double getDirectMassFlowCarbon(double sugarConcentration_phloem) {
 @Override
 double getDirectMassFlowDerivativePhi(double cp,
 		double sugarConcentration_phloem) {
-	if (!massFlowUnloadingReferenceInitialized) return 0.0;
+	if(hasNativeCarbonContract()) return 0.0;
+	if (!calcCarbonAllocation || fruitServicePending || !massFlowUnloadingReferenceInitialized) return 0.0;
 	return laggedVirtualFruitMassFlowDerivativePhi(
 		massFlowUnloadingReference, sugarConcentration_phloem_pre,
 		massFlowWaterFlowReference, cp, sugarConcentration_phloem);
@@ -1308,11 +1699,19 @@ double getDirectMassFlowDerivativePhi(double cp,
 	
 @Override
 void calcUnloading(double sugarConcentration_phloem) {
-	if (!calcCarbonAllocation) {
-		resetCarbonAllocationOffState();
+	if (!calcCarbonAllocation || fruitServicePending) {
+		resetTransientCarbonAllocationOffState();
 		return;
 	}
-    
+
+	if(hasNativeCarbonContract()) {
+		unloading=commonPoolNativeImport(sugarConcentration_phloem);
+		unloadingPerFruit=unloading;
+		structureDM=structureDM_PRI=unloading;
+		structureDM_SEC=reserveDM=maintenanceDM=0.0;
+		return;
+	}
+
 	double fPri = sinkUnloading(sugarConcentration_phloem, this.km_pri);
 	if (Double.isNaN(fPri) || Double.isInfinite(fPri) || fPri < 0.0) fPri = 0.0;
 	if (fPri > 1.0) fPri = 1.0;
@@ -1658,7 +2057,8 @@ private void processInput(JsonNode row) {
  private boolean stepRanOk = false;
 
 	private boolean shouldRunVirtualFruitStep() {
-		return calcCarbonAllocation;
+		// A pending fruit service has no JFruit2 step until its initialization event.
+		return calcCarbonAllocation && !fruitServicePending;
 	}
 
 	private void syncAgeFromFruitClock() {
@@ -1675,6 +2075,12 @@ private void processInput(JsonNode row) {
 		sugarConcentration_phloem_pre = 0.0;
 		massFlowWaterFlowReference = 0.0;
 		massFlowUnloadingReferenceInitialized = false;
+		resetTransientCarbonAllocationOffState();
+	}
+
+	/** Candidate evaluation must not erase accepted fruit import references. */
+	private void resetTransientCarbonAllocationOffState() {
+		unloadingPerFruit = 0.0;
 		unloading = 0.0;
 		structureDM = 0.0;
 		structureDM_PRI = 0.0;
@@ -1777,6 +2183,8 @@ private void executeStepCalculation() {
 			try {
 				   output = this.getJsonValues();
 				   syncOutputs(output);
+				   // Reached only when synchronisation completed: publish the accepted water exchange.
+				   publishAcceptedWaterExchange(waterUptake_xylem, waterUptake_phloem, 1.0);
 				   debugCheckAddedFruitPostCalc();
 				if (outputIndividualFruit) {
 					if(this.nodeID <= 0 || this.outputFilePath == null) 
@@ -1816,12 +2224,20 @@ private void executeStepCalculation() {
 			if (pbq != null) this.plantBaseID = pbq.nodeID;
 		}
 
-		if (parentID <= 0) {
-			GrowingOrgan parentOrgan = (GrowingOrgan) first((* this (<--)+ Internode*));
-			if (parentOrgan != null) {
-				this.parentID = parentOrgan.nodeID;
-				parentOrgan.addChildFruitId(this.nodeID);
+		Internode owner = null;
+		try {
+			if (parentID > 0) {
+				Organ storedParent = getParent();
+				if (storedParent instanceof Internode) owner = (Internode) storedParent;
+			} else {
+				owner = first((* this (<--)+ Internode*));
 			}
+		} catch (RuntimeException e) {
+			// Keep legacy recovery best-effort; CTRAM retains strict owner validation.
+			owner = null;
+		}
+		if (owner != null && plantBaseID > 0L) {
+			storeReproductiveInternodeOwner(owner, plantBaseID);
 		}
 
 		if (!shouldRunVirtualFruitStep()) {
@@ -1831,6 +2247,23 @@ private void executeStepCalculation() {
 			return;
 		}
 	
+		if(hasNativeCarbonContract()) {
+			super.update(); syncAgeFromFruitClock();
+			// InitArch.checkStatus invokes update at initialization step 1,
+			// before any hourly allocation. Publish metadata only; do not prime
+			// native input, integrate, or manufacture an accepted candidate.
+			if(step>=0 && step<=1 && nativeHourStart==null && nativeCandidate==null
+					&& nativeAcceptedAudit==null && !input.isValid()
+					&& !JFruit2CarbonAudit.read(nativeBackend()).completed) {
+				resetTransientCarbonAllocationOffState();
+				maintenanceDM=growthCost=carbonMobilizationCost=0.0;
+				leakage=0.0f;
+				return;
+			}
+			commitNativeCarbonHour();
+			return;
+		}
+
 		// If file-backed mode and nothing loaded yet, load once and prefill
 		if (inputVesselConditions && (inputNodeList == null || inputNodeList.isEmpty())) {
 			println("⏳ Waiting for fruit input to be initialized...");

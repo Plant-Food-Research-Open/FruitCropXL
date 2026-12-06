@@ -58,7 +58,7 @@ public class PlantWaterFluxSolverDebugOutputData implements Serializable {
 	public double waterFluxSolverResidual;
 
 	@JsonProperty(value = "waterFluxSolverFallbackUsed", index = 9)
-	@JsonPropertyDescription("Flag indicating that the solver used a fallback candidate after bracketing failure.")
+	@JsonPropertyDescription("Flag indicating that the dry solver evaluated fresh fallback candidates after bisection stagnation. Acceptance is reported separately.")
 	@Tags("Water flux solver diagnostics")
 	public int waterFluxSolverFallbackUsed;
 
@@ -125,4 +125,49 @@ public class PlantWaterFluxSolverDebugOutputData implements Serializable {
 	@JsonPropertyDescription("Number of candidate residual evaluations made during the water-flux solve.")
 	@Tags("Water flux solver diagnostics")
 	public int waterFluxSolverEvalCount;
+
+	@JsonProperty(value = "waterLoggingActive", index = 21)
+	@JsonPropertyDescription("Flag (1) when the hour used the waterlogged (Feddes) branch.")
+	@Tags("Water flux solver diagnostics")
+	public int waterLoggingActive;
+
+	@JsonProperty(value = "waterLoggingStomatalFactor", index = 22)
+	@JsonPropertyDescription("Canopy-common stomatal opening factor phi of a waterlogged daytime hour (0 basal, 1 potential); NaN otherwise.")
+	@Unit("-")
+	@Tags("Water flux solver diagnostics")
+	public double waterLoggingStomatalFactor;
+
+	@JsonProperty(value = "feddesTarget", index = 23)
+	@JsonPropertyDescription("Feddes canopy target alpha times potential canopy transpiration in a waterlogged hour; NaN otherwise.")
+	@Unit("mg/plant/s")
+	@Tags("Water flux solver diagnostics")
+	public double feddesTarget;
+
+	@JsonProperty(value = "feddesDeviation", index = 24)
+	@JsonPropertyDescription("Committed canopy flow minus the Feddes target; nonzero only under the bounded continuation policy (policy departure, not missing water).")
+	@Unit("mg/plant/s")
+	@Tags("Water flux solver diagnostics")
+	public double feddesDeviation;
+
+	@JsonProperty(value = "feddesContinuationReason", index = 25)
+	@JsonPropertyDescription("EXACT, BASAL_FLOOR, OPEN_CEILING, OPEN_REPRESENTATION_GAP or ADJUSTED_NIGHT_DEMAND; empty when not waterlogged.")
+	@Tags("Water flux solver diagnostics")
+	public String feddesContinuationReason;
+
+	@JsonProperty(value = "feddesDeviationSignedCumulative", index = 26)
+	@JsonPropertyDescription("Run-cumulative signed Feddes departure over hourly steps.")
+	@Unit("mg/plant")
+	@Tags("Water flux solver diagnostics")
+	public double feddesDeviationSignedCumulative;
+
+	@JsonProperty(value = "feddesDeviationAbsCumulative", index = 27)
+	@JsonPropertyDescription("Run-cumulative sum of absolute hourly Feddes departures.")
+	@Unit("mg/plant")
+	@Tags("Water flux solver diagnostics")
+	public double feddesDeviationAbsCumulative;
+
+	@JsonProperty(value = "feddesDeviationHours", index = 28)
+	@JsonPropertyDescription("Run-cumulative number of hours committed with a Feddes departure.")
+	@Tags("Water flux solver diagnostics")
+	public int feddesDeviationHours;
 }

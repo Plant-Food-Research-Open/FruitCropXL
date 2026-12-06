@@ -15,6 +15,7 @@ import java.util.Properties;
 import java.util.List;                            
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Map;
 import org.apache.commons.math3.geometry.euclidean.threed.Vector3D;
 import static absOrgan.*;
@@ -761,10 +762,15 @@ module XEGDataReader extends ReconstructionDataReader {
 	 * add ID to each node and add node to the NodeMap
 	 */	
 	public void initNodeMapWithID() {
+	  initNodeMapWithID(null);
+	}
+
+	public void initNodeMapWithID(String shootSource) {
 	  for (Object k : rowMap.keySet()) {
 		int plantID = (Integer) k;
 		Map plantMap = getPlantMap(plantID);
 		NodeMap nodes = getNodeMap(plantID);
+		nodes.shootSource = shootSource;
 	
 		maxNodeID = 0;
 	
@@ -779,15 +785,19 @@ module XEGDataReader extends ReconstructionDataReader {
 			XNode node = row.toXNode();
 			node.id = csvId;
 			node.pid = csvPid;   // ensure consistent (in case toXNode didn’t set it)
+			if (shootSource != null) node.organType = normalizeShootOrganType(node.organType);
 	
 			row.id = csvId;
 			row.pid = csvPid;
+			if (shootSource != null && nodes.getNode(Integer.valueOf(csvId)) != null) {
+				throw new IllegalArgumentException(shootSource + ": plant " + plantID + ", duplicate source id " + csvId);
+			}
 	
 			nodes.addNode(node);
 			if (csvId > maxNodeID) maxNodeID = csvId;
 		  }
 		}
-		assignApexNodes(plantID);
+		if (shootSource == null) assignApexNodes(plantID);
 		println("[NM] plantID=" + plantID + " nodes.size=" + nodes.size());
 int shown = 0;
 for (Object kk : nodes.getKeySet()) {
@@ -833,6 +843,30 @@ static void loadNodeMap(XEGDataReader reader, String fileName) {
 	reader.initNodeMapWithID();
 }
 
+static void loadShootNodeMap(XEGDataReader reader, String fileName) {
+    reader.readData(fileName);
+    if (reader.getRowMap().isEmpty()) {
+        throw new IllegalArgumentException(fileName + ": no architecture records");
+    }
+    reader.initNodeMapWithID(fileName);
+    // Validate the whole selected CSV before either initiation path emits any shoot organs.
+    for (Object plant : reader.getRowMap().keySet()) {
+        NodeMap nodes = reader.getNodeMap(((Integer) plant).intValue());
+        restoreShootSourceRows(nodes);
+        linkArchitectureParents(nodes, sortedNodeIds(nodes));
+        nodes.shootGeometry = resolveShootGeometry(nodes);
+        assignShootContinuations(nodes);
+    }
+}
+
+static String normalizeShootOrganType(String type) {
+    if (type == null) return "";
+    String value = type.trim();
+    if (value.length() >= 2 && value.startsWith("\"") && value.endsWith("\"")) {
+        return value.substring(1, value.length() - 1).trim();
+    }
+    return value;
+}
 
 
 //map of XNode
@@ -840,6 +874,11 @@ static void loadNodeMap(XEGDataReader reader, String fileName) {
 
 class NodeMap implements Serializable {
     Map r = new HashMap();
+    transient String shootSource;
+    transient Map shootGeometry;
+    transient double shootWorldZOffset;
+    transient Map shootGroundingOrgans;
+    transient Map shootGroundingContinuations;
 
     public void addNode(XNode n) { r.put(Integer.valueOf(n.id), n); }
 
@@ -966,41 +1005,25 @@ static void resetLinks(NodeMap nm) {
  * @param nm        node map holding all XNodes for a plant
  */
 public static void initialiseArchitecture(Organ baseOrgan, IOrganFactory factory, NodeMap nm) {
-    int root = 1;
+    boolean shootImport = factory instanceof TreeFactory;
+    double shootLift = 0;
 
     resetBuildCaches();
     resetLinks(nm);
+    if (shootImport) restoreShootSourceRows(nm);
 
-   int[] ids = sortedNodeIds(nm);
-
-	for (int ii=0; ii<ids.length; ii++) {
-		int id = ids[ii];
-		XNode child = nm.getNode(Integer.valueOf(id));
-		if (child == null) continue;
-	
-		int pid = child.pid;
-		if (pid == -1) { root = id; continue; }
-	
-		XNode parent = nm.getNode(Integer.valueOf(pid));
-		if (parent == null) continue;
-	
-		if (parent.childs == null) parent.childs = new ArrayList();
-		parent.addChild(child.id);
-	}
-	
-	for (Object k : nm.getKeySet()) {
-		XNode p = nm.getNode(k);
-		if (p != null && p.childs != null && p.childs.size() > 1) {
-			java.util.Collections.sort(p.childs);
-		}
-    }
+    int[] ids = sortedNodeIds(nm);
+    int root = linkArchitectureParents(nm, ids);
 	// 0) clear any apChild (if resetLinks doesn't already)
 	    
-    clearApChild(nm);
-	// 1) Old-format direct-child continuation (works when pid encodes chain)
-	assignAxialChainsDirectChild_Strict(nm, 0.20, 70.0);
-	
-	assignAxialChainsByPidAxisSegment(nm, 70.0);
+    if (shootImport && ids.length > 0) {
+        if (nm.shootGeometry == null) nm.shootGeometry = resolveShootGeometry(nm);
+        assignShootContinuations(nm);
+    } else {
+        clearApChild(nm);
+        assignAxialChainsDirectChild_Strict(nm, 0.20, 70.0);
+        assignAxialChainsByPidAxisSegment(nm, 70.0);
+    }
 
 	// 3) Optional last-resort heuristic (only if you still have apChild gaps)
 	// assignAxialChainsRobust(nm);
@@ -1013,8 +1036,10 @@ public static void initialiseArchitecture(Organ baseOrgan, IOrganFactory factory
     
     //dbgSharpBends(nm, 60.0, 80);    // try 45 / 60 / 90
 //
-  rewireLeaves(nm, 10);
-  rewireFruits(nm, 10);
+    if (!shootImport) {
+        rewireLeaves(nm, 10);
+        rewireFruits(nm, 10);
+    }
 
     
     // 1) Find likely fold locations (angle-based)
@@ -1028,7 +1053,21 @@ public static void initialiseArchitecture(Organ baseOrgan, IOrganFactory factory
 	// 3) Global scan for suspicious geometry jumps along apChild
 	//dbgAxialJumps(nm, 0.20, 80);   // threshold in meters for your scale
 
-    if (fixNegativeZ_shiftNodeMapZ) {
+    if (shootImport && ids.length > 0) {
+        // Raw shoot geometry is relative to the CSV origin. Both shoot runners map source +Z to world +Z.
+        double sourceOriginZ = nm.getNode(Integer.valueOf(root)).start.z;
+        Point3d baseLocation = safeLocation(baseOrgan);
+        double baseZ = baseLocation == null ? 0.0 : baseLocation.z;
+        double minSourceZ = Math.min(sourceOriginZ, computeNodeMapNonRootMinStartZ(nm, sourceOriginZ));
+        double minWorldZ = baseZ + (minSourceZ - sourceOriginZ);
+        if (fixNegativeZ_shiftNodeMapZ && minWorldZ < -fixNegativeZ_eps) {
+            shootLift = -minWorldZ;
+            if (fixNegativeZ_debug && debug) {
+                println("[fixNegativeZ] preBuild shootLiftZ=" + shootLift + " minPlantedZ=" + minWorldZ);
+            }
+        }
+        nm.shootWorldZOffset = baseZ - sourceOriginZ + shootLift;
+    } else if (!shootImport && fixNegativeZ_shiftNodeMapZ) {
         double nmMinZ = computeNodeMapNonRootMinStartZ(nm);
         if (nmMinZ < -fixNegativeZ_eps) {
             double dz = -nmMinZ;
@@ -1047,12 +1086,257 @@ public static void initialiseArchitecture(Organ baseOrgan, IOrganFactory factory
 	Node a = new Node();
 	
 	// KEEP baseOrgan, only add child anchor under it
-	[ b:baseOrgan ==> b [a]; ]
+	if (shootLift > 0) {
+        // The shoot frame uses reversed XYZ; a negative turtle Z lifts the source origin.
+        [ b:baseOrgan ==> b [Translate(0, 0, -shootLift) a]; ]
+    } else {
+        [ b:baseOrgan ==> b [a]; ]
+    }
 	derive();
 	
 	architectureRunner(factory, nm, root, a, root);
     registerDeferredPostReadNegativeZFix(baseOrgan, a, nm, root);
+	if (!fixNegativeZByExtendingTrunk) resetBuildCaches();
 
+}
+
+static int linkArchitectureParents(NodeMap nm, int[] ids) {
+    int root = 1;
+    // Sorted IDs also keep sibling traversal deterministic.
+    for (int id : ids) {
+        XNode child = nm.getNode(Integer.valueOf(id));
+        if (child.pid == -1) {
+            root = id;
+        } else {
+            XNode parent = nm.getNode(Integer.valueOf(child.pid));
+            if (parent != null) parent.addChild(id);
+        }
+    }
+    return root;
+}
+
+// All points and dimensions here are in metres, before grounding corrections.
+class ShootImportGeometry {
+    final Point3d proximal;
+    final Point3d distal;
+    final Vector3d direction;
+    final double length;
+    final int referenceId;
+
+    ShootImportGeometry(Point3d proximal, Point3d distal, int referenceId) {
+        this.proximal = new Point3d(proximal);
+        this.distal = new Point3d(distal);
+        this.direction = vecMinus(proximal, distal);
+        this.length = proximal.distance(distal);
+        this.referenceId = referenceId;
+    }
+}
+
+static void restoreShootSourceRows(NodeMap nm) {
+    for (Object key : nm.getKeySet()) {
+        XNode n = nm.getNode(key);
+        if (n.row == null) continue;
+        n.start = new Point3d(n.row.x, n.row.y, n.row.z);
+        n.length = (float) n.row.length;
+        n.diameter = n.row.diameter;
+        // The common reader's legacy grouping stays in place for roots.
+        if (n.row.headerMap != null && n.row.headerMap.containsKey("organ_id")) n.organID = n.row.getInt("organ_id");
+    }
+}
+
+static boolean isShootWood(XNode n) {
+    if (n == null || n.organType == null) return false;
+    return isAxisType(n) || n.organType.contains("Cane") || n.organType.contains("Arm");
+}
+
+static String shootImportSite(NodeMap nm, XNode n) {
+    String file = nm.shootSource == null ? shootArchitecture_file : nm.shootSource;
+    return file + ": plant " + n.plantID + ", id " + n.id + " (" + safeType(n)
+           + "), parent " + n.pid;
+}
+
+static boolean finiteShootValue(double value) {
+    return !Double.isNaN(value) && !Double.isInfinite(value);
+}
+
+static String shootGeometryChildType(XNode n) {
+    if (isLeafStem(n)) return n.organType.contains("Rosette") ? "RosetteLeafBODY" : "LeafBODY";
+    if (isLeafBody(n)) return n.organType.contains("Rosette") ? "RosetteLeafEND" : "LeafEND";
+    if (isFruitStem(n)) return "FruitBODY";
+    if (isFruitBody(n)) return "FruitEND";
+    return null;
+}
+
+static XNode requireShootGeometryChild(NodeMap nm, XNode n, String expectedType) {
+    XNode found = null;
+    for (Object key : n.childs) {
+        XNode child = nm.getNode(key);
+        if (child.pid != n.id || !expectedType.equals(child.organType)) continue;
+        if (found != null) {
+            throw new IllegalArgumentException(shootImportSite(nm, n) + ": ambiguous " + expectedType
+                    + " references " + found.id + " and " + child.id);
+        }
+        found = child;
+    }
+    if (found == null) {
+        throw new IllegalArgumentException(shootImportSite(nm, n) + ": missing direct " + expectedType + " child");
+    }
+    return found;
+}
+
+static void validateShootTopology(NodeMap nm) {
+    int origins = 0;
+    for (Object key : nm.getKeySet()) {
+        XNode n = nm.getNode(key);
+        if (n.pid == -1) {
+            String type = normalizeShootOrganType(n.organType);
+            if (!(type.isEmpty() || type.equalsIgnoreCase("NA") || type.equalsIgnoreCase("N/A")
+                    || type.equalsIgnoreCase("NULL"))) {
+                throw new IllegalArgumentException(shootImportSite(nm, n) + ": expected a placeholder origin");
+            }
+            origins++;
+        } else if (nm.getNode(Integer.valueOf(n.pid)) == null) {
+            throw new IllegalArgumentException(shootImportSite(nm, n) + ": missing source parent");
+        }
+        if (n.start == null || !finiteShootValue(n.start.x) || !finiteShootValue(n.start.y)
+                || !finiteShootValue(n.start.z) || !finiteShootValue(n.length) || !finiteShootValue(n.diameter)) {
+            throw new IllegalArgumentException(shootImportSite(nm, n) + ": nonfinite XYZ or dimensions");
+        }
+    }
+    HashSet checked = new HashSet();
+    for (Object key : nm.getKeySet()) {
+        HashSet path = new HashSet();
+        XNode n = nm.getNode(key);
+        while (n != null && !checked.contains(Integer.valueOf(n.id))) {
+            if (!path.add(Integer.valueOf(n.id))) {
+                throw new IllegalArgumentException(shootImportSite(nm, n) + ": cycle in source parents");
+            }
+            n = n.pid == -1 ? null : nm.getNode(Integer.valueOf(n.pid));
+        }
+        checked.addAll(path);
+    }
+    if (origins != 1) {
+        XNode first = nm.getNode(nm.getKeySet().iterator().next());
+        throw new IllegalArgumentException(shootImportSite(nm, first) + ": expected one origin, got " + origins);
+    }
+}
+
+static Map resolveShootGeometry(NodeMap nm) {
+    validateShootTopology(nm);
+    Map geometryById = new HashMap();
+    int lengthMismatches = 0;
+    String firstMismatch = null;
+    int fruitMismatches = 0;
+    String firstFruitMismatch = null;
+    double tolerance = 0.001; // m, source-agreement tolerance (1 mm)
+    for (int id : sortedNodeIds(nm)) {
+        XNode n = nm.getNode(Integer.valueOf(id));
+        if (n.pid == -1) continue;
+        XNode parent = nm.getNode(Integer.valueOf(n.pid));
+        validateShootOwner(nm, n, parent);
+        ShootImportGeometry geometry;
+        if (isShootWood(n)) {
+            geometry = new ShootImportGeometry(parent.start, n.start, n.pid);
+        } else {
+            String expected = shootGeometryChildType(n);
+            if (expected == null) continue;
+            XNode child = requireShootGeometryChild(nm, n, expected);
+            geometry = new ShootImportGeometry(n.start, child.start, child.id);
+        }
+
+        double lengthError = Math.abs(geometry.length - n.length);
+        boolean fruitBody = isFruitBody(n);
+        double diameterError = Math.abs(geometry.length - n.diameter);
+        if (!finiteShootValue(geometry.length) || (!fruitBody && geometry.length <= 1e-9)) {
+            throw new IllegalArgumentException(shootImportSite(nm, n) + ": invalid shoot geometry"
+                    + ", reference id " + geometry.referenceId + ", declared length=" + n.length
+                    + " m, declared diameter=" + n.diameter + " m, XYZ distance=" + geometry.length
+                    + " m, length mismatch=" + lengthError + " m, diameter mismatch=" + diameterError
+                    + " m, distal Z minus proximal Z=" + (-geometry.direction.z) + " m");
+        }
+        if (isFruitStem(n) || fruitBody) {
+            boolean badBodyMarker = fruitBody && (n.diameter <= 0 || diameterError > tolerance
+                    || geometry.direction.z <= 0 || Math.hypot(geometry.direction.x, geometry.direction.y) > tolerance);
+            if (n.length <= 0 || lengthError > tolerance || badBodyMarker) {
+                fruitMismatches++;
+                if (firstFruitMismatch == null) {
+                    firstFruitMismatch = shootImportSite(nm, n) + ", reference id " + geometry.referenceId
+                            + ", declared length=" + n.length + " m, declared diameter=" + n.diameter
+                            + " m, XYZ distance=" + geometry.length + " m, length mismatch=" + lengthError + " m";
+                    if (fruitBody) firstFruitMismatch += ", diameter mismatch=" + diameterError
+                            + " m, distal Z minus proximal Z=" + (-geometry.direction.z) + " m";
+                }
+            }
+        } else if (lengthError > tolerance) {
+            if (firstMismatch == null) {
+                firstMismatch = shootImportSite(nm, n) + ", declared length=" + n.length
+                        + " m, XYZ distance=" + geometry.length + " m";
+            }
+            lengthMismatches++;
+        }
+        geometryById.put(Integer.valueOf(id), geometry);
+    }
+    if (lengthMismatches > 0) {
+        println("[shoot import] " + lengthMismatches + " non-fruit declared lengths differ from XYZ by >1 mm; "
+                + "using XYZ. First: " + firstMismatch);
+    }
+    if (fruitMismatches > 0) {
+        println("[shoot import] " + fruitMismatches + " fruit source intervals disagree with declared dimensions or direction. "
+                + "Using STEM/BODY attachment coordinates and model fruit size. First: " + firstFruitMismatch);
+    }
+    return geometryById;
+}
+
+static void validateShootOwner(NodeMap nm, XNode n, XNode parent) {
+    String expectedOwner = null;
+    if (isLeafBody(n)) expectedOwner = n.organType.contains("Rosette") ? "RosetteLeafSTEM" : "LeafSTEM";
+    else if (isLeafEnd(n)) expectedOwner = n.organType.contains("Rosette") ? "RosetteLeafBODY" : "LeafBODY";
+    else if (isFruitBody(n)) expectedOwner = "FruitSTEM";
+    else if (isFruitEnd(n)) expectedOwner = "FruitBODY";
+    if (expectedOwner != null && !expectedOwner.equals(parent.organType)) {
+        throw new IllegalArgumentException(shootImportSite(nm, n) + ": expected " + expectedOwner + " source parent");
+    }
+    if ((isLeafEnd(n) || isFruitEnd(n)) && !n.childs.isEmpty()) {
+        throw new IllegalArgumentException(shootImportSite(nm, n) + ": geometry marker has child records");
+    }
+    if ((isLeafStem(n) || isFruitStem(n)) && !isShootWood(parent)) {
+        throw new IllegalArgumentException(shootImportSite(nm, n) + ": STEM needs a woody parent");
+    }
+    if (isShootWood(n) && parent.pid != -1 && !isShootWood(parent)) {
+        throw new IllegalArgumentException(shootImportSite(nm, n) + ": wood needs an origin or woody parent");
+    }
+}
+
+static boolean isDirectShootSuccessor(XNode n, XNode child) {
+    if (!isShootWood(child) || child.pid != n.id || child.order != n.order || child.organID != n.organID
+            || child.segment != n.segment + 1) return false;
+    return child.axis2ID == n.axis2ID && child.axis3ID == n.axis3ID && child.axis4ID == n.axis4ID
+        && child.axis5ID == n.axis5ID && child.axis6ID == n.axis6ID && child.axis7ID == n.axis7ID
+        && child.axis8ID == n.axis8ID && child.axis9ID == n.axis9ID;
+}
+
+static void assignShootContinuations(NodeMap nm) {
+    for (Object key : nm.getKeySet()) {
+        XNode n = nm.getNode(key);
+        ShootImportGeometry geometry = (ShootImportGeometry) nm.shootGeometry.get(key);
+        n.isApex = false;
+        if (geometry == null) continue;
+        if (isShootWood(n)) {
+            for (Object childKey : n.childs) {
+                XNode child = nm.getNode(childKey);
+                if (!isDirectShootSuccessor(n, child)) continue;
+                if (n.apChild != 0) {
+                    throw new IllegalArgumentException(shootImportSite(nm, n) + ": ambiguous axial children "
+                            + n.apChild + " and " + child.id);
+                }
+                n.apChild = child.id;
+            }
+            n.isApex = n.apChild == 0;
+        } else {
+            n.apChild = geometry.referenceId;
+        }
+        if (n.apChild != 0) removeChildId(n.childs, n.apChild);
+    }
 }
 
 
@@ -1354,6 +1638,19 @@ public static void architectureRunner(IOrganFactory factory, NodeMap nm, int id,
         if (isExpanded(N.id)) return;
         setExpanded(N.id);
 
+        if (factory instanceof TreeFactory) {
+            // Keep the origin anchor available for deferred shoot grounding.
+            for (Object childKey : N.childs) {
+                XNode child = nm.getNode(childKey);
+                if (child == null || isEndNode(child)) continue;
+                Node branchAnchor = new Node();
+                [ a ==> a [branchAnchor]; ]
+                derive();
+                architectureRunner(factory, nm, child.id, branchAnchor, rootId);
+            }
+            return;
+        }
+
         // Prefer apChild first
         if (N.apChild != 0) {
             XNode ap = nm.getNode(Integer.valueOf(N.apChild));
@@ -1384,12 +1681,31 @@ public static void architectureRunner(IOrganFactory factory, NodeMap nm, int id,
     // Normal nodes: pick ONE refChild (geometry reference) and call once.
     // Traversal of axial + laterals happens inside callArchitectureRunner.
     // -----------------------------------------------------------------
+    if (factory instanceof TreeFactory && isEndNode(N)) return;
+    ShootImportGeometry geometry = factory instanceof TreeFactory && nm.shootGeometry != null
+        ? (ShootImportGeometry) nm.shootGeometry.get(Integer.valueOf(id)) : null;
+    if (geometry != null) {
+        if (isFruitBody(N)) {
+            // VirtualFruit.syncOutputs uses dry mass (mg to kg). Both berry services start
+            // their plant-attached axes at 5 mm and supply their own display geometry.
+            double size = main.FRUIT_CREATOR.usesVirtualFruitService()
+                    ? calculateDiameter(FRUIT_DRY_WEIGHT * 1e-6) : 0.005;
+            if (!finiteShootValue(size) || size < 0) {
+                throw new IllegalArgumentException(shootImportSite(nm, N)
+                        + ": invalid initial model fruit size from FRUIT_DRY_WEIGHT=" + FRUIT_DRY_WEIGHT + " mg");
+            }
+            Point3d p = geometry.proximal;
+            geometry = new ShootImportGeometry(p, new Point3d(p.x, p.y, p.z - size), geometry.referenceId);
+        }
+        callArchitectureRunner(factory, nm, id, a, N, null, rootId, geometry);
+        return;
+    }
     XNode refChild = pickReferenceChild(nm, N);
     if (refChild == null) {
         if (isRootGridNode(N)) {
             refChild = createTerminalRootGridRef(N);
             if (refChild != null) {
-                callArchitectureRunner(factory, nm, id, a, N, refChild, rootId);
+                callArchitectureRunner(factory, nm, id, a, N, refChild, rootId, null);
             }
             return;
         }
@@ -1398,7 +1714,7 @@ public static void architectureRunner(IOrganFactory factory, NodeMap nm, int id,
         return;
     }
 
-    callArchitectureRunner(factory, nm, id, a, N, refChild, rootId);
+    callArchitectureRunner(factory, nm, id, a, N, refChild, rootId, null);
 }
 
 // -----------------------------------------------------------------------------
@@ -1406,10 +1722,11 @@ public static void architectureRunner(IOrganFactory factory, NodeMap nm, int id,
 // -----------------------------------------------------------------------------
 private static void callArchitectureRunner(
         IOrganFactory factory, NodeMap nm, int id, Node a,
-        XNode N, XNode refChild, int rootId) {
+        XNode N, XNode refChild, int rootId, ShootImportGeometry geometry) {
 
     if (factory == null || nm == null || a == null) return;
     if (N == null) return;
+    double worldZOffset = factory instanceof TreeFactory ? nm.shootWorldZOffset : 0.0;
     Point3d anchorLoc = safeLocation(a);
     if (removeNegativeZInternodes && N.order > 1 && anchorLoc != null && anchorLoc.z < -fixNegativeZ_eps) {
         if (fixNegativeZ_debug && debug) {
@@ -1419,11 +1736,11 @@ private static void callArchitectureRunner(
         }
         return;
     }
-    if (shouldSkipNegativeInternode(N)) {
+    if (shouldSkipNegativeInternode(N, worldZOffset)) {
         if (fixNegativeZ_debug && debug) {
             println("[fixNegativeZ] skip negative internode id=" + N.id
                     + " pid=" + N.pid + " type=" + safeType(N)
-                    + " z=" + (N.start == null ? "na" : "" + N.start.z));
+                    + " z=" + (N.start.z + worldZOffset));
         }
         return;
     }
@@ -1445,7 +1762,7 @@ private static void callArchitectureRunner(
 			geomRef = refChild;
 		}
 	}
-	if (geomRef == null || N.start == null || geomRef.start == null) return;
+	if (geometry == null && (geomRef == null || N.start == null || geomRef.start == null)) return;
 	
 
     // 1) CREATE ONCE
@@ -1453,16 +1770,13 @@ private static void callArchitectureRunner(
     Organ o = getOrganObj(N.id);
 
     if (ca == null || o == null) {
-    	double L = N.start.distance(geomRef.start);
-    	if (L > 1) L = 1;
-    	N.length = (float) L;
+        N.length = (float) (geometry == null ? Math.min(1.0, N.start.distance(geomRef.start)) : geometry.length);
+        if (geometry != null && isFruitBody(N)) N.diameter = geometry.length;
 
         o = factory.create(N);
         if (o == null) return;
 
-        Vector3d dir = new Vector3d(N.start.x - geomRef.start.x,
-                                    N.start.y - geomRef.start.y,
-                                    N.start.z - geomRef.start.z);
+        Vector3d dir = geometry == null ? vecMinus(N.start, geomRef.start) : geometry.direction;
         double d2 = dir.x*dir.x + dir.y*dir.y + dir.z*dir.z;
         if (d2 > 1e-12) o.setDirection(dir);
 
@@ -1494,7 +1808,7 @@ private static void callArchitectureRunner(
     // 2.1) Axial continuation: ONLY apChild
     if (N.apChild != 0) {
         XNode ap = nm.getNode(Integer.valueOf(N.apChild));
-        if (ap != null && !isEndNode(ap) && !shouldSkipNegativeInternode(ap)) {
+        if (ap != null && !isEndNode(ap) && !shouldSkipNegativeInternode(ap, worldZOffset)) {
         	if (isBudNode(ap)) assignBudAxisPathFromParent(N, ap, true);
             architectureRunner(factory, nm, ap.id, ca, rootId);
         }
@@ -1519,17 +1833,19 @@ private static void callArchitectureRunner(
         XNode child = nm.getNode(Integer.valueOf(cid));
         if (child == null || isEndNode(child)) continue;
         if (isBudNode(child)) assignBudAxisPathFromParent(N, child, false);
-        if (shouldSkipNegativeInternode(child)) {
+        if (shouldSkipNegativeInternode(child, worldZOffset)) {
             if (fixNegativeZ_debug && debug) {
                 println("[fixNegativeZ] skip negative lateral id=" + child.id
                         + " pid=" + child.pid + " type=" + safeType(child)
-                        + " z=" + (child.start == null ? "na" : "" + child.start.z));
+                        + " z=" + (child.start.z + worldZOffset));
             }
             continue;
         }
         BudSurfacePlacement budPlacement = null;
         BudPlacementDecision budDecision = null;
-        float dis = computeDisplacement(N, axisForDis, child);
+        ShootImportGeometry childGeometry = geometry == null ? null
+            : (ShootImportGeometry) nm.shootGeometry.get(Integer.valueOf(cid));
+        float dis = geometry == null ? computeDisplacement(N, axisForDis, child) : 0f;
         if (isBudNode(child) && isCordonLikeWoodNode(N)) {
             budDecision = decideArchitectureBudPlacement(nm, N, child);
             println("[ArchBud]"
@@ -1540,7 +1856,7 @@ private static void callArchitectureRunner(
                 + " terminalSiteId=" + (budDecision == null || budDecision.terminalSite == null ? -1 : budDecision.terminalSite.id)
                 + " reason=" + (budDecision == null ? "kept" : budDecision.reason));
             if (budDecision != null && budDecision.skip) continue;
-            budPlacement = computeBudSurfacePlacement(nm, N, axisForDis, child);
+            budPlacement = computeBudSurfacePlacement(nm, N, axisForDis, child, geometry);
             if (budPlacement != null) dis = budPlacement.axialDis;
         }
         if (N.id == 2 || N.pid == 1) {
@@ -1554,8 +1870,15 @@ private static void callArchitectureRunner(
         Organ cn2 = factory.createNode(N);
         if (cn2 != null && inver != null) cn2.setNewTransform(inver);
 
-        if (budPlacement != null) {
-            Point3d localShift = budShiftToLocalFrame(inver, budPlacement.worldShift);
+        if (childGeometry != null) {
+            // cn2 restores the row frame at the parent's distal turtle position.
+            // The existing reversed-vector convention maps source offsets with the opposite sign.
+            Point3d gap = minus(geometry.distal, childGeometry.proximal);
+            [ o ==> o [cn2 Translate(gap.x, gap.y, gap.z) xa]; ]
+        } else if (budPlacement != null) {
+            Point3d radial = budPlacement.worldShift;
+            Point3d localShift = geometry == null ? budShiftToLocalFrame(inver, radial)
+                : new Point3d(-radial.x, -radial.y, -radial.z);
             // Buds are anchored on the wood surface so early organs do not start inside the support axis.
             [ o ==> o [M(dis) cn2 Translate(localShift.x, localShift.y, localShift.z) xa]; ]
         } else {
@@ -1720,6 +2043,14 @@ static void dbgResetSuspects() {
 
 static Node  getContNode(int id)      { return (Node)  dbgContById.get(Integer.valueOf(id)); }
 static Organ getOrganObj(int id)      { return (Organ) dbgOrganById.get(Integer.valueOf(id)); }
+static Organ getOrganObj(NodeMap nm, int id) {
+    return nm.shootGroundingOrgans == null ? getOrganObj(id)
+        : (Organ) nm.shootGroundingOrgans.get(Integer.valueOf(id));
+}
+static Node getContNode(NodeMap nm, int id) {
+    return nm.shootGroundingContinuations == null ? getContNode(id)
+        : (Node) nm.shootGroundingContinuations.get(Integer.valueOf(id));
+}
 static TMatrix4d getInver(int id)     { return (TMatrix4d) dbgInverById.get(Integer.valueOf(id)); }
 
 static void putContNode(int id, Node n)   { dbgContById.put(Integer.valueOf(id), n); }
@@ -1762,7 +2093,7 @@ static boolean isInternodeForNegativeZFix(XNode n) {
     return isAxisType(n);
 }
 
-static boolean shouldSkipNegativeInternode(XNode n) {
+static boolean shouldSkipNegativeInternode(XNode n, double worldZOffset) {
     if (!removeNegativeZInternodes) return false;
     if (n == null) return false;
     if (!isAxisType(n)) return false;
@@ -1770,7 +2101,7 @@ static boolean shouldSkipNegativeInternode(XNode n) {
     if (isRootLikeTypeString(n.organType)) return false;
     // keep the trunk/main axis; clean up mainly laterals and derived axes
     if (n.order <= 1) return false;
-    return n.start.z < -fixNegativeZ_eps;
+    return n.start.z + worldZOffset < -fixNegativeZ_eps;
 }
 
 static boolean isTrunkLikeNode(XNode n) {
@@ -1822,14 +2153,20 @@ static boolean isNodeMapGroundingShiftEligible(XNode n) {
 }
 
 static double computeNodeMapNonRootMinStartZ(NodeMap nm) {
-    if (nm == null) return 0.0;
+    return computeNodeMapNonRootMinStartZ(nm, 0.0);
+}
+
+static double computeNodeMapNonRootMinStartZ(NodeMap nm, double emptyValue) {
+    if (nm == null) return emptyValue;
     double minZ = Double.POSITIVE_INFINITY;
     for (Object k : nm.getKeySet()) {
         XNode n = nm.getNode(k);
         if (!isNodeMapGroundingShiftEligible(n)) continue;
+        // FruitEND is a source audit marker. Its Z cannot lift a model-sized fruit or its tree.
+        if (nm.shootGeometry != null && isFruitEnd(n)) continue;
         if (n.start.z < minZ) minZ = n.start.z;
     }
-    if (minZ == Double.POSITIVE_INFINITY) return 0.0;
+    if (minZ == Double.POSITIVE_INFINITY) return emptyValue;
     return minZ;
 }
 
@@ -1944,9 +2281,9 @@ static void dbgWarnIneffectiveWorldLift(String tag, double before, double after,
  * Compute minimum world-Z across an internode's representative endpoints:
  * base organ location and its continuation node location.
  */
-static double internodeMinWorldZById(int id) {
-    Organ o = getOrganObj(id);
-    Node ca = getContNode(id);
+static double internodeMinWorldZById(NodeMap nm, int id) {
+    Organ o = getOrganObj(nm, id);
+    Node ca = getContNode(nm, id);
     Point3d po = safeLocation(o);
     Point3d pc = safeLocation(ca);
     // Fallback for cases where continuation node is missing (common for some trunk states).
@@ -1970,9 +2307,9 @@ static boolean isRemovedInternodeOrgan(Organ o) {
 /**
  * Average world-Z from internode endpoints, used for deterministic fallback ranking.
  */
-static double internodeAvgWorldZById(int id) {
-    Organ o = getOrganObj(id);
-    Node ca = getContNode(id);
+static double internodeAvgWorldZById(NodeMap nm, int id) {
+    Organ o = getOrganObj(nm, id);
+    Node ca = getContNode(nm, id);
     Point3d po = safeLocation(o);
     Point3d pc = safeLocation(ca);
 
@@ -1996,10 +2333,10 @@ static Map computeInternodeMinWorldZ(NodeMap nm) {
             int id = ((Integer) k).intValue();
             XNode n = nm.getNode(Integer.valueOf(id));
             if (!isInternodeForNegativeZFix(n)) continue;
-            Organ o = getOrganObj(id);
+            Organ o = getOrganObj(nm, id);
             if (isRemovedInternodeOrgan(o)) continue;
 
-            double z = internodeMinWorldZById(id);
+            double z = internodeMinWorldZById(nm, id);
             if (z < minZ) {
                 minZ = z;
                 minId = id;
@@ -2065,7 +2402,7 @@ static XNode findFirstTrunkInternode(NodeMap nm, int rootId) {
         if (!isInternodeForNegativeZFix(n)) continue;
         if (n.pid != rootId) continue;
 
-        double z = internodeMinWorldZById(id);
+        double z = internodeMinWorldZById(nm, id);
         if (z < bestMinZ || (z == bestMinZ && id < bestId)) {
             best = n;
             bestMinZ = z;
@@ -2083,7 +2420,7 @@ static XNode findFirstTrunkInternode(NodeMap nm, int rootId) {
         XNode n = nm.getNode(Integer.valueOf(id));
         if (!isInternodeForNegativeZFix(n)) continue;
 
-        double avg = internodeAvgWorldZById(id);
+        double avg = internodeAvgWorldZById(nm, id);
         if (avg < bestAvg || (avg == bestAvg && id < bestAvgId)) {
             bestAvg = avg;
             bestAvgId = id;
@@ -2102,12 +2439,12 @@ static void assertNoNegativeInternodeZ(NodeMap nm, double eps) {
         XNode n = nm.getNode(Integer.valueOf(id));
         if (!isInternodeForNegativeZFix(n)) continue;
 
-        Organ o = getOrganObj(id);
+        Organ o = getOrganObj(nm, id);
         if (isRemovedInternodeOrgan(o)) continue;
-        Node ca = getContNode(id);
+        Node ca = getContNode(nm, id);
         Point3d po = safeLocation(o);
         Point3d pc = safeLocation(ca);
-        double zmin = internodeMinWorldZById(id);
+        double zmin = internodeMinWorldZById(nm, id);
         if (zmin < -eps) {
             cnt++;
             if (cnt <= maxPrint) {
@@ -2135,10 +2472,10 @@ static void removeRemainingNegativeInternodes(NodeMap nm) {
         if (isRootLikeTypeString(n.organType)) continue;
         if (n.order <= 1) continue;
 
-        double zmin = internodeMinWorldZById(id);
+        double zmin = internodeMinWorldZById(nm, id);
         if (zmin >= -fixNegativeZ_eps) continue;
 
-        Organ o = getOrganObj(id);
+        Organ o = getOrganObj(nm, id);
         if (o != null) {
             o.length = 0f;
             o.diameter = 0f;
@@ -2175,8 +2512,8 @@ static Map runFirstTrunkLengthStage(NodeMap nm, int rootId, double minZ) {
     }
 
     int tid = firstTrunk.id;
-    Organ trunk = getOrganObj(tid);
-    Node tca = getContNode(tid);
+    Organ trunk = getOrganObj(nm, tid);
+    Node tca = getContNode(nm, tid);
     if (trunk == null) {
         if (fixNegativeZ_debug && debug) println("[fixNegativeZ] WARN first trunk has no organ instance id=" + tid + "; skip");
         return out;
@@ -2256,7 +2593,7 @@ static void runNegativeZPostStages(Organ baseOrgan, Node anchor, NodeMap nm, dou
         if (fixNegativeZ_debug && debug) {
             println("[fixNegativeZ] worldLift anchor dz=" + dz);
         }
-        applyAnchorLift(anchor, dz);
+        applyAnchorLift(anchor, nm.shootGeometry == null ? dz : -dz);
         minNow = combinedGroundingMinZ(nm);
         dbgWarnIneffectiveWorldLift("anchor", before, minNow, dz);
         if (fixNegativeZ_debug && debug) {
@@ -2358,6 +2695,11 @@ static void applyPostReadNegativeZFixStage2(Organ baseOrgan, Node anchor, NodeMa
 static void registerDeferredPostReadNegativeZFix(Organ baseOrgan, Node anchor, NodeMap nm, int rootId) {
     if (!fixNegativeZByExtendingTrunk) return;
     if (nm == null) return;
+    if (nm.shootGeometry != null) {
+        // Plant-local CSV IDs can repeat. Retain this shoot's references until its deferred passes finish.
+        nm.shootGroundingOrgans = new HashMap(dbgOrganById);
+        nm.shootGroundingContinuations = new HashMap(dbgContById);
+    }
     Map ctx = new HashMap();
     ctx.put("baseOrgan", baseOrgan);
     ctx.put("anchor", anchor);
@@ -2368,7 +2710,10 @@ static void registerDeferredPostReadNegativeZFix(Organ baseOrgan, Node anchor, N
 
 static void runDeferredPostReadNegativeZFixesStage1() {
     if (!fixNegativeZByExtendingTrunk) return;
-    if (deferredNegativeZFixContexts == null || deferredNegativeZFixContexts.size() == 0) return;
+    if (deferredNegativeZFixContexts == null || deferredNegativeZFixContexts.size() == 0) {
+        resetBuildCaches();
+        return;
+    }
     for (Object obj : deferredNegativeZFixContexts) {
         if (!(obj instanceof Map)) continue;
         Map ctx = (Map) obj;
@@ -2381,8 +2726,11 @@ static void runDeferredPostReadNegativeZFixesStage1() {
 
         Map stage1 = applyPostReadNegativeZFixStage1(nm, rootId);
         Object runObj = (stage1 == null) ? null : stage1.get("runPostStage");
-        if (!(runObj instanceof Boolean)) continue;
-        if (!((Boolean) runObj).booleanValue()) continue;
+        if (!Boolean.TRUE.equals(runObj)) {
+            nm.shootGroundingOrgans = null;
+            nm.shootGroundingContinuations = null;
+            continue;
+        }
 
         Map postCtx = new HashMap();
         postCtx.put("baseOrgan", baseOrgan);
@@ -2391,11 +2739,15 @@ static void runDeferredPostReadNegativeZFixesStage1() {
         deferredNegativeZFixStage2Contexts.add(postCtx);
     }
     deferredNegativeZFixContexts.clear();
+	if (deferredNegativeZFixStage2Contexts.size() == 0) resetBuildCaches();
 }
 
 static void runDeferredPostReadNegativeZFixesStage2IfNeeded() {
     if (!fixNegativeZByExtendingTrunk) return;
-    if (deferredNegativeZFixStage2Contexts == null || deferredNegativeZFixStage2Contexts.size() == 0) return;
+    if (deferredNegativeZFixStage2Contexts == null || deferredNegativeZFixStage2Contexts.size() == 0) {
+        resetBuildCaches();
+        return;
+    }
     for (Object obj : deferredNegativeZFixStage2Contexts) {
         if (!(obj instanceof Map)) continue;
         Map ctx = (Map) obj;
@@ -2417,8 +2769,11 @@ static void runDeferredPostReadNegativeZFixesStage2IfNeeded() {
         if (minZNow < -fixNegativeZ_eps) {
             runNegativeZPostStages(baseOrgan, anchor, nm, minZNow);
         }
+        nm.shootGroundingOrgans = null;
+        nm.shootGroundingContinuations = null;
     }
     deferredNegativeZFixStage2Contexts.clear();
+	resetBuildCaches();
 }
 
 
@@ -2736,6 +3091,15 @@ static boolean hasChildContinuationCordonNode(NodeMap nm, XNode site) {
     if (nm == null || site == null || !isCordonLikeWoodNode(site)) return false;
     if (site.start == null || site.childs == null) return false;
 
+    if (nm.shootGeometry != null) {
+        // With distal records each direct woody child's proximal point is the site endpoint.
+        for (Object key : site.childs) {
+            XNode child = nm.getNode(key);
+            if (isCordonLikeWoodNode(child) && child.order > site.order) return true;
+        }
+        return false;
+    }
+
     XNode follow = followingCordonOnSameAxisNode(nm, site);
     Point3d support = resolveBudSupportPoint(nm, site, follow, null);
     if (support == null) support = site.start;
@@ -2791,22 +3155,31 @@ static Point3d budShiftToLocalFrame(TMatrix4d inver, Point3d worldShift) {
     }
 }
 
-static BudSurfacePlacement computeBudSurfacePlacement(NodeMap nm, XNode parent, XNode refChild, XNode child) {
+static BudSurfacePlacement computeBudSurfacePlacement(NodeMap nm, XNode parent, XNode refChild, XNode child,
+                                                       ShootImportGeometry geometry) {
     if (nm == null || parent == null || child == null) return null;
     if (parent.start == null || child.start == null) return null;
 
-    Point3d supportPoint = resolveBudSupportPoint(nm, parent, refChild, child);
+    Point3d supportStart = parent.start;
+    Point3d supportPoint;
+    if (geometry != null) {
+        // Use the built support interval in the same (possibly grounded) coordinates as the bud.
+        supportPoint = parent.start;
+        supportStart = new Point3d(parent.start.x + geometry.direction.x,
+                                   parent.start.y + geometry.direction.y,
+                                   parent.start.z + geometry.direction.z);
+    } else supportPoint = resolveBudSupportPoint(nm, parent, refChild, child);
     if (supportPoint == null) return null;
 
-    Point3d proj = closestPointOnSegment(parent.start, supportPoint, child.start);
+    Point3d proj = closestPointOnSegment(supportStart, supportPoint, child.start);
     Vector3d radial = new Vector3d(child.start.x - proj.x, child.start.y - proj.y, child.start.z - proj.z);
-    if (radial.lengthSquared() < 1e-12) radial = stableBudSurfaceNormal(parent.start, supportPoint, child.id);
+    if (radial.lengthSquared() < 1e-12) radial = stableBudSurfaceNormal(supportStart, supportPoint, child.id);
     else {
         radial.normalize();
         if (isCordonLikeWoodNode(parent)) {
             // Imported bud coordinates can land on the flank or underside; clamp them back toward the exposed
             // top sector of the support wood while relaxing that clamp for near-vertical axes.
-            radial = biasBudRadialTowardDorsal(radial, parent.start, supportPoint, child.id);
+            radial = biasBudRadialTowardDorsal(radial, supportStart, supportPoint, child.id);
         }
     }
 
@@ -2818,7 +3191,7 @@ static BudSurfacePlacement computeBudSurfacePlacement(NodeMap nm, XNode parent, 
     double target = radius + clearance;
 
     Point3d shift = new Point3d(radial.x * target, radial.y * target, radial.z * target);
-    float dis = (float) (proj.distance(parent.start) * -1.0);
+    float dis = (float) (-proj.distance(geometry == null ? supportStart : supportPoint));
     if (dis < -0.10f) dis = -0.10f;
 
     return new BudSurfacePlacement(dis, shift);

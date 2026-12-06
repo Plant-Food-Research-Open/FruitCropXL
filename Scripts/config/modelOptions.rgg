@@ -695,9 +695,63 @@ global int     maxFruitPerCordonPosition = 1;          // pass-1 cap (empty pref
 global int     maxFruitPerCordonPositionFallback = 2;  // pass-2 cap (allow +1)
 global boolean fruitInitFromNearbyTemplate = true;     // copy init state from nearby fruit
 
+/**
+ * Opt-in Apple fruit placement plan (category "fruitPlanner"). With the default
+ * "legacy" every key below is ignored and the historical add passes run unchanged.
+ * "sitePlan" builds one placement plan per tree and management event; the same
+ * plan drives dry runs and graph edits (see FruitPlanner "SITE PLACEMENT PLAN").
+ *   "placementPlanMode": "legacy" | "sitePlan"
+ *   "startupFruitPlacement": "withLeaves" | "independent" | "off"
+ *       withLeaves  = startup fill runs inside addLeaves() (legacy coupling)
+ *       independent = startup fill runs after architecture load, whether or not
+ *                     static leaves are added
+ *       off         = no startup fruit fill (imported fruit only)
+ *   "spatialReconciliation_T1"/"_T2": plan grid/upright removals and additions
+ *       together at that twinning stage (fruit stage only)
+ *   "placementOldWoodFallback": allow old-wood cordon sites without shoot/spur
+ *       evidence after evidence sites (use is reported)
+ */
+global String  placementPlanMode = "legacy";           // "legacy" | "sitePlan"
+global String  startupFruitPlacement = "withLeaves";   // sitePlan only
+global boolean spatialReconciliation_T1 = false;       // sitePlan only
+global boolean spatialReconciliation_T2 = false;       // sitePlan only
+global boolean placementOldWoodFallback = true;        // sitePlan only
+
 global double fruitSeparationHeight = 1.7;
 /** Enable carbon-limited flower/fruitlet drop. */
 global boolean enableCarbonLimitedFruitDrop = false;
+
+/**
+ * Apple fruit initialization at the biological Flower -> Fruit conversion
+ * (model.options category "fruitInitialization").
+ * - "legacy" (key or category absent): the converted fruit is seeded from
+ *   initial.conditions FRUIT_DRY_WEIGHT/FRUIT_FRESH_WEIGHT with service age
+ *   FRUIT_AGE_AFTER_FULLBLOOM (d) and is active immediately.
+ * - "fromFlower": the fruit inherits the originating flower dry mass (mg),
+ *   water (mg) and carbon state; service age = flower-local days after flowering.
+ * - "fromInputAtDAFB": the fruit holds the flower state with no physiological
+ *   demand until orchard DAFB reaches fruitInitInputStartDAFB, then receives
+ *   the initial.conditions fruit state once (prescribed state boundary).
+ */
+global String fruitInitializationMode = "legacy";
+/** Orchard days after full bloom at which fromInputAtDAFB applies the observed state (d). */
+global double fruitInitInputStartDAFB = 34.0;
+/** Orchard full-bloom day of year; -1 derives it as START date minus FRUIT_AGE_AFTER_FULLBLOOM. */
+global int fruitInitFullBloomDOY = -1;
+/** Year of the orchard full-bloom DOY; -1 uses START_YEAR. */
+global int fruitInitFullBloomYear = -1;
+/**
+ * fromInputAtDAFB activation clock: "calendarDAFB" (orchard DAFB >= inputStartDAFB, default)
+ * or "thermalAfterFullBloom" (orchard Wang-Engel thermal time since full bloom >=
+ * inputStartThermalAfterFullBloom). The observed state keeps its inputStartDAFB age stamp in both.
+ */
+global String fruitInitActivationTimeMode = "calendarDAFB";
+/** Orchard Wang-Engel thermal d after full bloom (00:00) for thermalAfterFullBloom activation; NaN if unused. */
+global double fruitInitInputStartThermalAfterFullBloom = Double.NaN;
+/** Orchard Wang-Engel thermal time accumulated hourly since full bloom 00:00 (thermal d); 0 before full bloom, NaN if the run starts after full bloom. */
+global double orchardThermalAfterFullBloom = 0.0;
+/** Step whose hour was last added to orchardThermalAfterFullBloom (once-per-step guard). */
+global int orchardThermalLastStep = -1;
 
 
 
@@ -868,6 +922,23 @@ global double[][] vegShootLeafWidthProfile = null;
 global double[][] vegShootInternodeProfile = null;
 global double[][] vegShootPetioleProfile = null;
 global boolean organSizeProfilesLoaded = false;
+global boolean organSizeProfileInputsActive = false;
+
+// Scenario-level profile filenames are input assets, not physiological parameters.
+// The plantParameters symbols remain only for serialized-project compatibility.
+global String scenarioRosetteProfileFile = null;
+global String scenarioBourseProfileFile = null;
+global String scenarioVegShootProfileFile = null;
+global boolean scenarioRosetteProfileConfigured = false;
+global boolean scenarioBourseProfileConfigured = false;
+global boolean scenarioVegShootProfileConfigured = false;
+global String rosetteProfileSource = "not configured";
+global String bourseProfileSource = "not configured";
+global String vegShootProfileSource = "not configured";
+// Explicit leaf-size source selector (scenario_required_files.leafSizeProfileMode):
+// "legacyMatrix" (organSize_file), "shootClassProfiles" (rosette/bourse/vegetative files),
+// or "auto" when absent (legacy precedence; both sources configured is rejected as ambiguous).
+global String leafSizeProfileMode = "auto";
 global double[][] parSampling = new double[4][500]; 
 global double[][] structuralVariationShoot = new double[5][17];
 global double[][] structuralVariationLeaf = new double[3][3];
@@ -883,6 +954,7 @@ global String  berryWeight_file;
 global String  berryModelInput_file;
 global String  rootModelInput_file;
 global String  climate_file;
+/** Legacy/general organ-size matrix input; explicit Apple shoot-class profiles are separate files. */
 global String  organSize_file;
 //global String  par_sampling_file = "parameter_sampling.csv";
 global String structuralVariationShoot_file;
@@ -894,7 +966,7 @@ global String shadingFactor_file;
 global ShadingFactorTable SFT = null;
 
 public static boolean hasOrganSizeInput() {
-	return !isStringNull(organSize_file);
+	return !isStringNull(organSize_file) || organSizeProfileInputsActive;
 }
 
 private static String resolveInputPath(String path) {
@@ -906,47 +978,269 @@ private static String resolveInputPath(String path) {
 	return f.getPath();
 }
 
+public static boolean isShootClassProfileMode() {
+	return "shootClassProfiles".equals(leafSizeProfileMode);
+}
+
+public static void resolveOrganSizeProfileInputs() {
+	String mode = isStringNull(leafSizeProfileMode) ? "auto" : leafSizeProfileMode;
+	if (!"auto".equals(mode) && !"legacyMatrix".equals(mode) && !"shootClassProfiles".equals(mode)) {
+		throw new IllegalArgumentException("scenario_required_files.leafSizeProfileMode must be legacyMatrix, "
+			+ "shootClassProfiles or null: " + mode);
+	}
+	boolean anyProfileFile = (scenarioRosetteProfileConfigured && !isStringNull(scenarioRosetteProfileFile))
+		|| (scenarioBourseProfileConfigured && !isStringNull(scenarioBourseProfileFile))
+		|| (scenarioVegShootProfileConfigured && !isStringNull(scenarioVegShootProfileFile));
+	if ("shootClassProfiles".equals(mode)) {
+		// Explicit profile mode: every shoot class must name its source (the vegetative
+		// fallback included); organSize_file stays loaded only for legacy matrix readers.
+		if (isStringNull(scenarioRosetteProfileFile) || isStringNull(scenarioBourseProfileFile)
+				|| isStringNull(scenarioVegShootProfileFile)) {
+			throw new IllegalArgumentException("leafSizeProfileMode=shootClassProfiles requires rosetteProfileFile, "
+				+ "bourseProfileFile and vegShootProfileFile (declare any fallback explicitly).");
+		}
+		rosetteProfileFile = scenarioRosetteProfileFile;
+		bourseProfileFile = scenarioBourseProfileFile;
+		vegShootProfileFile = scenarioVegShootProfileFile;
+		rosetteProfileSource = "scenario_required_files (shootClassProfiles)";
+		bourseProfileSource = "scenario_required_files (shootClassProfiles)";
+		vegShootProfileSource = "scenario_required_files (shootClassProfiles)";
+		organSizeProfileInputsActive = true;
+		return;
+	}
+	if ("legacyMatrix".equals(mode) && isStringNull(organSize_file)) {
+		throw new IllegalArgumentException("leafSizeProfileMode=legacyMatrix requires organSize_file.");
+	}
+	if ("auto".equals(mode) && !isStringNull(organSize_file) && anyProfileFile) {
+		throw new IllegalArgumentException("Ambiguous leaf-size source: organSize_file and shoot-class profile files "
+			+ "are both set. Set scenario_required_files.leafSizeProfileMode to legacyMatrix or shootClassProfiles.");
+	}
+	// Legacy/general organ-size input has precedence. Explicit Apple profiles are
+	// only active when the legacy matrix input is omitted or explicitly null.
+	if (!isStringNull(organSize_file)) {
+		rosetteProfileFile = null;
+		bourseProfileFile = null;
+		vegShootProfileFile = null;
+		rosetteProfileSource = "legacy organSize_file (direct)";
+		bourseProfileSource = "legacy organSize_file (direct)";
+		vegShootProfileSource = "legacy organSize_file (direct)";
+		organSizeProfileInputsActive = false;
+		if (scenarioRosetteProfileConfigured || scenarioBourseProfileConfigured || scenarioVegShootProfileConfigured) {
+			if (printFlag) {
+				println("[organ-size] explicit shoot-class profiles ignored because leafSizeProfileMode=legacyMatrix: " + organSize_file);
+			}
+		}
+		return;
+	}
+
+	if (scenarioRosetteProfileConfigured) {
+		rosetteProfileFile = scenarioRosetteProfileFile;
+		rosetteProfileSource = isStringNull(rosetteProfileFile)
+			? "scenario_required_files (disabled)" : "scenario_required_files";
+	} else {
+		rosetteProfileFile = null;
+		rosetteProfileSource = "not configured";
+	}
+
+	if (scenarioBourseProfileConfigured) {
+		bourseProfileFile = scenarioBourseProfileFile;
+		bourseProfileSource = isStringNull(bourseProfileFile)
+			? "scenario_required_files (disabled)" : "scenario_required_files";
+	} else {
+		bourseProfileFile = null;
+		bourseProfileSource = "not configured";
+	}
+
+	if (scenarioVegShootProfileConfigured) {
+		vegShootProfileFile = scenarioVegShootProfileFile;
+		vegShootProfileSource = isStringNull(vegShootProfileFile)
+			? "scenario_required_files (disabled)" : "scenario_required_files";
+	} else {
+		vegShootProfileFile = null;
+		vegShootProfileSource = "not configured";
+	}
+
+	organSizeProfileInputsActive = !isStringNull(rosetteProfileFile)
+		|| !isStringNull(bourseProfileFile)
+		|| !isStringNull(vegShootProfileFile);
+}
+
+private static void clearOrganSizeProfiles() {
+	rosetteLeafProfile = null;
+	rosetteLeafLengthProfile = null;
+	rosetteLeafWidthProfile = null;
+	rosetteInternodeProfile = null;
+	rosettePetioleProfile = null;
+	bourseLeafProfile = null;
+	bourseLeafLengthProfile = null;
+	bourseLeafWidthProfile = null;
+	bourseInternodeProfile = null;
+	boursePetioleProfile = null;
+	vegShootLeafProfile = null;
+	vegShootLeafLengthProfile = null;
+	vegShootLeafWidthProfile = null;
+	vegShootInternodeProfile = null;
+	vegShootPetioleProfile = null;
+}
+
 public static void ensureOrganSizeProfilesLoaded() {
 	if (organSizeProfilesLoaded) return;
+	clearOrganSizeProfiles();
+	if (!isStringNull(organSize_file) && !isShootClassProfileMode()) {
+		// The legacy matrix was loaded directly in readCsvFiles(); do not reinterpret
+		// it as three Apple shoot-class profile files.
+		organSizeProfilesLoaded = true;
+		reportLeafSizePreflight();
+		return;
+	}
 	if (!hasOrganSizeInput()) return;
 
 	String rosettePath = resolveInputPath(rosetteProfileFile);
 	String boursePath = resolveInputPath(bourseProfileFile);
 	String vegPath = resolveInputPath(vegShootProfileFile);
 
-	if (isStringNull(rosettePath)) {
-		throw new RuntimeException("organ-size input is active but rosetteProfileFile is not configured");
+	if (!isStringNull(rosettePath)) {
+		rosetteLeafProfile = loadProfile(rosettePath, "leaf.rank", "leaf.area");
+		if (isShootClassProfileMode()) {
+			// Explicit profiles must define the observed geometry; a missing column is an error.
+			rosetteLeafLengthProfile = loadProfile(rosettePath, "leaf.rank", "leaf.length");
+			rosetteLeafWidthProfile = loadProfile(rosettePath, "leaf.rank", "leaf.width");
+		} else {
+			rosetteLeafLengthProfile = loadOptionalProfile(rosettePath, "leaf.rank", "leaf.length");
+			rosetteLeafWidthProfile = loadOptionalProfile(rosettePath, "leaf.rank", "leaf.width");
+		}
+		rosetteInternodeProfile = loadOptionalProfile(rosettePath, "leaf.rank", "internode.length");
+		rosettePetioleProfile = loadOptionalProfile(rosettePath, "leaf.rank", "petile.length");
 	}
-	if (isStringNull(boursePath)) {
-		throw new RuntimeException("organ-size input is active but bourseProfileFile is not configured");
+	if (!isStringNull(boursePath)) {
+		bourseLeafProfile = loadProfile(boursePath, "leaf.rank", "leaf.area");
+		if (isShootClassProfileMode()) {
+			// Explicit profiles must define the observed geometry; a missing column is an error.
+			bourseLeafLengthProfile = loadProfile(boursePath, "leaf.rank", "leaf.length");
+			bourseLeafWidthProfile = loadProfile(boursePath, "leaf.rank", "leaf.width");
+		} else {
+			bourseLeafLengthProfile = loadOptionalProfile(boursePath, "leaf.rank", "leaf.length");
+			bourseLeafWidthProfile = loadOptionalProfile(boursePath, "leaf.rank", "leaf.width");
+		}
+		bourseInternodeProfile = loadOptionalProfile(boursePath, "leaf.rank", "internode.length");
+		boursePetioleProfile = loadOptionalProfile(boursePath, "leaf.rank", "petile.length");
 	}
-
-	rosetteLeafProfile = loadProfile(rosettePath, "leaf.rank", "leaf.area");
-	rosetteLeafLengthProfile = loadProfile(rosettePath, "leaf.rank", "leaf.length");
-	rosetteLeafWidthProfile = loadProfile(rosettePath, "leaf.rank", "leaf.width");
-	rosetteInternodeProfile = loadProfile(rosettePath, "leaf.rank", "internode.length");
-	rosettePetioleProfile = loadOptionalProfile(rosettePath, "leaf.rank", "petile.length");
-	bourseLeafProfile = loadProfile(boursePath, "leaf.rank", "leaf.area");
-	bourseLeafLengthProfile = loadProfile(boursePath, "leaf.rank", "leaf.length");
-	bourseLeafWidthProfile = loadProfile(boursePath, "leaf.rank", "leaf.width");
-	bourseInternodeProfile = loadProfile(boursePath, "leaf.rank", "internode.length");
-	boursePetioleProfile = loadOptionalProfile(boursePath, "leaf.rank", "petile.length");
 	if (!isStringNull(vegPath)) {
 		vegShootLeafProfile = loadProfile(vegPath, "leaf.rank", "leaf.area");
-		vegShootLeafLengthProfile = loadProfile(vegPath, "leaf.rank", "leaf.length");
-		vegShootLeafWidthProfile = loadProfile(vegPath, "leaf.rank", "leaf.width");
-		vegShootInternodeProfile = loadProfile(vegPath, "leaf.rank", "internode.length");
+		if (isShootClassProfileMode()) {
+			// Explicit profiles must define the observed geometry; a missing column is an error.
+			vegShootLeafLengthProfile = loadProfile(vegPath, "leaf.rank", "leaf.length");
+			vegShootLeafWidthProfile = loadProfile(vegPath, "leaf.rank", "leaf.width");
+		} else {
+			vegShootLeafLengthProfile = loadOptionalProfile(vegPath, "leaf.rank", "leaf.length");
+			vegShootLeafWidthProfile = loadOptionalProfile(vegPath, "leaf.rank", "leaf.width");
+		}
+		vegShootInternodeProfile = loadOptionalProfile(vegPath, "leaf.rank", "internode.length");
 		vegShootPetioleProfile = loadOptionalProfile(vegPath, "leaf.rank", "petile.length");
-	} else {
-		vegShootLeafProfile = null;
-		vegShootLeafLengthProfile = null;
-		vegShootLeafWidthProfile = null;
-		vegShootInternodeProfile = null;
-		vegShootPetioleProfile = null;
+	}
+	if (isShootClassProfileMode()) {
+		validateShootClassProfile("rosette", rosettePath, rosetteLeafProfile, rosetteLeafLengthProfile, rosetteLeafWidthProfile);
+		validateShootClassProfile("bourse", boursePath, bourseLeafProfile, bourseLeafLengthProfile, bourseLeafWidthProfile);
+		validateShootClassProfile("vegetative", vegPath, vegShootLeafProfile, vegShootLeafLengthProfile, vegShootLeafWidthProfile);
 	}
 	organSizeProfilesLoaded = true;
+	reportLeafSizePreflight();
 	if (printFlag) {
-		println("[organ-size] loaded profiles: rosette=" + rosettePath + ", bourse=" + boursePath + ", vegetative=" + vegPath);
+		println("[organ-size] rosette profile: " + (rosettePath == null ? "<disabled>" : rosettePath) + " [" + rosetteProfileSource + "]");
+		println("[organ-size] bourse profile: " + (boursePath == null ? "<disabled>" : boursePath) + " [" + bourseProfileSource + "]");
+		println("[organ-size] vegetative profile: " + (vegPath == null ? "<disabled>" : vegPath) + " [" + vegShootProfileSource + "]");
+	}
+}
+
+/** SHA-256 (hex) of an input file, or "unreadable". */
+public static String fileSha256(String path) {
+	if (isStringNull(path)) return "none";
+	FileInputStream stream = null;  // not "in": reserved in XL
+	try {
+		java.security.MessageDigest md = java.security.MessageDigest.getInstance("SHA-256");
+		stream = new FileInputStream(path);
+		byte[] buf = new byte[8192];
+		int n;
+		while ((n = stream.read(buf)) > 0) md.update(buf, 0, n);
+		byte[] d = md.digest();
+		StringBuffer sb = new StringBuffer();
+		for (int i = 0; i < d.length; i++) {
+			String h = Integer.toHexString(d[i] & 0xff);
+			if (h.length() == 1) sb.append('0');
+			sb.append(h);
+		}
+		return sb.toString();
+	} catch (Exception e) {
+		return "unreadable";
+	} finally {
+		if (stream != null) { try { stream.close(); } catch (IOException ioe) { } }
+	}
+}
+
+/** Explicit profiles: ranks 1-based and strictly increasing; length, width and area finite and positive (m, m, m2). */
+private static void validateShootClassProfile(String label, String path, double[][] area, double[][] length, double[][] width) {
+	int n = validateShootClassProfileColumn(label, path, area, "leaf.area");
+	if (validateShootClassProfileColumn(label, path, length, "leaf.length") != n
+			|| validateShootClassProfileColumn(label, path, width, "leaf.width") != n) {
+		throw new IllegalArgumentException(label + " leaf profile columns have different rank counts: " + path);
+	}
+}
+
+/** Validate one loaded profile column and return its row count. */
+private static int validateShootClassProfileColumn(String label, String path, double[][] p, String column) {
+	if (p == null || p.length < 2 || p[0].length == 0 || p[0].length != p[1].length) {
+		throw new IllegalArgumentException("Invalid " + label + " leaf profile column " + column + ": " + path);
+	}
+	for (int i = 0; i < p[0].length; i++) {
+		if (p[0][i] < 1.0 || (i > 0 && p[0][i] <= p[0][i - 1])) {
+			throw new IllegalArgumentException(label + " leaf profile ranks must be 1-based and strictly increasing: " + path);
+		}
+		if (!(p[1][i] > 0.0) || Double.isInfinite(p[1][i])) {
+			throw new IllegalArgumentException(label + " leaf profile " + column + " must be finite and positive at rank "
+				+ p[0][i] + ": " + path);
+		}
+	}
+	return p[0].length;
+}
+
+/** One-line description of a loaded profile for the preflight report. */
+private static String describeProfile(String path, double[][] area, double[][] length) {
+	if (area == null) return "<none>";
+	int n = area[0].length;
+	double lMin = Double.NaN;
+	double lMax = Double.NaN;
+	if (length != null && length[1].length > 0) {
+		lMin = length[1][0]; lMax = length[1][0];
+		for (int i = 1; i < length[1].length; i++) {
+			lMin = Math.min(lMin, length[1][i]); lMax = Math.max(lMax, length[1][i]);
+		}
+	}
+	return path + " sha256=" + fileSha256(path) + " ranks=" + area[0][0] + "-" + area[0][n - 1] + " (n=" + n
+		+ ", beyond last rank reuses last row) length_m=" + lMin + "-" + lMax;
+}
+
+/** Always-printed leaf-size configuration preflight (mode, sources, checksums, ranks, multiplier). */
+public static void reportLeafSizePreflight() {
+	// Mirrors Organ.actualToPotentialSize(): in potentialFromActual mode the multiplier scales
+	// length and width in every growth mode (P/W/WC).
+	boolean scaled = "potentialFromActual".equalsIgnoreCase(leafSizeMode);
+	double effective = scaled ? potentialLengthMultiplier : 1.0;
+	println("[leaf-size-preflight] leafSizeProfileMode=" + leafSizeProfileMode
+		+ " effectiveSource=" + (isShootClassProfileMode() ? "shootClassProfiles"
+			: (!isStringNull(organSize_file) ? "legacyMatrix" : (organSizeProfileInputsActive ? "shootClassProfiles(auto)" : "none")))
+		+ " organGrowthMethod=" + organGrowthMethod + " leafSizeMode=" + leafSizeMode
+		+ " potentialLengthMultiplier=" + potentialLengthMultiplier
+		+ " effectiveLengthWidthMultiplier=" + effective
+		+ " effectiveAreaMultiplier=" + (effective * effective));
+	if (!isStringNull(organSize_file)) {
+		String legacyPath = resolveInputPath(organSize_file);
+		println("[leaf-size-preflight] organSize_file=" + legacyPath + " sha256=" + fileSha256(legacyPath)
+			+ (isShootClassProfileMode() ? " (legacy matrix readers only; not used for dynamic Apple leaf targets)" : ""));
+	}
+	if (organSizeProfileInputsActive) {
+		println("[leaf-size-preflight] rosette=" + describeProfile(resolveInputPath(rosetteProfileFile), rosetteLeafProfile, rosetteLeafLengthProfile));
+		println("[leaf-size-preflight] bourse=" + describeProfile(resolveInputPath(bourseProfileFile), bourseLeafProfile, bourseLeafLengthProfile));
+		println("[leaf-size-preflight] vegetative=" + describeProfile(resolveInputPath(vegShootProfileFile), vegShootLeafProfile, vegShootLeafLengthProfile));
 	}
 }
 
@@ -958,6 +1252,17 @@ public static boolean isNumeric(String v) {
 	} catch (NumberFormatException e) {
 		return false;
 	}
+}
+
+private static int organSizeProfileColumnIndex(String column) {
+	if (column == null) return -1;
+	if (column.equalsIgnoreCase("leaf.rank")) return 0;
+	if (column.equalsIgnoreCase("leaf.length")) return 1;
+	if (column.equalsIgnoreCase("leaf.width")) return 2;
+	if (column.equalsIgnoreCase("internode.length")) return 3;
+	if (column.equalsIgnoreCase("petile.length")) return 4;
+	if (column.equalsIgnoreCase("leaf.area")) return 5;
+	return -1;
 }
 
 public static double[][] loadProfile(String path, String xColumn, String yColumn) {
@@ -994,7 +1299,10 @@ public static double[][] loadProfile(String path, String xColumn, String yColumn
 					continue;
 				}
 				xIdx = 0;
-				yIdx = 1;
+				// Headerless legacy profiles use the existing six-column organ-size layout;
+				// preserve the source rank basis (including valid 0-based inputs).
+				yIdx = organSizeProfileColumnIndex(yColumn);
+				if (yIdx < 0) yIdx = 1;
 			}
 			if (xIdx >= parts.length || yIdx >= parts.length) continue;
 			double x = Double.parseDouble(parts[xIdx].trim());
@@ -1828,9 +2136,203 @@ private static String resolveFruitModule(CategoryStore config) {
 	return legacyModule;
 }
 
+/**
+ * Read and validate the optional "fruitInitialization" category.
+ * An absent category or mode keeps the legacy conversion behaviour.
+ */
+private static void loadFruitInitializationOptions(CategoryStore config) {
+	fruitInitializationMode = "legacy";
+	fruitInitInputStartDAFB = 34.0;
+	fruitInitFullBloomDOY = -1;
+	fruitInitFullBloomYear = -1;
+	fruitInitActivationTimeMode = "calendarDAFB";
+	fruitInitInputStartThermalAfterFullBloom = Double.NaN;
+	orchardThermalAfterFullBloom = 0.0;
+	orchardThermalLastStep = -1;
+	boolean hasCategory = true;
+	try {
+		config.setCategoryContext("fruitInitialization");
+	} catch (RuntimeException e) {
+		// Compatibility fallback: legacy model options omit this category.
+		hasCategory = false;
+	}
+	String rawMode = null;
+	if (hasCategory) {
+		try {
+			rawMode = config.getString("mode");
+		} catch (KeyNotFoundException e) {
+			// Compatibility fallback: an absent mode keeps legacy behaviour.
+			rawMode = null;
+		}
+		try {
+			fruitInitInputStartDAFB = config.getDouble("inputStartDAFB", fruitInitInputStartDAFB);
+		} catch (RuntimeException e) {
+			// Compatibility fallback: null/absent keeps the 34 DAFB default.
+			fruitInitInputStartDAFB = 34.0;
+		}
+		try {
+			fruitInitFullBloomDOY = config.getInteger("fullBloomDOY", fruitInitFullBloomDOY);
+		} catch (RuntimeException e) {
+			// Compatibility fallback: null/absent derives full bloom from START date.
+			fruitInitFullBloomDOY = -1;
+		}
+		try {
+			fruitInitFullBloomYear = config.getInteger("fullBloomYear", fruitInitFullBloomYear);
+		} catch (RuntimeException e) {
+			// Compatibility fallback: null/absent uses START_YEAR.
+			fruitInitFullBloomYear = -1;
+		}
+		String rawActivation = null;
+		try {
+			rawActivation = config.getString("activationTimeMode");
+		} catch (RuntimeException e) {
+			// Compatibility fallback: absent keeps the calendar orchard-DAFB activation.
+			rawActivation = null;
+		}
+		if (rawActivation != null && rawActivation.trim().length() > 0 && !"null".equalsIgnoreCase(rawActivation.trim())) {
+			fruitInitActivationTimeMode = rawActivation.trim();
+		}
+		try {
+			fruitInitInputStartThermalAfterFullBloom = config.getDouble("inputStartThermalAfterFullBloom",
+				fruitInitInputStartThermalAfterFullBloom);
+		} catch (RuntimeException e) {
+			// Compatibility fallback: null/absent threshold; only valid with calendarDAFB activation.
+			fruitInitInputStartThermalAfterFullBloom = Double.NaN;
+		}
+	}
+	if (rawMode != null && rawMode.trim().length() > 0 && !"null".equalsIgnoreCase(rawMode.trim())) {
+		String normalized = rawMode.trim();
+		if (!"legacy".equals(normalized) && !"fromFlower".equals(normalized)
+			&& !"fromInputAtDAFB".equals(normalized)) {
+			throw new IllegalArgumentException("Unknown fruitInitialization.mode '" + rawMode
+				+ "'. Accepted values: fromFlower, fromInputAtDAFB, legacy");
+		}
+		fruitInitializationMode = normalized;
+	}
+	if (Double.isNaN(fruitInitInputStartDAFB) || Double.isInfinite(fruitInitInputStartDAFB)
+		|| fruitInitInputStartDAFB < 0.0) {
+		throw new IllegalArgumentException("fruitInitialization.inputStartDAFB must be a finite value >= 0 d; got "
+			+ fruitInitInputStartDAFB);
+	}
+	if (fruitInitFullBloomDOY != -1) {
+		int bloomYear = (fruitInitFullBloomYear > 0) ? fruitInitFullBloomYear : START_YEAR;
+		try {
+			java.time.LocalDate.ofYearDay(bloomYear, fruitInitFullBloomDOY);
+		} catch (RuntimeException e) {
+			throw new IllegalArgumentException("fruitInitialization.fullBloomDOY=" + fruitInitFullBloomDOY
+				+ " is not a valid day of year " + bloomYear);
+		}
+	}
+	if (!"legacy".equals(fruitInitializationMode) && "complexBerry".equals(fruitModule)
+		&& "apple".equals(species)) {
+		throw new IllegalArgumentException("fruitInitialization.mode=" + fruitInitializationMode
+			+ " is unsupported with fruitModule=complexBerry: BerryComplex has no flower-state"
+			+ " or prescribed-state initialization at Apple Flower conversion. Use legacy, simpleFruit or virtualFruit.");
+	}
+	if (!"calendarDAFB".equals(fruitInitActivationTimeMode)
+		&& !"thermalAfterFullBloom".equals(fruitInitActivationTimeMode)) {
+		throw new IllegalArgumentException("Unknown fruitInitialization.activationTimeMode '"
+			+ fruitInitActivationTimeMode + "'. Accepted values: calendarDAFB, thermalAfterFullBloom");
+	}
+	if ("thermalAfterFullBloom".equals(fruitInitActivationTimeMode)) {
+		if (Double.isNaN(fruitInitInputStartThermalAfterFullBloom) || Double.isInfinite(fruitInitInputStartThermalAfterFullBloom)
+			|| fruitInitInputStartThermalAfterFullBloom <= 0.0) {
+			throw new IllegalArgumentException("fruitInitialization.activationTimeMode=thermalAfterFullBloom requires a positive"
+				+ " inputStartThermalAfterFullBloom (Wang-Engel thermal d since orchard full bloom); got "
+				+ fruitInitInputStartThermalAfterFullBloom);
+		}
+		if (fruitInitFullBloomDOY == -1) {
+			throw new IllegalArgumentException("fruitInitialization.activationTimeMode=thermalAfterFullBloom requires an explicit"
+				+ " fullBloomDOY: a derived full bloom (late start) has no simulated thermal time before the run start.");
+		}
+		int bloomYear = (fruitInitFullBloomYear > 0) ? fruitInitFullBloomYear : START_YEAR;
+		if (java.time.LocalDate.ofYearDay(START_YEAR, START_DAY).isAfter(java.time.LocalDate.ofYearDay(bloomYear, fruitInitFullBloomDOY))) {
+			throw new IllegalArgumentException("fruitInitialization.activationTimeMode=thermalAfterFullBloom requires the run to start"
+				+ " on or before full bloom (START " + START_YEAR + "-" + START_DAY + ", full bloom " + bloomYear + "-"
+				+ fruitInitFullBloomDOY + "); use calendarDAFB for late starts.");
+		}
+	}
+	if ("fromInputAtDAFB".equals(fruitInitializationMode) && fruitInitFullBloomDOY == -1) {
+		println("[Config] WARN: fruitInitialization.mode=fromInputAtDAFB without fullBloomDOY derives orchard full bloom"
+			+ " as START date - FRUIT_AGE_AFTER_FULLBLOOM, which is valid only for late-start runs that begin at that DAFB."
+			+ " Set fullBloomDOY for runs that start before bloom.");
+	}
+	if ("fromFlower".equals(fruitInitializationMode) && inputVesselConditions && "virtualFruit".equals(fruitModule)) {
+		println("[Config] WARN: fruitInitialization.mode=fromFlower with inputVesselConditions=true starts VirtualFruit at"
+			+ " flower-local fruitingDaysAfterBloom; it must not precede the first age_d of virtualFruitModelInput_file"
+			+ " (earlier ages read the file's last row).");
+	}
+	if (!"legacy".equals(fruitInitializationMode) && !"apple".equals(species)) {
+		println("[Config] WARN: fruitInitialization.mode=" + fruitInitializationMode
+			+ " only affects Apple Flower-to-Fruit conversion; species=" + species + " keeps its fruit creation path.");
+	}
+	println("[Config] fruitInitialization mode=" + fruitInitializationMode
+		+ (hasCategory && rawMode != null ? "" : " (absent: legacy FRUIT_DRY_WEIGHT/FRUIT_AGE_AFTER_FULLBLOOM seeding at conversion)")
+		+ " inputStartDAFB=" + fruitInitInputStartDAFB
+		+ " fullBloomDOY=" + (fruitInitFullBloomDOY > 0 ? String.valueOf(fruitInitFullBloomDOY)
+			: "derived(START date - FRUIT_AGE_AFTER_FULLBLOOM)")
+		+ " fullBloomYear=" + (fruitInitFullBloomYear > 0 ? String.valueOf(fruitInitFullBloomYear) : "START_YEAR")
+		+ " activationTimeMode=" + fruitInitActivationTimeMode
+		+ ("thermalAfterFullBloom".equals(fruitInitActivationTimeMode)
+			? " inputStartThermalAfterFullBloom=" + fruitInitInputStartThermalAfterFullBloom + " thermal d" : ""));
+}
+
+/**
+ * Orchard full-bloom reference as an epoch day. Resolved lazily because
+ * FRUIT_AGE_AFTER_FULLBLOOM is read from initial conditions after model options.
+ */
+public static long resolveOrchardFullBloomEpochDay() {
+	if (fruitInitFullBloomDOY > 0) {
+		int bloomYear = (fruitInitFullBloomYear > 0) ? fruitInitFullBloomYear : START_YEAR;
+		return java.time.LocalDate.ofYearDay(bloomYear, fruitInitFullBloomDOY).toEpochDay();
+	}
+	// Late-start convention: the run starts FRUIT_AGE_AFTER_FULLBLOOM days after orchard full bloom.
+	return java.time.LocalDate.ofYearDay(START_YEAR, START_DAY)
+		.minusDays(FRUIT_AGE_AFTER_FULLBLOOM).toEpochDay();
+}
+
+/**
+ * Add the current hour's Wang-Engel increment (thermal d) to orchardThermalAfterFullBloom once per
+ * step, from orchard full bloom 00:00 on; the hour convention matches organ ageTd (calcAge).
+ * NaN for runs that start after full bloom (late starts); an unresolvable full-bloom calendar
+ * leaves the accumulator unchanged.
+ */
+public static void accumulateOrchardThermalAfterFullBloom() {
+	if (orchardThermalLastStep == step) return;
+	boolean firstStep = (orchardThermalLastStep == -1);
+	orchardThermalLastStep = step;
+	try {
+		double dafb = getOrchardDAFB();
+		if (firstStep && dafb > 1.5 / 24.0) {
+			// Run starts after full bloom: pre-run thermal time is unknown, so report NaN, not a partial sum.
+			orchardThermalAfterFullBloom = Double.NaN;
+		}
+		if (dafb >= 0.0) {
+			orchardThermalAfterFullBloom += wangEngelTempFunction(Ta, MIN_TEMP, OPT_TEMP, MAX_TEMP, REFTMP) * DT;
+		}
+	} catch (RuntimeException e) {
+		// Compatibility guard: legacy runs without a resolvable full bloom keep 0.
+	}
+}
+
+/** True once the fromInputAtDAFB orchard event is reached on the configured activation clock. */
+public static boolean orchardInputEventReached(double orchardDAFB) {
+	if (Double.isNaN(orchardDAFB) || Double.isInfinite(orchardDAFB)) return false;
+	if ("thermalAfterFullBloom".equals(fruitInitActivationTimeMode)) {
+		return orchardDAFB >= 0.0 && orchardThermalAfterFullBloom >= fruitInitInputStartThermalAfterFullBloom;
+	}
+	return orchardDAFB >= fruitInitInputStartDAFB;
+}
+
+/** Current orchard days after full bloom, including the hour fraction (d). */
+public static double getOrchardDAFB() {
+	long today = java.time.LocalDate.ofYearDay(year, dayOfYear).toEpochDay();
+	return (double) (today - resolveOrchardFullBloomEpochDay()) + hourOfDay / 24.0;
+}
+
 private static void loadProperties(String file_name) {
 
-	CategoryStore config = ((DocumentCategoryNameGroup) CONFIG.getGroup(file_name, 
+	CategoryStore config = ((DocumentCategoryNameGroup) CONFIG.getGroup(file_name,
 			DocumentCategoryNameGroup.class)).getCategoryStore();
 
 	// file configuration
@@ -1974,12 +2476,56 @@ private static void loadProperties(String file_name) {
 	
 	//Choose the stomata response function to water potential
 	stomataWaterResFunction = config.getInteger("stomataWaterResFunction", 1);
+	try {
+		fruitWaterCouplingMode = config.getString("fruitWaterCouplingMode", "none");
+	} catch (RuntimeException e) {
+		// Compatibility fallback: legacy option files omit the opt-in fruit water coupling.
+		fruitWaterCouplingMode = "none";
+	}
+	try {
+		rootUptakeAllocationMode = config.getString("rootUptakeAllocationMode", "currentHourBalance");
+	} catch (RuntimeException e) {
+		// Compatibility fallback: option files without the key use the current-hour balance.
+		rootUptakeAllocationMode = "currentHourBalance";
+	}
+	// Aliases: names used before 13 Nov 2026.
+	if ("hydraulic".equals(rootUptakeAllocationMode)) rootUptakeAllocationMode = "currentHourBalance";
+	if ("gradient".equals(rootUptakeAllocationMode)) rootUptakeAllocationMode = "previousGradient";
+	if (!"currentHourBalance".equals(rootUptakeAllocationMode) && !"previousGradient".equals(rootUptakeAllocationMode)) {
+		println("[Config] WARN: unknown rootUptakeAllocationMode='" + rootUptakeAllocationMode + "'; using currentHourBalance");
+		rootUptakeAllocationMode = "currentHourBalance";
+	}
+	if (!"none".equals(fruitWaterCouplingMode) && !"laggedPrevious".equals(fruitWaterCouplingMode)) {
+		println("[Config] WARN: unknown fruitWaterCouplingMode='" + fruitWaterCouplingMode + "'; using none");
+		fruitWaterCouplingMode = "none";
+	}
+	try {
+		waterloggingContinuationPolicy = config.getString("waterloggingContinuationPolicy", "strict");
+	} catch (RuntimeException e) {
+		// Compatibility fallback: option files without the key keep strict Feddes equality.
+		waterloggingContinuationPolicy = "strict";
+	}
+	if (!"strict".equals(waterloggingContinuationPolicy) && !"bounded".equals(waterloggingContinuationPolicy)) {
+		// A misspelt policy must not silently change whether waterlogged hours stop the run.
+		throw new IllegalArgumentException("waterloggingContinuationPolicy must be strict or bounded, got '"
+			+ waterloggingContinuationPolicy + "'");
+	}
 	
 	//dynamic growth, yield estimation, Carbon transport
 	useStaticArc = config.getBoolean("useStaticArc", true);
 	usePhenology = config.getBoolean("usePhenology", false);
 	useYieldEst = config.getBoolean("useYieldEst", false);
 	useCTRAM = config.getBoolean("useCTRAM", false);
+	try {
+		carbonTransportContinuationPolicy = config.getString("carbonTransportContinuationPolicy", "strict");
+	} catch (KeyNotFoundException missing) {
+		// Legacy scenarios use the normal solve and its existing retry.
+		carbonTransportContinuationPolicy = "strict";
+	}
+	if (!"strict".equals(carbonTransportContinuationPolicy) && !"bounded".equals(carbonTransportContinuationPolicy)) {
+		throw new IllegalArgumentException("carbonTransportContinuationPolicy must be strict or bounded, got '"
+			+ carbonTransportContinuationPolicy + "'");
+	}
 	useStructuralVariation = config.getBoolean("useStructuralVariation", false);
 
 	//does not need to show in DHS console,
@@ -2175,6 +2721,37 @@ private static void loadProperties(String file_name) {
 	if (negativeCarbonWoodySecondaryGrowthScale > 1.0) {
 		negativeCarbonWoodySecondaryGrowthScale = 1.0;
 	}
+	try {
+		config.setCategoryContext("carbon_balance_controls");
+		commonPoolFruitExchangeMode = config.getString("commonPoolFruitExchangeMode", "nativeExact");
+		commonPoolFruitMaxForcingMismatchFraction = config.getDouble(
+			"commonPoolFruitMaxForcingMismatchFraction", 0.0);
+	} catch (RuntimeException e) {
+		// Compatibility fallback: legacy option files omit the opt-in fruit exchange mode.
+		commonPoolFruitExchangeMode = "nativeExact";
+		commonPoolFruitMaxForcingMismatchFraction = 0.0;
+	}
+	// An unusable setting never enables the approximation: resolve to the exact solver.
+	if (!"nativeExact".equals(commonPoolFruitExchangeMode)
+			&& !"laggedPredictor".equals(commonPoolFruitExchangeMode)) {
+		println("[Config] WARN: unknown commonPoolFruitExchangeMode='" + commonPoolFruitExchangeMode
+			+ "'; using nativeExact");
+		commonPoolFruitExchangeMode = "nativeExact";
+	}
+	if (Double.isNaN(commonPoolFruitMaxForcingMismatchFraction)
+			|| Double.isInfinite(commonPoolFruitMaxForcingMismatchFraction)
+			|| commonPoolFruitMaxForcingMismatchFraction < 0.0
+			|| commonPoolFruitMaxForcingMismatchFraction >= 1.0) {
+		println("[Config] WARN: commonPoolFruitMaxForcingMismatchFraction="
+			+ commonPoolFruitMaxForcingMismatchFraction
+			+ " is outside [0,1); using nativeExact with 0.0");
+		commonPoolFruitExchangeMode = "nativeExact";
+		commonPoolFruitMaxForcingMismatchFraction = 0.0;
+	}
+	if (!"laggedPredictor".equals(commonPoolFruitExchangeMode)) {
+		// The mismatch fraction is meaningful for laggedPredictor only.
+		commonPoolFruitMaxForcingMismatchFraction = 0.0;
+	}
 	config.setCategoryContext("model_functionality");
 	
 	//not well developed 
@@ -2287,6 +2864,9 @@ private static void loadProperties(String file_name) {
 	START_DAY = config.getInteger("START_DAY", 305);
 	START_YEAR = config.getInteger("START_YEAR", 2021);
 	START_HOUR = config.getInteger("hourOfDay", 0);
+	// This also guards the synthetic clock before its first-step advancement.
+	if (START_HOUR < 0 || START_HOUR > 23)
+		throw new IllegalArgumentException("simulation_time.hourOfDay requires end labels 0..23; convert D,24 to (D+1),00 upstream");
 	int harvestDOY = config.getInteger("harvestDOY", 30);
 	
 	harvestDAWS = calcDaysSinceWinterSolstice(START_YEAR, harvestDOY, latitude);
@@ -2300,6 +2880,18 @@ private static void loadProperties(String file_name) {
 	
 	halt = config.getInteger("halt", 1);
 	hourOfDay = config.getInteger("hourOfDay", 0);
+
+	// Optional run seed (-) for the model's random streams; reset at every init().
+	try {
+		int configuredSeed = config.getInteger("RNG_SEED");
+		RNG_SEED = configuredSeed;
+	} catch (KeyNotFoundException e) {
+		// Compatibility fallback: absent key keeps the historical fixed seed.
+		RNG_SEED = 12345L;
+	} catch (RuntimeException e) {
+		println("Warning: invalid simulation_time.RNG_SEED; using 12345: " + e.getMessage());
+		RNG_SEED = 12345L;
+	}
 
 	
 	//plant_morphology = 0("//plant_morphology");
@@ -2344,7 +2936,53 @@ private static void loadProperties(String file_name) {
 	virtualFruitParameter_file = config.getString("virtualFruitParameter_file", "Apple_GrSu_JZ.properties");
 	virtualFruitModelInput_file = config.getString("virtualFruitModelInput_file", "Exp2022_Niemann_Havelock_North_Royal_Gala_fruit.csv");
 	
-	organSize_file = config.getString("organSize_file", "Exp2022_Blenheim_PN_organSize.csv");
+	try {
+		organSize_file = config.getString("organSize_file");
+	} catch (KeyNotFoundException e) {
+		// Compatibility fallback: omitted legacy key retains the historical general organ-size input.
+		organSize_file = "Exp2022_Blenheim_PN_organSize.csv";
+	}
+	scenarioRosetteProfileFile = null;
+	scenarioBourseProfileFile = null;
+	scenarioVegShootProfileFile = null;
+	scenarioRosetteProfileConfigured = false;
+	scenarioBourseProfileConfigured = false;
+	scenarioVegShootProfileConfigured = false;
+	try {
+		scenarioRosetteProfileFile = config.getString("rosetteProfileFile");
+		scenarioRosetteProfileConfigured = true;
+	} catch (KeyNotFoundException e) {
+		// Compatibility fallback: older model-options files omit shoot-class profiles.
+	} catch (RuntimeException e) {
+		throw new IllegalArgumentException("scenario_required_files.rosetteProfileFile must be a string or null: " + e.getMessage(), e);
+	}
+	try {
+		scenarioBourseProfileFile = config.getString("bourseProfileFile");
+		scenarioBourseProfileConfigured = true;
+	} catch (KeyNotFoundException e) {
+		// Compatibility fallback: older model-options files omit shoot-class profiles.
+	} catch (RuntimeException e) {
+		throw new IllegalArgumentException("scenario_required_files.bourseProfileFile must be a string or null: " + e.getMessage(), e);
+	}
+	try {
+		scenarioVegShootProfileFile = config.getString("vegShootProfileFile");
+		scenarioVegShootProfileConfigured = true;
+	} catch (KeyNotFoundException e) {
+		// Compatibility fallback: older model-options files omit shoot-class profiles.
+	} catch (RuntimeException e) {
+		throw new IllegalArgumentException("scenario_required_files.vegShootProfileFile must be a string or null: " + e.getMessage(), e);
+	}
+	// Optional explicit leaf-size source selector; absent or null keeps the legacy precedence rule.
+	try {
+		String configuredMode = config.getString("leafSizeProfileMode");
+		leafSizeProfileMode = isStringNull(configuredMode) ? "auto" : configuredMode.trim();
+	} catch (KeyNotFoundException e) {
+		leafSizeProfileMode = "auto";
+	} catch (RuntimeException e) {
+		throw new IllegalArgumentException("scenario_required_files.leafSizeProfileMode must be a string or null: " + e.getMessage(), e);
+	}
+	organSizeProfilesLoaded = false;
+	organSizeProfileInputsActive = false;
 	berryWeight_file = config.getString("berryWeight_file", null);
 	structuralVariationShoot_file = config.getString("structuralVariationShoot_file", null);
 	structuralVariationLeaf_file = config.getString("structuralVariationLeaf_file", null);
@@ -2450,6 +3088,14 @@ private static void loadProperties(String file_name) {
 	if (outputOrganArrayEveryNDays <= 0) {
 		outputOrganArrayEveryNDays = 1;
 	}
+	// compatibility guard: legacy option files omit hourly organ-array mode
+	try {
+		outputOrganArrayHourly = config.getBoolean("outputOrganArrayHourly", false);
+	} catch (io.github.fruitcropxl.config.util.exceptions.KeyNotFoundException e) {
+		outputOrganArrayHourly = false;
+	} catch (RuntimeException e) {
+		outputOrganArrayHourly = false;
+	}
 	try {
 		outputOrganArrayHour = config.getInteger("outputOrganArrayHour", 12);
 	} catch (io.github.fruitcropxl.config.util.exceptions.KeyNotFoundException e) {
@@ -2463,6 +3109,25 @@ private static void loadProperties(String file_name) {
 	if (outputOrganArrayHour > 23) {
 		outputOrganArrayHour = 23;
 	}
+	// compatibility guard: legacy option files omit organ-array column selection (write every column)
+	try {
+		outputLeafArrayColumns = config.getString("outputLeafArrayColumns", "");
+	} catch (RuntimeException e) {
+		outputLeafArrayColumns = "";
+	}
+	try {
+		outputInternodeArrayColumns = config.getString("outputInternodeArrayColumns", "");
+	} catch (RuntimeException e) {
+		outputInternodeArrayColumns = "";
+	}
+	try {
+		outputFruitArrayColumns = config.getString("outputFruitArrayColumns", "");
+	} catch (RuntimeException e) {
+		outputFruitArrayColumns = "";
+	}
+	if (outputLeafArrayColumns == null) outputLeafArrayColumns = "";
+	if (outputInternodeArrayColumns == null) outputInternodeArrayColumns = "";
+	if (outputFruitArrayColumns == null) outputFruitArrayColumns = "";
 	try {
 		outputOrganArrayAtHarvest = config.getBoolean("outputOrganArrayAtHarvest", true);
 	} catch (io.github.fruitcropxl.config.util.exceptions.KeyNotFoundException e) {
@@ -2512,6 +3177,21 @@ private static void loadProperties(String file_name) {
 		outputCarbonTransportDiagnostics = false;
 	} catch (RuntimeException e) {
 		outputCarbonTransportDiagnostics = false;
+	}
+	// Compatibility guard: legacy option files do not provide compact CTRAM iteration diagnostics.
+	try {
+		debugCarbonTransportIterations = config.getBoolean("debugCarbonTransportIterations", false);
+	} catch (io.github.fruitcropxl.config.util.exceptions.KeyNotFoundException e) {
+		debugCarbonTransportIterations = false;
+	} catch (RuntimeException e) {
+		debugCarbonTransportIterations = false;
+	}
+	try {
+		debugCarbonTransportStep = config.getInteger("debugCarbonTransportStep", -1);
+	} catch (io.github.fruitcropxl.config.util.exceptions.KeyNotFoundException e) {
+		debugCarbonTransportStep = -1;
+	} catch (RuntimeException e) {
+		debugCarbonTransportStep = -1;
 	}
 	// Compatibility guard: legacy option files do not provide solver-debug output controls.
 	try {
@@ -2819,6 +3499,13 @@ private static void loadProperties(String file_name) {
 	// ================================================================
 	// fruitPlanner
 	// ================================================================
+	// Opt-in placement plan: reset to legacy before the category is read, so a reloaded
+	// scenario without these keys (or without the category) never inherits a previous run.
+	placementPlanMode = "legacy";
+	startupFruitPlacement = "withLeaves";
+	spatialReconciliation_T1 = false;
+	spatialReconciliation_T2 = false;
+	placementOldWoodFallback = true;
 	config.setCategoryContext("fruitPlanner");
 	
 	// mode: "none", "wholeTree", "gridBased", or "uprightRegions"
@@ -2937,6 +3624,54 @@ private static void loadProperties(String file_name) {
 	if (maxFruitPerCordonPositionFallback < maxFruitPerCordonPosition) {
 		maxFruitPerCordonPositionFallback = maxFruitPerCordonPosition;
 	}
+	// Opt-in site placement plan. Literal defaults (not the previous global value)
+	// so a reloaded scenario without these keys always returns to legacy behaviour.
+	try {
+		placementPlanMode = config.getString("placementPlanMode", "legacy");
+	} catch (Exception e) {
+		placementPlanMode = "legacy"; // compatibility: key absent in legacy scenarios
+	}
+	try {
+		startupFruitPlacement = config.getString("startupFruitPlacement", "withLeaves");
+	} catch (Exception e) {
+		startupFruitPlacement = "withLeaves"; // compatibility: keep addLeaves() coupling
+	}
+	try {
+		spatialReconciliation_T1 = config.getBoolean("spatialReconciliation_T1", false);
+	} catch (Exception e) {
+		spatialReconciliation_T1 = false; // compatibility: fill-only twinning
+	}
+	try {
+		spatialReconciliation_T2 = config.getBoolean("spatialReconciliation_T2", false);
+	} catch (Exception e) {
+		spatialReconciliation_T2 = false; // compatibility: fill-only twinning
+	}
+	try {
+		placementOldWoodFallback = config.getBoolean("placementOldWoodFallback", true);
+	} catch (Exception e) {
+		placementOldWoodFallback = true; // compatibility: legacy fallback sites allowed
+	}
+	// JSON null (an empty scenario-CSV cell) means "use the default", without a warning.
+	if (placementPlanMode == null) placementPlanMode = "legacy";
+	if (startupFruitPlacement == null) startupFruitPlacement = "withLeaves";
+	if (!"legacy".equalsIgnoreCase(placementPlanMode) && !"sitePlan".equalsIgnoreCase(placementPlanMode)) {
+		println("[Config] WARN fruitPlanner.placementPlanMode='" + placementPlanMode
+			+ "' not recognised (legacy|sitePlan); using legacy");
+		placementPlanMode = "legacy";
+	}
+	if (!"withLeaves".equalsIgnoreCase(startupFruitPlacement)
+			&& !"independent".equalsIgnoreCase(startupFruitPlacement)
+			&& !"off".equalsIgnoreCase(startupFruitPlacement)) {
+		println("[Config] WARN fruitPlanner.startupFruitPlacement='" + startupFruitPlacement
+			+ "' not recognised (withLeaves|independent|off); using withLeaves");
+		startupFruitPlacement = "withLeaves";
+	}
+	if ("sitePlan".equalsIgnoreCase(placementPlanMode)) {
+		println("[Config] fruitPlanner placementPlanMode=sitePlan startupFruitPlacement=" + startupFruitPlacement
+			+ " spatialReconciliation_T1=" + spatialReconciliation_T1
+			+ " spatialReconciliation_T2=" + spatialReconciliation_T2
+			+ " placementOldWoodFallback=" + placementOldWoodFallback);
+	}
 	// ================================================================
 	// leafRemovalCarbonDeficit
 	// ================================================================
@@ -2985,6 +3720,8 @@ private static void loadProperties(String file_name) {
 		}
 	}
 
+	loadFruitInitializationOptions(config);
+
 
 	/* desiredLeafArea_postPrune = config.getDouble("desiredLeafArea_postPrune", 0);
 	desiredFruitNumber_postPrune = config.getInteger("desiredFruitNumber_postPrune", 0);
@@ -3022,17 +3759,6 @@ private static void loadProperties(String file_name) {
 		}
 	}
 
-	// Instance-clone shading is currently reliable only with the GPU light backend.
-	// Warn when model options select the cloneFieldBase() path but keep the CPU light model.
-	if (useShadingFactor == false
-		&& (cloneX > 0 || cloneY > 0)
-		&& ("standard".equals(initiation_method) || "ArchReaderGPU".equals(initiation_method))
-		&& !"gpu".equals(lightInterceptionModeResolved)) {
-		println("Warning: cloneFieldBase shading with initiation_method=" + initiation_method
-			+ " is reliable only with lightInterceptionMode='gpu'."
-			+ " Please use GridClonerNode with backend '" + lightInterceptionModeResolved + "'.");
-	}
-
 	try {
 		String rayCountEnv = System.getenv("FRUITCROPXL_RAYCOUNT");
 		if (rayCountEnv != null && rayCountEnv.trim().length() > 0) {
@@ -3064,8 +3790,18 @@ private static void calcValuesFromInput() {
 	}
 
 	dayOfYear = START_DAY;
-	
-	
+
+	// Rough thermal age after bud burst (thermal d) = calendar days x Wang-Engel(mean temperature since bud burst);
+	// needs plant MIN/OPT/MAX_TEMP, so it runs here. Legacy files (no calendar key) keep their thermal-day value.
+	if (PLANT_AGE_DAYS_AFTER_BUDBURST >= 0) {
+		PLANT_AGE_TD_AFTER_BUDBURST = PLANT_AGE_DAYS_AFTER_BUDBURST
+			* wangEngelTempFunction(MEAN_TEMP_AFTER_BUDBURST, MIN_TEMP, OPT_TEMP, MAX_TEMP);
+	}
+	if (printFlag) {
+		println("PLANT_AGE_DAYS_AFTER_BUDBURST:" + PLANT_AGE_DAYS_AFTER_BUDBURST + " d, MEAN_TEMP_AFTER_BUDBURST:"
+			+ MEAN_TEMP_AFTER_BUDBURST + " degC -> PLANT_AGE_TD_AFTER_BUDBURST:" + PLANT_AGE_TD_AFTER_BUDBURST + " thermal d");
+	}
+
 	if (thermalUnit.equals("thermalDay")) {
 		thermaltimeUnit = OPT_TEMP == 0 ? 0.5 : (Tmax + Tmin) / 2 / OPT_TEMP;
 	} else if (thermalUnit.equals("growingDegreeDay")) {
@@ -3175,7 +3911,8 @@ static String  berryWeight_simfile;
     
     /**
      * The hour of the day the data was recorded.
-     * Unit: Hour of day (0-23)
+     * Unit: Literal hourly interval END (0-23); hour 0 ends the previous day.
+     * Hour 24 is unsupported: convert D,24 to (D+1),00 before import.
      */
     public int hour;
     
@@ -3291,12 +4028,23 @@ static void initClimateData() {
                 .readAll());
 
 
+        // Validate without changing row identity or inferring a clock convention.
+        for (int i = 0; i < climateList.size(); i++) {
+            ClimateData record = (ClimateData) climateList.get(i);
+            // Legacy files may contain unused placeholder dates outside the selected run.
+            // Validate the supported hour convention here; selected dates are checked on use.
+            if (record.hour < 0 || record.hour > 23)
+                throw new IllegalArgumentException("Hourly climate end labels must be 0..23; convert D,24 to (D+1),00 upstream");
+        }
         if (climateList == null) {
             if (printFlag) { println("climateList is still null after reading"); }
         } else {
             if (printFlag) { println("Successfully read " + climateList.size() + " records."); }
         }
 
+	} catch (IllegalArgumentException e) {
+		climateList = null;
+		throw e; // Invalid end hours are never silently clamped by start-step lookup.
 	} catch (Exception e) {
 		if (calcLightInterception && isMeteoDirectLeafLightMode()) {
 			throw new IllegalArgumentException("Unable to load climate_file for meteo direct leaf light: "
@@ -3310,6 +4058,7 @@ static void initClimateData() {
     
 public static void readCsvFiles() {
 	PATH = PATH_INPUT;
+	resolveOrganSizeProfileInputs();
 	if (printFlag) { println(FILE_NAME_MODEL_OPTIONS); }
 	if (calcLightInterception && isMeteoDirectLeafLightMode()) {
 		resolveMeteoDirectClimateFile();
@@ -3526,9 +4275,18 @@ static void saveRunInputsAndSnapshot(String outputPath, String configFileUsed) {
         pw.println("species=" + species);
         pw.println("initiation_method=" + initiation_method);
         pw.println("special_scenario=" + special_scenario);
+        pw.println("RNG_SEED=" + RNG_SEED);
 
         // core toggles that affect physics/outputs
 	        pw.println("fruitModule=" + fruitModule);
+	        pw.println("fruitInitializationMode=" + fruitInitializationMode);
+	        pw.println("fruitInitInputStartDAFB=" + fruitInitInputStartDAFB);
+	        pw.println("fruitInitFullBloomDOY=" + fruitInitFullBloomDOY);
+	        pw.println("fruitInitFullBloomYear=" + fruitInitFullBloomYear);
+	        pw.println("fruitInitActivationTimeMode=" + fruitInitActivationTimeMode);
+	        pw.println("fruitInitInputStartThermalAfterFullBloom=" + fruitInitInputStartThermalAfterFullBloom);
+	        pw.println("flowerFruitingTimeMode=" + flowerFruitingTimeMode);
+	        pw.println("flowerFruitingThermalDaysAfterBloom=" + flowerFruitingThermalDaysAfterBloom);
 		        pw.println("calcLightInterception=" + calcLightInterception);
 		        pw.println("lightInterceptionModeRequested=" + lightInterceptionModeRequested);
 		        pw.println("lightInterceptionModeResolved=" + lightInterceptionModeResolved);
@@ -3556,6 +4314,14 @@ static void saveRunInputsAndSnapshot(String outputPath, String configFileUsed) {
 	        pw.println("debugLeafExpansionSampleEvery=" + debugLeafExpansionSampleEvery);
 	        pw.println("outputAppleDevelopmentDiagnostics=" + outputAppleDevelopmentDiagnostics);
 	        pw.println("outputCarbonTransportDiagnostics=" + outputCarbonTransportDiagnostics);
+	        pw.println("fruitWaterCouplingMode=" + fruitWaterCouplingMode);
+	        pw.println("rootUptakeAllocationMode=" + rootUptakeAllocationMode);
+	        pw.println("waterloggingContinuationPolicy=" + waterloggingContinuationPolicy);
+	        pw.println("carbonTransportContinuationPolicy=" + carbonTransportContinuationPolicy);
+	        pw.println("commonPoolFruitExchangeMode=" + commonPoolFruitExchangeMode);
+	        pw.println("commonPoolFruitMaxForcingMismatchFraction=" + commonPoolFruitMaxForcingMismatchFraction);
+	        pw.println("debugCarbonTransportIterations=" + debugCarbonTransportIterations);
+	        pw.println("debugCarbonTransportStep=" + debugCarbonTransportStep);
 	        pw.println("outputWaterFluxSolverDebug=" + outputWaterFluxSolverDebug);
 
         // timing (useful for reproducing a specific run window)
@@ -3568,6 +4334,13 @@ static void saveRunInputsAndSnapshot(String outputPath, String configFileUsed) {
         pw.println("FILE_NAME_PLANT_PARAMETERS=" + FILE_NAME_PLANT_PARAMETERS);
         pw.println("FILE_NAME_SOIL_PARAMETERS=" + FILE_NAME_SOIL_PARAMETERS);
         pw.println("climate_file=" + climate_file);
+        pw.println("organSize_file=" + organSize_file);
+        pw.println("rosetteProfileFile=" + (rosetteProfileFile == null ? "" : rosetteProfileFile));
+        pw.println("bourseProfileFile=" + (bourseProfileFile == null ? "" : bourseProfileFile));
+        pw.println("vegShootProfileFile=" + (vegShootProfileFile == null ? "" : vegShootProfileFile));
+        pw.println("rosetteProfileSource=" + rosetteProfileSource);
+        pw.println("bourseProfileSource=" + bourseProfileSource);
+        pw.println("vegShootProfileSource=" + vegShootProfileSource);
         // (add any extras you care about below)
         // pw.println("virtualFruitParameter_file=" + virtualFruitParameter_file);
         // ...

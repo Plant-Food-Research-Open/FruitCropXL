@@ -47,13 +47,13 @@ module Internode extends GrowingOrgan
 	boolean primaryShoot;
 	double lignificationDemand;
 	double ageAtVeraison;
-	/** Saved leaf-allometry frozen potential demand, mg dry matter step-1 before ratio. */
+	/** Legacy serialization only; inactive potential rate, mg gross construction C h-1 before ratio. */
 	public boolean leafAllometryFrozenPotentialDemandValid = false;
-	/** Saved leaf-allometry frozen actual demand, mg dry matter step-1 before ratio. */
+	/** Legacy serialization only; inactive actual rate, mg gross construction C h-1 before ratio. */
 	public boolean leafAllometryFrozenActualDemandValid = false;
-	/** Saved leaf-allometry frozen potential demand, mg dry matter step-1 before ratio. */
+	/** Legacy serialization only; inactive potential rate, mg gross construction C h-1 before ratio. */
 	public double leafAllometryFrozenPotentialDemand = Double.NaN;
-	/** Saved leaf-allometry frozen actual demand, mg dry matter step-1 before ratio. */
+	/** Legacy serialization only; inactive actual rate, mg gross construction C h-1 before ratio. */
 	public double leafAllometryFrozenActualDemand = Double.NaN;
 	  
 	Shader shootShader;
@@ -381,7 +381,7 @@ module Internode extends GrowingOrgan
 			println("[apple][internode-init] step=" + step
 				+ " internodeId=" + this.getId()
 				+ " apexId=" + ((a != null) ? a.getId() : 0L)
-				+ " parentOrganId=" + ((a != null) ? a.parentID : 0L)
+				+ " parentOrganId=" + ((a != null) ? a.getCanonicalApexParentId() : 0L)
 				+ " order=" + this.order
 				+ " rank=" + this.rank
 				+ " shootType=" + this.shootType
@@ -465,8 +465,6 @@ module Internode extends GrowingOrgan
 	private static int leafAllometryCacheStep = Integer.MIN_VALUE;
 	private static java.util.Map leafAllometryDirectLeavesByInternode = new java.util.HashMap(); // Internode -> List
 	private static java.util.Map leafAllometryFallbackLeafByInternode = new java.util.HashMap(); // Internode -> PhotosynthateOrgan
-	private static java.util.Map leafAllometryFrozenPotentialDemandByInternode = new java.util.HashMap(); // Internode -> Double, mg dry matter step-1 before ratio
-	private static java.util.Map leafAllometryFrozenActualDemandByInternode = new java.util.HashMap(); // Internode -> Double, mg dry matter step-1 before ratio
 
 	private static boolean isLeafLikePhotosynthateOrgan(PhotosynthateOrgan organ) {
 		if (organ == null || organ.organType == null) return false;
@@ -544,93 +542,10 @@ module Internode extends GrowingOrgan
 		return demand;
 	}
 
-	private static double readLeafAllometryDoubleField(Object organ, String fieldName) {
-		if (organ == null) return Double.NaN;
-		Class c = organ.getClass();
-		while (c != null) {
-			try {
-				java.lang.reflect.Field f = c.getDeclaredField(fieldName);
-				f.setAccessible(true);
-				return f.getDouble(organ);
-			} catch (NoSuchFieldException ex) {
-				c = c.getSuperclass();
-			} catch (Exception ex) {
-				return Double.NaN;
-			}
-		}
-		return Double.NaN;
-	}
-
-	private static boolean isPastLeafAllometryExpansion(Object organ) {
-		double organAge = readLeafAllometryDoubleField(organ, "age");
-		double organTe = readLeafAllometryDoubleField(organ, "te");
-		if (Double.isNaN(organAge) || Double.isInfinite(organAge)) return false;
-		if (Double.isNaN(organTe) || Double.isInfinite(organTe) || organTe < 0.0) return false;
-		return organAge > organTe;
-	}
-
-	private static java.util.Map frozenLeafAllometryDemandMap(boolean potentialPath) {
-		return potentialPath ? leafAllometryFrozenPotentialDemandByInternode : leafAllometryFrozenActualDemandByInternode;
-	}
-
 	public static void resetLeafAllometryRuntimeCache() {
 		leafAllometryCacheStep = Integer.MIN_VALUE;
 		leafAllometryDirectLeavesByInternode.clear();
 		leafAllometryFallbackLeafByInternode.clear();
-		leafAllometryFrozenPotentialDemandByInternode.clear();
-		leafAllometryFrozenActualDemandByInternode.clear();
-	}
-
-	private static boolean validFrozenLeafAllometryDemand(double demand) {
-		return !Double.isNaN(demand) && !Double.isInfinite(demand) && demand >= 0.0;
-	}
-
-	private static boolean hasFrozenLeafAllometryDemand(Internode itn, boolean potentialPath) {
-		if (itn == null) return false;
-		if (frozenLeafAllometryDemandMap(potentialPath).containsKey(itn)) return true;
-		if (potentialPath) {
-			return itn.leafAllometryFrozenPotentialDemandValid &&
-				validFrozenLeafAllometryDemand(itn.leafAllometryFrozenPotentialDemand);
-		}
-		return itn.leafAllometryFrozenActualDemandValid &&
-			validFrozenLeafAllometryDemand(itn.leafAllometryFrozenActualDemand);
-	}
-
-	private static double getFrozenLeafAllometryDemand(Internode itn, boolean potentialPath) {
-		if (itn == null) return Double.NaN;
-		java.util.Map frozenMap = frozenLeafAllometryDemandMap(potentialPath);
-		Object value = frozenMap.get(itn);
-		if (value instanceof Double) return ((Double) value).doubleValue();
-		double savedDemand = potentialPath ? itn.leafAllometryFrozenPotentialDemand : itn.leafAllometryFrozenActualDemand;
-		boolean savedValid = potentialPath ? itn.leafAllometryFrozenPotentialDemandValid : itn.leafAllometryFrozenActualDemandValid;
-		if (savedValid && validFrozenLeafAllometryDemand(savedDemand)) {
-			frozenMap.put(itn, Double.valueOf(savedDemand));
-			return savedDemand;
-		}
-		return Double.NaN;
-	}
-
-	private static void freezeLeafAllometryDemand(Internode itn, boolean potentialPath, double demand) {
-		if (itn == null) return;
-		if (Double.isNaN(demand) || Double.isInfinite(demand) || demand < 0.0) demand = 0.0;
-		frozenLeafAllometryDemandMap(potentialPath).put(itn, Double.valueOf(demand));
-		if (potentialPath) {
-			itn.leafAllometryFrozenPotentialDemand = demand;
-			itn.leafAllometryFrozenPotentialDemandValid = true;
-		} else {
-			itn.leafAllometryFrozenActualDemand = demand;
-			itn.leafAllometryFrozenActualDemandValid = true;
-		}
-	}
-
-	private static boolean allSelectedLeavesPastExpansion(java.util.List selectedLeaves) {
-		if (selectedLeaves == null || selectedLeaves.isEmpty()) return false;
-		for (int i = 0; i < selectedLeaves.size(); i++) {
-			Object o = selectedLeaves.get(i);
-			if (!(o instanceof PhotosynthateOrgan)) return false;
-			if (!isPastLeafAllometryExpansion((PhotosynthateOrgan) o)) return false;
-		}
-		return true;
 	}
 
 	private static void ensureLeafAllometryCacheForStep() {
@@ -689,10 +604,9 @@ module Internode extends GrowingOrgan
 		}
 	}
 
+	/** Cache ownership only. Rates are current gross construction carbon,
+	 * mg C h-1 (mg C per one-hour step), already limited by the leaf response. */
 	private double cachedLeafStructuralDemandForInternode(boolean potentialPath) {
-		if (hasFrozenLeafAllometryDemand(this, potentialPath)) {
-			return getFrozenLeafAllometryDemand(this, potentialPath);
-		}
 		ensureLeafAllometryCacheForStep();
 		java.util.List direct = (java.util.List) leafAllometryDirectLeavesByInternode.get(this);
 		if (direct != null) {
@@ -700,24 +614,31 @@ module Internode extends GrowingOrgan
 			for (int i = 0; i < direct.size(); i++) {
 				demand += leafStructuralDemand((PhotosynthateOrgan) direct.get(i), potentialPath);
 			}
-			if (isPastLeafAllometryExpansion(this) || allSelectedLeavesPastExpansion(direct)) {
-				freezeLeafAllometryDemand(this, potentialPath, demand);
-			}
 			return demand;
 		}
 		PhotosynthateOrgan fallback = (PhotosynthateOrgan) leafAllometryFallbackLeafByInternode.get(this);
-		if (fallback == null) {
-			if (isPastLeafAllometryExpansion(this)) {
-				freezeLeafAllometryDemand(this, potentialPath, 0.0);
-				return 0.0;
+		return fallback == null ? Double.NaN : leafStructuralDemand(fallback, potentialPath);
+	}
+
+	/** Read installed ownership and rates only; never evaluate an exchange here. */
+	public String leafAllometryBoundaryDiagnostic() {
+		String detail = "internode="+getId()+" age="+age+" te="+te
+			+" linked="+structureDM_PRI+" unloading="+unloading
+			+" legacyActual="+leafAllometryFrozenActualDemand
+			+" legacyPotential="+leafAllometryFrozenPotentialDemand;
+		java.util.List selected = (java.util.List) leafAllometryDirectLeavesByInternode.get(this);
+		if (selected != null) {
+			for (int i=0;i<selected.size();i++) {
+				PhotosynthateOrgan leaf = (PhotosynthateOrgan)selected.get(i);
+				detail += " leaf="+leaf.getId()+" age="+leaf.age+" te="+leaf.te
+					+" actual="+leaf.structureDM+" potential="+leaf.structureDM_PRI_PT;
 			}
-			return Double.NaN;
+		} else {
+			PhotosynthateOrgan leaf = (PhotosynthateOrgan)leafAllometryFallbackLeafByInternode.get(this);
+			if (leaf != null) detail += " fallbackLeaf="+leaf.getId()+" age="+leaf.age
+				+" te="+leaf.te+" actual="+leaf.structureDM+" potential="+leaf.structureDM_PRI_PT;
 		}
-		double demand = leafStructuralDemand(fallback, potentialPath);
-		if (isPastLeafAllometryExpansion(this) || isPastLeafAllometryExpansion(fallback)) {
-			freezeLeafAllometryDemand(this, potentialPath, demand);
-		}
-		return demand;
+		return detail;
 	}
 
 	private double directLeafStructuralDemandForInternode(double sugarConcentration_phloem, boolean potentialPath) {
@@ -777,6 +698,12 @@ module Internode extends GrowingOrgan
 		}
 		if (Double.isNaN(leafBiomass) || Double.isInfinite(leafBiomass) || leafBiomass <= 0.0) return;
 
+		syncAnnualInternodeBiomassForBirthLeafTotal(leafBiomass);
+	}
+
+	/** Same initial allometry for a funded phytomer before its graph links are visible. */
+	public void syncAnnualInternodeBiomassForBirthLeafTotal(double leafBiomass) {
+		if (!shouldSyncAnnualInternodeBiomassFromLeaves()) return;
 		double candidateBiomass = annualInternodeLeafBiomassRatioSafe() * leafBiomass; // mg dry matter, leaf-to-internode allometry.
 		if (Double.isNaN(candidateBiomass) || Double.isInfinite(candidateBiomass) || candidateBiomass <= 0.0) return;
 		biomass_pre = biomass;
@@ -1145,6 +1072,7 @@ module Internode extends GrowingOrgan
 		double deltaRadius1 =  this.age <= this.te ? radiusLogisticPhase() : 0; 
 		if(this.age <= this.te)  {
 			deltaRadius = radiusLogisticPhase();
+			structureDM_SEC_PT = 0;
 			structureDM_PRI_PT = C_content * growthCoff * Math.PI * radius * radius * density * deltalength + 
 								 C_content *growthCoff * 2.0 * Math.PI * radius * length * density *deltaRadius;	
 			
@@ -1158,6 +1086,10 @@ module Internode extends GrowingOrgan
 			deltaRadius *= woodySecondaryGrowthCarbonStatusScale();
 			structureDM_SEC_PT = C_content *growthCoff * 2.0 * Math.PI * radius * length * density *deltaRadius;
 			structureDM_PRI_PT = 0; 
+		} else {
+			deltaRadius = 0;
+			structureDM_PRI_PT = 0;
+			structureDM_SEC_PT = 0;
 		}
 		if (shouldSyncAnnualInternodeBiomassFromLeaves()) {
 			structureDM_PRI_PT = leafAllometryStructuralDemandForInternode(sc, true);
@@ -1242,6 +1174,11 @@ module Internode extends GrowingOrgan
 			deltaRadius *= woodySecondaryGrowthCarbonStatusScale();
 			structureDM_SEC = C_content *growthCoff * 2.0 * Math.PI * radius * length * density *deltaRadius;
 			structureDM_PRI = 0; 
+		} else {
+			// Demand from a completed phase must not survive into later hours.
+			deltaRadius = 0;
+			structureDM_PRI = 0;
+			structureDM_SEC = 0;
 		}
 		if (shouldSyncAnnualInternodeBiomassFromLeaves()) {
 			structureDM_PRI = leafAllometryStructuralDemandForInternode(sugarConcentration_phloem, false);
@@ -1299,9 +1236,17 @@ module Internode extends GrowingOrgan
 				/ this.length * 1e6; //mg  s-1 m MPa-1
 	}
 	
-	void calcKa() {
-		Ka = Kmax * 1/(1 + Math.pow(this.waterPotential/phi_stem, cx1));
-	}
+    /**
+     * Same axial conductivity law, without mutating the segment during a trial.
+     * The vulnerability curve describes tension: at non-negative xylem pressure
+     * (e.g. a descending segment under saturated, zero-flow conditions) there is no
+     * embolism, so Ka = Kmax. Without the cap, pow(negative, non-integer cx1) is NaN.
+     */
+    double evalKa(double candidateWaterPotential) {
+        double tension = Math.min(0.0, candidateWaterPotential); // MPa; psi >= 0 -> PLC = 0
+        return Kmax * 1/(1 + Math.pow(tension/phi_stem,cx1));
+    }
+    void calcKa() { Ka=evalKa(waterPotential); }
 
 	/**
 	 * Calculates the signed gravitational head (MPa) from this segment's current
@@ -1392,7 +1337,22 @@ module Internode extends GrowingOrgan
 		
 			
 		if(shootShader == null) shootShader = this.age > 100 ?  cordonTexture : petiole;
-		
+
+		// Perennial subclasses own their radial growth and carbon commit below.
+		// Their super.update() still needs GrowingOrgan's timestamp/owner work,
+		// but must not apply Internode's physical increments a second time.
+		if (this instanceof Cordon || this instanceof Trunk) {
+			this.potLength = this.length;
+			lengthPotentialRatio = 1.0;
+			deltalength = 0.0;
+			deltalength_PT = 0.0;
+			return;
+		}
+
+        if (calcCarbonAllocation && (useCTRAM || "TempWaterCarbonLimited".equals(organGrowthMethod))) {
+            // Preserve the accepted phenology transition; hourly demand is never frozen.
+            shouldLignify();
+        }
 		
 		/** update organ size and area, potential length at certain time point if no stress besides temperature */
 			biomass_pre = biomass;
@@ -1759,9 +1719,7 @@ module Cordon extends Internode
 				/ this.length * 1e6; //mg  s-1 m MPa-1/ this.length * 1e6; //mg  s-1 m MPa-1
 	}
 	@Override
-	void calcKa() {
-		Ka = Kmax * 1/(1 + Math.pow(this.waterPotential/phi_stem, cx1));
-	}
+	void calcKa() { Ka=evalKa(waterPotential); }
 	@Override
 	void calcWaterPotential() 
 	{
@@ -1825,6 +1783,7 @@ module Cordon extends Internode
 			}
 		}
 		km_res = adjustKmResSeasonally(daysSinceWinterSolstice, km_res_early, km_res_late);
+		updateRealizationRatio();
 		calcKmax();
 		calcKa();
 		//calcNdegradation();
@@ -2075,7 +2034,7 @@ module Trunk extends Internode
 	void calcLoading(double sugarConcentration_phloem)
 	{
 		loading =  fNSC > MINIMUM_NSC ? reserveHydrolysis() * 
-				   sourceLoading(sugarConcentration_phloem, sourceLoading_b, sourceLoading_cp) : 1e-6;
+				   sourceLoading(sugarConcentration_phloem, sourceLoading_b, sourceLoading_cp) : 0.0;
 	    //if (printFlag) { println("this is loading from internode " + "node " + nodeNumber + " rank "+ this.rank + " loading " + loading); }
 	} 
 	@Override
@@ -2130,9 +2089,7 @@ module Trunk extends Internode
 				/ this.length * 1e6; //mg  s-1 m MPa-1/ this.length * 1e6; //mg  s-1 m MPa-1
 	}
 	@Override
-	void calcKa() {
-		Ka = Kmax * 1/(1 + Math.pow(this.waterPotential/phi_stem, cx1));
-	}
+	void calcKa() { Ka=evalKa(waterPotential); }
 	
 
 	
@@ -2194,6 +2151,7 @@ module Trunk extends Internode
 			}
 		}
 		km_res = adjustKmResSeasonally(daysSinceWinterSolstice, km_res_early, km_res_late);
+		updateRealizationRatio();
 		
 		
 		calcKmax();

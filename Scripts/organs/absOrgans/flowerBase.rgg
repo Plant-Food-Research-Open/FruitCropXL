@@ -37,7 +37,15 @@ public abstract class Flower extends GrowingOrgan implements IFlower,Configurabl
 	int flowerNumberPerCluster; //for grapevine, when we do not simulate individual flower, we need this to account for total biomass
 	float floweringTD = 5; // for apple mixed buds: thermal time from bud burst / apex creation to bloom; for grape from budburst
 	float fruitingTD = 10; //for apple thermal time from full bloom to 30 days after full bloom / for grape from flowering to fruitset
-	double fruitingDaysAfterBloom = 30.0; // d, calendar-day threshold for apple Flower to FruitService conversion
+	double fruitingDaysAfterBloom = 34.0; // d, flower-local calendar days after this flower's bloom for apple Flower to FruitService conversion
+	/** Apple Flower-to-Fruit clock: "calendarDays" (fruitingDaysAfterBloom) or "thermalDays" (fruitingThermalDaysAfterBloom). */
+	public String fruitingTimeMode = "calendarDays";
+	/** Wang-Engel thermal d after this flower's own bloom for Flower-to-Fruit conversion (thermalDays mode only). */
+	public double fruitingThermalDaysAfterBloom = Double.NaN;
+	/** Flower ageTd (Wang-Engel thermal d, independent of thermalUnit) at this flower's own bloom; NaN before bloom. */
+	public double ageTdAtFlowering = Double.NaN;
+	/** True once the Flower -> Fruit rewrite has been scheduled; prevents a second conversion before the graph flush. */
+	public boolean convertedToFruit = false;
 	public boolean mixedBudAppearanceDriven = false;
 	public long sourceApexID = 0L;
 	public int sourceRosetteTarget = 0;
@@ -82,6 +90,149 @@ public abstract class Flower extends GrowingOrgan implements IFlower,Configurabl
 	int dropDay = -9999;
 	/** Carbon-limited drop flag; dropped flowers are inactive sinks. */
 	boolean dropped = false;
+
+	/*
+	 * Potential flower/fruitlet dry-mass trajectory (beta growth function).
+	 * potentialBiomass(t) = initialBiomass + maxLength * (B(clock) - potentialStartFraction),
+	 * reaching potentialTerminalBiomass at clock = te. maxLength (legacy name) is the
+	 * rescaled potential dry-mass increment (mg DM), not a geometric length.
+	 */
+	/**
+	 * Time of maximum potential growth rate after the flower's own bloom (Wang-Engel
+	 * thermal d); tm = floweringTD + fruitletPeakGrowthTD. 0 keeps the peak at bloom.
+	 */
+	public double fruitletPeakGrowthTD = 0.0;
+	/** Sampled potential terminal flower/fruitlet dry mass at te (mg DM). */
+	public double potentialTerminalBiomass = Double.NaN;
+	/** Flower dry mass at initiation (mg DM). */
+	public double initialBiomass = Double.NaN;
+	/** Offset added to local age to give the growth clock (thermal d); mixed buds: since source bud burst. */
+	public double growthClockOffset = 0.0;
+	/** B(clock) at initiation (-); potential growth accrues only after initiation. */
+	public double potentialStartFraction = 0.0;
+	/** Last hourly temperature-only potential dry-matter increment (mg DM h-1). */
+	public double potentialGrowthDM = 0.0;
+	/** Flower carbon at initiation (mg C), for closure. */
+	public double initialCarbonTotal = Double.NaN;
+	/** Cumulative accepted phloem growth carbon (mg C). */
+	public double cumAcceptedPhloemC = 0.0;
+	/** Cumulative self-assimilated growth carbon (mg C). */
+	public double cumSelfAssimC = 0.0;
+	/** Cumulative growth (construction) respiration (mg C). */
+	public double cumGrowthRespC = 0.0;
+	/** Cumulative maintenance respiration (mg C). */
+	public double cumMaintRespC = 0.0;
+	/** Cumulative phloem carbon supplied for maintenance (mg C). */
+	public double cumMaintSuppliedC = 0.0;
+	/** Source label for the flower's creation stock: material of the unmodelled bud. */
+	public static final String INITIAL_STOCK_SOURCE_BUD = "external_initial_bud_stock";
+	/** True once this flower's creation has been recognized as an initial bud-stock event. */
+	public boolean initialBudStockRecognized = false;
+	/** External initial bud-stock dry mass recognized at creation (mg DM per event, not a rate). */
+	public double initialBudStockTransferDM_mg = 0.0;
+	/** External initial bud-stock carbon recognized at creation (mg C per event, not a rate). */
+	public double initialBudStockTransferC_mg = 0.0;
+
+	/**
+	 * Recognize initialBiomass/initialCarbonTotal once as the external initial bud-stock
+	 * contribution of this flower's biological creation. Boundary record only: the stock
+	 * already is the flower's initial state (counted once by initialCarbonTotal in the
+	 * closure) and is not added to the flower, phloem, reserves or respiration.
+	 * Returns true only for the first recognition of a valid positive stock.
+	 */
+	public boolean recognizeInitialBudStock() {
+        if (initialConditions.passivePhytomerBirth) return false; // Funded by finite apex NSC, never a second external input.
+		if (initialBudStockRecognized) return false;
+		if (!(initialBiomass > 0.0) || !(initialCarbonTotal > 0.0)
+				|| Double.isInfinite(initialBiomass) || Double.isInfinite(initialCarbonTotal)) {
+			return false;
+		}
+		initialBudStockTransferDM_mg = initialBiomass;
+		initialBudStockTransferC_mg = initialCarbonTotal;
+		initialBudStockRecognized = true;
+		return true;
+	}
+
+	/** Carbon closure residual for water/carbon-limited modes (mg C); 0 when balanced. */
+	public double flowerCarbonClosureResidual() {
+		if (Double.isNaN(initialCarbonTotal)) return 0.0;
+		return carbon_total - (initialCarbonTotal + cumAcceptedPhloemC + cumSelfAssimC
+			- cumGrowthRespC + cumMaintSuppliedC - cumMaintRespC);
+	}
+
+	/** Peak offset after bloom (thermal d), kept inside [0, fruitingTD) so tm < te. */
+	public double resolvedPeakAfterBloomTD() {
+		double peak = fruitletPeakGrowthTD;
+		if (Double.isNaN(peak) || Double.isInfinite(peak) || peak < 0.0) peak = 0.0;
+		double maxPeak = 0.95 * fruitingTD;
+		if (peak > maxPeak) peak = Math.max(0.0, maxPeak);
+		return peak;
+	}
+
+	/** Record both individual-flowering anchors (calendar d and Wang-Engel thermal d) once. */
+	public void markFlowered() {
+		this.hasFlowered = true;
+		this.ageDAtFlowering = (float) this.ageD;
+		this.ageTdAtFlowering = this.ageTd;
+	}
+
+	/** Flower-local calendar days since this flower's own bloom (d); NaN before bloom. */
+	public double calendarDaysAfterBloom() {
+		if (!hasFlowered) return Double.NaN;
+		return this.ageD - this.ageDAtFlowering;
+	}
+
+	/** Flower-local Wang-Engel thermal days since this flower's own bloom (thermal d); NaN before bloom. */
+	public double thermalDaysAfterBloom() {
+		if (!hasFlowered || Double.isNaN(ageTdAtFlowering)) return Double.NaN;
+		return this.ageTd - this.ageTdAtFlowering;
+	}
+
+	public boolean usesThermalFruitingTime() {
+		return "thermalDays".equals(fruitingTimeMode);
+	}
+
+	/** Growth clock for the potential trajectory (thermal d). */
+	public double growthClock() {
+		return this.age + growthClockOffset;
+	}
+
+	/** Beta-curve fraction B(clock) in [0,1] on this flower's tm/te (-). */
+	public double potentialFraction(double clock) {
+		if (Double.isNaN(clock) || Double.isInfinite(clock) || clock <= 0.0) return 0.0;
+		if (!(te > tm) || !(tm > 0.0)) return 0.0;
+		double b = betaGrowthFunction((float) clock, (float) tm, (float) te);
+		if (Double.isNaN(b) || Double.isInfinite(b)) return 0.0;
+		return Math.max(0.0, Math.min(1.0, b));
+	}
+
+	/** Temperature-only potential dry mass at the current clock (mg DM). */
+	public double potentialBiomass() {
+		double start = Double.isNaN(initialBiomass) ? flowerWeight : initialBiomass;
+		return start + maxLength * Math.max(0.0, potentialFraction(growthClock()) - potentialStartFraction);
+	}
+
+	/**
+	 * Re-anchor the potential increment so potentialBiomass reaches
+	 * potentialTerminalBiomass at te from the current clock and initial mass.
+	 */
+	public void anchorPotentialTrajectory() {
+		potentialStartFraction = potentialFraction(growthClock());
+		double start = Double.isNaN(initialBiomass) ? flowerWeight : initialBiomass;
+		double terminal = Double.isNaN(potentialTerminalBiomass) ? start : potentialTerminalBiomass;
+		double remaining = 1.0 - potentialStartFraction;
+		maxLength = (remaining > 1.0e-6) ? Math.max(0.0, terminal - start) / remaining : 0.0;
+	}
+
+	/**
+	 * Mixed buds: run the growth clock on thermal time since the source bud burst,
+	 * the scale of tm (bloom threshold) and te (bloom + fruitingTD).
+	 */
+	public void alignGrowthClockToBudBurst(double thermalSinceBudBurstAtAppearance) {
+		if (Double.isNaN(thermalSinceBudBurstAtAppearance) || Double.isInfinite(thermalSinceBudBurstAtAppearance)) return;
+		growthClockOffset = Math.max(0.0, thermalSinceBudBurstAtAppearance) - this.age;
+		anchorPotentialTrajectory();
+	}
 	/**
 	 * Initiates the flower with parameters from an Apex.
 	 *

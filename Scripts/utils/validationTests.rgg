@@ -1,9 +1,15 @@
 import static globalParameters.*;
+import static modelOptions.*;
+import static environment.*;
+import static lightInterception.*;
+import static fieldBase.*;
+import static leaf.*;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertTrue;
 import static validation.*;
 
+import com.fasterxml.jackson.databind.JsonNode;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.List;
@@ -12,6 +18,8 @@ import org.junit.BeforeClass;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.junit.runners.Parameterized;
+import plantBase.PlantBase;
+import fieldBase.Tile;
 
 /**
  * Validation testing class for the default case.
@@ -646,5 +654,530 @@ public class DAI2012With3LUnitTest extends ValidationTestBase {
         .at(steps)
         .hasLessOrEqualRMSE("meanFruitSc", "Hexose.g.gh20")
     );
+  }
+}
+
+/**
+ * Integration validation for the current tall-spindle apple light workflow.
+ *
+ * This fixture intentionally checks software/runtime invariants only. It does
+ * not encode literature targets or calibration tolerances.
+ */
+public class TallSpindleLightIntegrationValidationUnitTest extends ValidationTestBase {
+
+  private static final String EXPECTED_ARCHITECTURE =
+    "SG2026_Rojo_NZ_Apple_TallSpindle_longerLimb_shootBranching_noLeaves_Y9_4810gWood.csv";
+
+  private static final String[] REQUIRED_LIGHT_COLUMNS = {
+    "leafArea",
+    "leafNumber",
+    "AbsorbedTotRad",
+    "AbsorbedPAR",
+    "fabsTotRad",
+    "fabsPAR",
+    "fPAR_global",
+    "fPARLow",
+    "fPARMid",
+    "fPARUp",
+    "fPAR_1",
+    "fPAR_2",
+    "fPAR_3",
+    "fPAR_4",
+    "fFarRed_1",
+    "fFarRed_2",
+    "fFarRed_3",
+    "fFarRed_4",
+    "fRed_1",
+    "fRed_2",
+    "fRed_3",
+    "fRed_4",
+    "cumLAI_1",
+    "cumLAI_2",
+    "cumLAI_3",
+    "cumLAI_4",
+    "fs_1",
+    "fs_2",
+    "fs_3",
+    "fs_4"
+  };
+
+  @BeforeClass
+  public static void setupAll() {
+    validationDir = "tall-spindle-light";
+    init();
+    readSyntheticOutput(plantLevelOutputFilePath);
+  }
+
+  private static double finiteOutputValue(JsonNode row, String column) {
+    JsonNode valueNode = row.get(column);
+    assertNotNull("Missing plant-level output column: " + column, valueNode);
+    String valueText = valueNode.asText();
+    assertTrue("Non-finite plant-level output " + column + "=" + valueText,
+      !("NaN".equalsIgnoreCase(valueText)
+        || "Infinity".equalsIgnoreCase(valueText)
+        || "+Infinity".equalsIgnoreCase(valueText)
+        || "-Infinity".equalsIgnoreCase(valueText)
+        || "Inf".equalsIgnoreCase(valueText)
+        || "+Inf".equalsIgnoreCase(valueText)
+        || "-Inf".equalsIgnoreCase(valueText)));
+    double value = Double.parseDouble(valueText);
+    assertTrue("Non-finite plant-level output " + column + "=" + valueText,
+      !Double.isNaN(value) && !Double.isInfinite(value));
+    return value;
+  }
+
+  private static void assertFiniteNonNegative(JsonNode row, String column) {
+    double value = finiteOutputValue(row, column);
+    assertTrue("Expected non-negative plant-level output " + column + "=" + value,
+      value >= 0.0);
+  }
+
+  @Test
+  public void scenarioAndArchitectureLoadProduceBiologicalCanopy() {
+    assertEquals("ArchReaderGPU", initiation_method);
+    assertEquals(EXPECTED_ARCHITECTURE, shootArchitecture_file);
+    assertTrue("Tall-spindle validation must run the configured light model",
+      calcLightInterception);
+    assertEquals("cpu", lightInterceptionModeResolved);
+    assertTrue("Tall-spindle light validation must use diffuse radiation",
+      useDiffuseRadiation);
+    assertTrue("Tall-spindle light validation must not add direct radiation",
+      !useDirectRadiation);
+    assertTrue("Tall-spindle ground transmission must be read from Tiles, not a shading factor",
+      !useShadingFactor);
+    assertTrue("Light-interception step did not complete at the daylight endpoint",
+      lightInterceptionComputed);
+
+    long plantCount = count((* integrationPlant:PlantBase *));
+    long leafCount = count((* integrationLeaf:Leaf *));
+    double totalLeafArea = sum((* integrationAreaLeaf:Leaf *).area);
+
+    println("[TallSpindleLightValidation] plantCount=" + plantCount
+      + " leafCount=" + leafCount
+      + " totalLeafArea_m2=" + totalLeafArea
+      + " initiationMethod=" + initiation_method
+      + " architecture=" + shootArchitecture_file
+      + " lightModeRequested=" + lightInterceptionModeRequested
+      + " lightModeResolved=" + lightInterceptionModeResolved
+      + " useShadingFactor=" + useShadingFactor
+      + " useLightSensors=" + useLightSensors);
+
+    assertTrue("Expected at least one imported biological plant", plantCount > 0);
+    assertTrue("Expected a non-zero leaf population", leafCount > 0);
+    assertTrue("Expected finite positive total leaf area (m2)",
+      !Double.isNaN(totalLeafArea) && !Double.isInfinite(totalLeafArea)
+      && totalLeafArea > 0.0);
+
+    assertNotNull("Tall-spindle grid targets must be configured", leafAreaTargetsGrid_T2);
+    assertEquals("Tall-spindle grid must have low/middle/upper cells", 3,
+      leafAreaTargetsGrid_T2.length);
+    assertEquals("Tall-spindle lower target must be 35% of 7.2 m2 tree-1",
+      2.52, leafAreaTargetsGrid_T2[0], 1e-9);
+    assertEquals("Tall-spindle middle target must be 40% of 7.2 m2 tree-1",
+      2.88, leafAreaTargetsGrid_T2[1], 1e-9);
+    assertEquals("Tall-spindle upper target must be 25% of 7.2 m2 tree-1",
+      1.80, leafAreaTargetsGrid_T2[2], 1e-9);
+    double targetTotalLeafArea = leafAreaTargetsGrid_T2[0]
+      + leafAreaTargetsGrid_T2[1] + leafAreaTargetsGrid_T2[2];
+    assertEquals("Tall-spindle full-canopy target must be 7.2 m2 tree-1",
+      7.2, targetTotalLeafArea, 1e-9);
+    assertTrue("Achieved Tall-spindle total leaf area must stay within 5% of 7.2 m2 tree-1: "
+      + totalLeafArea,
+      Math.abs(totalLeafArea - targetTotalLeafArea) <= 0.05 * targetTotalLeafArea);
+  }
+
+  @Test
+  public void lightSimulationProducesFiniteNonNegativeOutputs() {
+    assertTrue("Expected at least one plant-level output row", syntheticDataList.size() > 0);
+
+    double absorbedPARSum = 0.0;
+    double absorbedPARMaximum = 0.0;
+    int positiveAbsorbedPARRows = 0;
+    for (int i = 0; i < syntheticDataList.size(); i++) {
+      JsonNode row = (JsonNode) syntheticDataList.get(i);
+      assertFiniteNonNegative(row, "leafArea");
+      assertFiniteNonNegative(row, "leafNumber");
+      assertFiniteNonNegative(row, "AbsorbedTotRad");
+      assertFiniteNonNegative(row, "AbsorbedPAR");
+      assertFiniteNonNegative(row, "fabsTotRad");
+      assertFiniteNonNegative(row, "fabsPAR");
+
+      // With this profile's shading-factor table, canopy-stratum fPAR values
+      // are bounded ratios. fabs* and fPAR_* use other implemented
+      // denominators and are intentionally not treated as [0,1] fractions.
+      String[] boundedFractionColumns = {"fPARLow", "fPARMid", "fPARUp"};
+      for (int fraction = 0; fraction < boundedFractionColumns.length; fraction++) {
+        double fractionValue = finiteOutputValue(row, boundedFractionColumns[fraction]);
+        assertTrue("Fractional light output below zero: "
+          + boundedFractionColumns[fraction] + "=" + fractionValue,
+          fractionValue >= 0.0);
+        assertTrue("Fractional light output above one: "
+          + boundedFractionColumns[fraction] + "=" + fractionValue,
+          fractionValue <= 1.0);
+      }
+
+      String[] farRedColumns = {
+        "fFarRed_1", "fFarRed_2", "fFarRed_3", "fFarRed_4"
+      };
+      for (int farRed = 0; farRed < farRedColumns.length; farRed++) {
+        assertFiniteNonNegative(row, farRedColumns[farRed]);
+      }
+
+      double absorbedPAR = finiteOutputValue(row, "AbsorbedPAR");
+      absorbedPARSum += absorbedPAR;
+      if (absorbedPAR > absorbedPARMaximum) absorbedPARMaximum = absorbedPAR;
+      if (absorbedPAR > 0.0) positiveAbsorbedPARRows++;
+    }
+
+    double absorbedPARMean = absorbedPARSum
+      / Double.valueOf(syntheticDataList.size()).doubleValue();
+    println("[TallSpindleLightValidation] AbsorbedPAR_rowSum_umol_plant_s="
+      + absorbedPARSum
+      + " AbsorbedPAR_rowMean_umol_plant_s=" + absorbedPARMean
+      + " AbsorbedPAR_rowMaximum_umol_plant_s=" + absorbedPARMaximum
+      + " positiveAbsorbedPARRows=" + positiveAbsorbedPARRows);
+
+  }
+
+  @Test
+  public void parOutputsUseAboveCanopyParAndTilesPreserveTotalRadiationFabs() {
+    double aboveCanopyPAR = fPAR * globalRadiation;
+    assertTrue("Expected positive finite above-canopy PAR",
+      aboveCanopyPAR > 0.0 && !Double.isNaN(aboveCanopyPAR)
+      && !Double.isInfinite(aboveCanopyPAR));
+
+    PlantBase pb = first((* identityPlant:PlantBase, (
+      identityPlant.isReportable && identityPlant.border == false
+    ) *));
+    Tile tile = first((* identityTile:Tile, (
+      identityTile.isReportable && identityTile.border == false
+    ) *));
+    assertNotNull("Expected a reportable plant for PAR identity check", pb);
+    assertNotNull("Expected a reportable Tile for PAR identity check", tile);
+
+    assertEquals("PlantBase.fpar must be ground-area absorbed PAR / above-canopy PAR",
+      (pb.leafPAR * dens) / aboveCanopyPAR, pb.fpar, 1e-9);
+    assertEquals("Tile.fpar must be Tile absorbed PAR / above-canopy PAR",
+      tile.absPARm2 / aboveCanopyPAR, tile.fpar, 1e-9);
+    assertEquals("Tile.fabs must remain Tile absorbed total radiation / global radiation",
+      tile.absm2 / globalRadiation, tile.fabs, 1e-9);
+
+    double lowMean = mean((* lowLightLeaf:Leaf, (
+      lowLightLeaf.plantNumber == pb.plantNumber &&
+      lowLightLeaf.fieldInstanceId == pb.fieldInstanceId &&
+      lowLightLeaf.layer == LAYER_LOW
+    ) *)[incPARm2]);
+    double midMean = mean((* midLightLeaf:Leaf, (
+      midLightLeaf.plantNumber == pb.plantNumber &&
+      midLightLeaf.fieldInstanceId == pb.fieldInstanceId &&
+      midLightLeaf.layer == LAYER_MID
+    ) *)[incPARm2]);
+    double upMean = mean((* upLightLeaf:Leaf, (
+      upLightLeaf.plantNumber == pb.plantNumber &&
+      upLightLeaf.fieldInstanceId == pb.fieldInstanceId &&
+      upLightLeaf.layer == LAYER_UP
+    ) *)[incPARm2]);
+    assertEquals("fPARLow reference radiation changed", Double.isNaN(lowMean) ? 0.0 : lowMean / aboveCanopyPAR,
+      pb.fPARLow, 1e-9);
+    assertEquals("fPARMid reference radiation changed", Double.isNaN(midMean) ? 0.0 : midMean / aboveCanopyPAR,
+      pb.fPARMid, 1e-9);
+    assertEquals("fPARUp reference radiation changed", Double.isNaN(upMean) ? 0.0 : upMean / aboveCanopyPAR,
+      pb.fPARUp, 1e-9);
+  }
+
+  @Test
+  public void farRedProfilesUseIncidentFarRedAndTheMatchingParMembership() {
+    double aboveCanopyFarRed = FAR_RED_TO_PAR_PPF * fPAR * globalRadiation;
+    assertTrue("Expected positive finite above-canopy far-red",
+      aboveCanopyFarRed > 0.0 && !Double.isNaN(aboveCanopyFarRed)
+      && !Double.isInfinite(aboveCanopyFarRed));
+
+    double expectedAbsFarRed = FAR_RED_TO_PAR_PPF * fPAR * 3.0 * 30.0 * 0.8;
+    assertEquals("Far-red absorption must use spectral channel 2",
+      expectedAbsFarRed,
+      absorbedFarRedFromRawChannels(10.0, 20.0, 30.0, 0.8, fPAR), 1e-12);
+    assertEquals("Changing channel 0 must not alter far-red absorption",
+      expectedAbsFarRed,
+      absorbedFarRedFromRawChannels(1000.0, 20.0, 30.0, 0.8, fPAR), 1e-12);
+    assertEquals("Changing channel 1 must not alter far-red absorption",
+      expectedAbsFarRed,
+      absorbedFarRedFromRawChannels(10.0, 2000.0, 30.0, 0.8, fPAR), 1e-12);
+
+    double expectedAbsNIRProxy = (1.0 - fPAR) * 3.0 * 30.0 * 0.8;
+    assertEquals("Broadband non-PAR proxy must use spectral channel 2",
+      expectedAbsNIRProxy,
+      absorbedNIRProxyFromRawChannels(10.0, 20.0, 30.0, 0.8, fPAR), 1e-12);
+    assertEquals("Changing channel 0 must not alter broadband non-PAR proxy",
+      expectedAbsNIRProxy,
+      absorbedNIRProxyFromRawChannels(1000.0, 20.0, 30.0, 0.8, fPAR), 1e-12);
+    assertEquals("Changing channel 1 must not alter broadband non-PAR proxy",
+      expectedAbsNIRProxy,
+      absorbedNIRProxyFromRawChannels(10.0, 2000.0, 30.0, 0.8, fPAR), 1e-12);
+
+    PlantBase pb = first((* farRedPlant:PlantBase, (
+      farRedPlant.isReportable && farRedPlant.border == false
+    ) *));
+    assertNotNull("Expected a reportable plant for far-red identity check", pb);
+
+    double leafAbsTotal = sum((* spectralTotalLeaf:Leaf, (
+      spectralTotalLeaf.plantNumber == pb.plantNumber &&
+      spectralTotalLeaf.fieldInstanceId == pb.fieldInstanceId
+    ) *)[abs]);
+    double leafAbsPAR = sum((* spectralParLeaf:Leaf, (
+      spectralParLeaf.plantNumber == pb.plantNumber &&
+      spectralParLeaf.fieldInstanceId == pb.fieldInstanceId
+    ) *)[absPAR]);
+    double leafAbsFarRed = sum((* spectralFarRedLeaf:Leaf, (
+      spectralFarRedLeaf.plantNumber == pb.plantNumber &&
+      spectralFarRedLeaf.fieldInstanceId == pb.fieldInstanceId
+    ) *)[absFarRed]);
+    double leafAbsNIRProxy = leafAbsTotal - leafAbsPAR;
+    assertTrue("Ray-traced broadband non-PAR leaf proxy must be finite and non-negative",
+      leafAbsNIRProxy >= 0.0 && !Double.isNaN(leafAbsNIRProxy)
+      && !Double.isInfinite(leafAbsNIRProxy));
+    assertEquals("Leaf physical far-red and broadband proxy must share channel-2 attenuation",
+      leafAbsNIRProxy * FAR_RED_TO_PAR_PPF * fPAR / (1.0 - fPAR),
+      leafAbsFarRed, Math.max(1e-9, leafAbsFarRed * 1e-9));
+
+    Tile spectralTile = first((* candidateTile:Tile, (
+      candidateTile.isReportable && candidateTile.border == false
+    ) *));
+    assertNotNull("Expected a reportable Tile for spectral total identity check", spectralTile);
+    double tileAbsNIRProxy = spectralTile.abs - spectralTile.absPAR;
+    assertTrue("Ray-traced broadband non-PAR Tile proxy must be finite and non-negative",
+      tileAbsNIRProxy >= 0.0 && !Double.isNaN(tileAbsNIRProxy)
+      && !Double.isInfinite(tileAbsNIRProxy));
+    assertEquals("Tile physical far-red and broadband proxy must share channel-2 attenuation",
+      tileAbsNIRProxy * FAR_RED_TO_PAR_PPF * fPAR / (1.0 - fPAR),
+      spectralTile.absFarRed, Math.max(1e-9, spectralTile.absFarRed * 1e-9));
+
+    println("[TallSpindleLightValidation] leafAbsPAR=" + leafAbsPAR
+      + " leafAbsNIRProxy=" + leafAbsNIRProxy
+      + " leafAbsFarRed=" + leafAbsFarRed);
+
+    double lowMean = mean((* lowFarRedLeaf:Leaf, (
+      lowFarRedLeaf.plantNumber == pb.plantNumber &&
+      lowFarRedLeaf.fieldInstanceId == pb.fieldInstanceId &&
+      lowFarRedLeaf.layer == LAYER_LOW
+    ) *)[incFarRedm2]);
+    double midMean = mean((* midFarRedLeaf:Leaf, (
+      midFarRedLeaf.plantNumber == pb.plantNumber &&
+      midFarRedLeaf.fieldInstanceId == pb.fieldInstanceId &&
+      midFarRedLeaf.layer == LAYER_MID
+    ) *)[incFarRedm2]);
+    double upMean = mean((* upFarRedLeaf:Leaf, (
+      upFarRedLeaf.plantNumber == pb.plantNumber &&
+      upFarRedLeaf.fieldInstanceId == pb.fieldInstanceId &&
+      upFarRedLeaf.layer == LAYER_UP
+    ) *)[incFarRedm2]);
+    assertEquals("fFarRedLow must use the LAYER_LOW leaf membership",
+      normalizeFarRedByAboveCanopy(Double.isNaN(lowMean) ? 0.0 : lowMean, fPAR, globalRadiation),
+      pb.fFarRedLow, 1e-9);
+    assertEquals("fFarRedMid must use the LAYER_MID leaf membership",
+      normalizeFarRedByAboveCanopy(Double.isNaN(midMean) ? 0.0 : midMean, fPAR, globalRadiation),
+      pb.fFarRedMid, 1e-9);
+    assertEquals("fFarRedUp must use the LAYER_UP leaf membership",
+      normalizeFarRedByAboveCanopy(Double.isNaN(upMean) ? 0.0 : upMean, fPAR, globalRadiation),
+      pb.fFarRedUp, 1e-9);
+
+    boolean rayTracingFarRedObserved = false;
+    for (Leaf leaf : (* farRedLeaf:Leaf, (
+      farRedLeaf.plantNumber == pb.plantNumber &&
+      farRedLeaf.fieldInstanceId == pb.fieldInstanceId
+    ) *)) {
+      if (leaf.absFarRed > 0.0) {
+        rayTracingFarRedObserved = true;
+        assertTrue("Ray-traced incident far-red must be finite and non-negative",
+          leaf.incFarRedm2 >= 0.0 && !Double.isNaN(leaf.incFarRedm2)
+          && !Double.isInfinite(leaf.incFarRedm2));
+      }
+    }
+    println("[TallSpindleLightValidation] rayTracingFarRedObserved="
+      + rayTracingFarRedObserved);
+
+    JsonNode lastRow = (JsonNode) syntheticDataList.get(syntheticDataList.size() - 1);
+    assertEquals("fPAR_global must expose the environmental fPAR fraction",
+      fPAR, finiteOutputValue(lastRow, "fPAR_global"), 1e-12);
+    for (int band = 0; band < 4; band++) {
+      double zoneMean;
+      if (band < 3) {
+        zoneMean = mean((* zoneFarRedLeaf:Leaf, (
+          zoneFarRedLeaf.plantNumber == pb.plantNumber &&
+          zoneFarRedLeaf.fieldInstanceId == pb.fieldInstanceId &&
+          zoneFarRedLeaf.isReportable == pb.isReportable &&
+          zoneFarRedLeaf.z >= output_height[band] &&
+          zoneFarRedLeaf.z < output_height[band + 1]
+        ) *)[incFarRedm2]);
+      } else {
+        zoneMean = mean((* zoneFarRedLeaf:Leaf, (
+          zoneFarRedLeaf.plantNumber == pb.plantNumber &&
+          zoneFarRedLeaf.fieldInstanceId == pb.fieldInstanceId &&
+          zoneFarRedLeaf.isReportable == pb.isReportable &&
+          zoneFarRedLeaf.z >= output_height[band]
+        ) *)[incFarRedm2]);
+      }
+      assertEquals("fFarRed_" + (band + 1) + " must use the fPAR_" + (band + 1)
+        + " output_height membership",
+        normalizeFarRedByAboveCanopy(Double.isNaN(zoneMean) ? 0.0 : zoneMean, fPAR, globalRadiation),
+        finiteOutputValue(lastRow, "fFarRed_" + (band + 1)), 1e-9);
+    }
+  }
+
+  @Test
+  public void redChannelScalingIncidentReconstructionAndProfilesAreCorrect() {
+    double expectedAbsRed = fPAR * RED_FRACTION_OF_PAR * 3.0 * 20.0 * 0.8;
+    assertEquals("Red absorption must use spectral channel 1",
+      expectedAbsRed,
+      absorbedRedFromRawChannels(10.0, 20.0, 30.0, 0.8, fPAR), 1e-12);
+    assertEquals("Changing channel 0 must not alter Red absorption",
+      expectedAbsRed,
+      absorbedRedFromRawChannels(1000.0, 20.0, 30.0, 0.8, fPAR), 1e-12);
+    assertEquals("Changing channel 2 must not alter Red absorption",
+      expectedAbsRed,
+      absorbedRedFromRawChannels(10.0, 20.0, 3000.0, 0.8, fPAR), 1e-12);
+
+    assertEquals("Above-canopy Red reference must be 180 for the specified fixture",
+      1.0, normalizeRedByAboveCanopy(180.0, 0.5, 1000.0), 1e-12);
+    assertEquals("Incident Red reconstruction must use Red absorptance",
+      100.0 / (2.0 * (1.0 - reflectanceRed - transmittanceRed)),
+      incidentRedFromAbsorbed(100.0, 2.0), 1e-12);
+
+    PlantBase pb = first((* redPlant:PlantBase, (
+      redPlant.isReportable && redPlant.border == false
+    ) *));
+    assertNotNull("Expected a reportable plant for Red profile check", pb);
+    JsonNode lastRow = (JsonNode) syntheticDataList.get(syntheticDataList.size() - 1);
+    for (int band = 0; band < 4; band++) {
+      double zoneMean;
+      if (band < 3) {
+        zoneMean = mean((* zoneRedLeaf:Leaf, (
+          zoneRedLeaf.plantNumber == pb.plantNumber &&
+          zoneRedLeaf.fieldInstanceId == pb.fieldInstanceId &&
+          zoneRedLeaf.isReportable == pb.isReportable &&
+          zoneRedLeaf.z >= output_height[band] &&
+          zoneRedLeaf.z < output_height[band + 1]
+        ) *)[incRedm2]);
+      } else {
+        zoneMean = mean((* zoneRedLeaf:Leaf, (
+          zoneRedLeaf.plantNumber == pb.plantNumber &&
+          zoneRedLeaf.fieldInstanceId == pb.fieldInstanceId &&
+          zoneRedLeaf.isReportable == pb.isReportable &&
+          zoneRedLeaf.z >= output_height[band]
+        ) *)[incRedm2]);
+      }
+      assertEquals("fRed_" + (band + 1) + " must use the fPAR_" + (band + 1)
+        + " output_height membership",
+        normalizeRedByAboveCanopy(Double.isNaN(zoneMean) ? 0.0 : zoneMean,
+          fPAR, globalRadiation),
+        finiteOutputValue(lastRow, "fRed_" + (band + 1)), 1e-9);
+    }
+  }
+
+  @Test
+  public void nightRowsHaveZeroFarRedProfiles() {
+    String[] farRedColumns = {
+      "fFarRed_1", "fFarRed_2", "fFarRed_3", "fFarRed_4"
+    };
+    boolean observedNightRow = false;
+    for (int i = 0; i < syntheticDataList.size(); i++) {
+      JsonNode row = (JsonNode) syntheticDataList.get(i);
+      if (finiteOutputValue(row, "incomingRadiation") <= 0.0) {
+        observedNightRow = true;
+        for (int column = 0; column < farRedColumns.length; column++) {
+          assertEquals("Night far-red output must reset to zero: " + farRedColumns[column],
+            0.0, finiteOutputValue(row, farRedColumns[column]), 0.0);
+        }
+      }
+    }
+    assertTrue("Expected a night/zero-radiation row in the light fixture", observedNightRow);
+  }
+
+  @Test
+  public void nightRowsHaveZeroRedProfiles() {
+    String[] redColumns = {"fRed_1", "fRed_2", "fRed_3", "fRed_4"};
+    boolean observedNightRow = false;
+    for (int i = 0; i < syntheticDataList.size(); i++) {
+      JsonNode row = (JsonNode) syntheticDataList.get(i);
+      if (finiteOutputValue(row, "incomingRadiation") <= 0.0) {
+        observedNightRow = true;
+        for (int column = 0; column < redColumns.length; column++) {
+          assertEquals("Night Red output must reset to zero: " + redColumns[column],
+            0.0, finiteOutputValue(row, redColumns[column]), 0.0);
+        }
+      }
+    }
+    assertTrue("Expected a night/zero-radiation row in the light fixture", observedNightRow);
+  }
+
+  @Test
+  public void verticalLightProfileOutputsAreAvailableAndFinite() {
+    assertTrue("Plant-level output must be enabled", useOutputTable);
+    assertNotNull("output_height must be configured", output_height);
+    assertTrue("Expected four configured vertical profile heights",
+      output_height.length >= 4);
+
+    boolean positiveRelativePAR = false;
+    boolean positiveCumulativeLAI = false;
+    for (int i = 0; i < syntheticDataList.size(); i++) {
+      JsonNode row = (JsonNode) syntheticDataList.get(i);
+      for (int band = 1; band <= 4; band++) {
+        double relativePAR = finiteOutputValue(row, "fPAR_" + band);
+        double relativeFarRed = finiteOutputValue(row, "fFarRed_" + band);
+        double relativeRed = finiteOutputValue(row, "fRed_" + band);
+        double cumulativeLAI = finiteOutputValue(row, "cumLAI_" + band);
+        assertTrue("Expected non-negative relative PAR in band " + band,
+          relativePAR >= 0.0);
+        assertTrue("Expected non-negative cumulative LAI in band " + band,
+          cumulativeLAI >= 0.0);
+        assertTrue("Expected non-negative relative far-red in band " + band,
+          relativeFarRed >= 0.0);
+        assertTrue("Expected non-negative relative Red in band " + band,
+          relativeRed >= 0.0);
+        if (relativePAR > 0.0) positiveRelativePAR = true;
+        if (cumulativeLAI > 0.0) positiveCumulativeLAI = true;
+
+        if (useLightSensors) {
+          double sensorFraction = finiteOutputValue(row, "fs_" + band);
+          assertTrue("Light-sensor fraction below zero in band " + band,
+            sensorFraction >= 0.0);
+          assertTrue("Light-sensor fraction above one in band " + band,
+            sensorFraction <= 1.0);
+        }
+      }
+    }
+
+    println("[TallSpindleLightValidation] verticalProfileAvailable=true"
+      + " outputHeightCount=" + output_height.length
+      + " relativePARAvailable=" + positiveRelativePAR
+      + " cumulativeLAIAvailable=" + positiveCumulativeLAI
+      + " sensorFractionsChecked=" + useLightSensors);
+
+    assertTrue("Vertical cumulative-LAI profile contains no positive value",
+      positiveCumulativeLAI);
+  }
+
+  @Test
+  public void plantLevelLightOutputSchemaIsStable() {
+    assertTrue("Expected plant-level output rows for schema validation",
+      syntheticDataList.size() > 0);
+    JsonNode firstRow = (JsonNode) syntheticDataList.get(0);
+    int expectedColumnCount = firstRow.size();
+    assertEquals("Plant-level DTO schema column count changed", 169, expectedColumnCount);
+
+    for (int i = 0; i < syntheticDataList.size(); i++) {
+      JsonNode row = (JsonNode) syntheticDataList.get(i);
+      assertEquals("Inconsistent plant-level output schema at row " + i,
+        expectedColumnCount, row.size());
+      for (int column = 0; column < REQUIRED_LIGHT_COLUMNS.length; column++) {
+        assertNotNull("Missing required light output column: "
+          + REQUIRED_LIGHT_COLUMNS[column], row.get(REQUIRED_LIGHT_COLUMNS[column]));
+      }
+    }
+
+    java.io.File metadataFile = new java.io.File(plantLevelMetadataFilePath);
+    assertTrue("Plant-level metadata schema was not generated",
+      metadataFile.isFile() && metadataFile.length() > 0L);
+    println("[TallSpindleLightValidation] outputSchemaColumns="
+      + expectedColumnCount + " metadataAvailable=true");
   }
 }

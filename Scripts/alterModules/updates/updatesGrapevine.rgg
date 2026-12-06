@@ -19,6 +19,7 @@ import static berryYield.*;
 import static carbonTransport.*;
 import static fruitBase.*;
 import static budBase.*;
+import static developApple.*;
 import static main.*;
 import static pruning.*;
 import static extraTools.*;
@@ -44,9 +45,10 @@ public class UpdatesGrapevine extends UpdatesService {
                 updateEnvironment();
                 updateSolarPosition(year, month, dayOfMonth, hourOfDay, 
                                             latitude, longitude, elevation,airPressure, Ta);
+                // Raw end-label midnight closes a model day; management keeps its label clock.
                 if(hourOfDay == 0) {
                     day++;
-                    if(inputEnvironmentCondition == false) dayOfYear++; 
+                    // updateEnvironment owns synthetic date rollover; do not increment it twice.
                     }
                 tt = tt + deltaAgeGdd(Ta, baseT, DT);
             /* 	 println(" Year " + year + " dayOfYear " + dayOfYear + " hourOfDay " + hourOfDay + "\n" 
@@ -95,7 +97,11 @@ public class UpdatesGrapevine extends UpdatesService {
                     }        
             }
             
-            Internode g:GrowingOrgan, (Double.isNaN(g.biomass) || Double.isNaN(g.unloading)) ==> ;
+			i:Internode g:GrowingOrgan, (Double.isNaN(g.biomass) || Double.isNaN(g.unloading)) ==>
+			{
+				i.unregisterVegetativeInternodeOwner();
+				g.unregisterVegetativeInternodeOwner();
+			};
 	              
 	        /**
 	         * Calculates potential photosynthesis and transpiration for all visible organs that meet certain conditions.
@@ -103,11 +109,15 @@ public class UpdatesGrapevine extends UpdatesService {
            {
           	//tic();
 			[ 
+                thermalReset:Leaf ::> {thermalReset.invalidateHydraulicThermalReference();}
 				l:Leaf, (l.shouldCalcAnet() && lightInterceptionComputed && calcPotential_PT == true) ::> 
 				{     
-					taskManager.add(l.pptask);
+					// Sequential, as in updatesApple: parallel PTasks made results depend on
+					// thread scheduling, so identical runs differed.
+					l.calcPotentialPhotosynthesis();
+					//taskManager.add(l.pptask);
 				}
-				{solveTasksSafely();}
+				//{solveTasksSafely();}
 
 				l:Leaf, (l.shouldUseEarlyLeafPhotosynthesisFallback()) ::>
 				{
@@ -216,9 +226,11 @@ public class UpdatesGrapevine extends UpdatesService {
 						pb, carbonAllocation.currentImposedPhloemSugarMassFraction());
 				}
 				else if(useCTRAM == true) {
+                    PassivePhytomerCarbon.prepare(pb);
                     pb.updateCarbonTransport();
                     
                 } else {
+					PassivePhytomerCarbon.prepare(pb);
                 	pb.calcPhloemSugarConcentration();
                 }
               if(calcNUptake) {
@@ -237,15 +249,29 @@ public class UpdatesGrapevine extends UpdatesService {
         }
         
                //update the status of all growing organ, e.g. biomass, carbon concentration
+       { CarbonHourIntegrity.requireAllAccepted(); CarbonHourIntegrity.beforeGrowth(); }
        //Please only call the update function once during one step, else organ state variables will be over updated.
        {
         [
         g:GrowingOrgan ::> 
         {
-            taskManager.add(g.gutask);
+            // Sequential, as in updatesApple: parallel growth tasks were scheduling dependent.
+            //taskManager.add(g.gutask);
+            g.growthUpdate();
         }
         ]
-            solveTasksSafely();
+            //solveTasksSafely();
+        }
+
+        {
+            // Lagged fruit-water coupling: measure applied versus realised fruit water after
+            // the accepted fruit updates; the same updates publish next hour's history.
+            [
+            pbw:PlantBase ::>
+            {
+                pbw.measureFruitWaterCoupling();
+            }
+            ]
         }
 
         {
@@ -262,9 +288,11 @@ public class UpdatesGrapevine extends UpdatesService {
         {
             if (enableCarbonDeficitLeafRemoval && hourOfDay == leafCarbonDeficitRemovalHour) {
             [
-            Petiole (-->)+ l:Leaf, (l.shouldRemoveForCarbonDeficit()) ==>>
-            {
-                l.carbonDeficitRemoved = 1;
+			p:Petiole (-->)+ l:Leaf, (l.shouldRemoveForCarbonDeficit()) ==>>
+			{
+				p.unregisterVegetativeInternodeOwner();
+				l.unregisterVegetativeInternodeOwner();
+				l.carbonDeficitRemoved = 1;
                 carbonDeficitLeafRemovalOccurred = true;
             };
             ]
@@ -393,6 +421,10 @@ public class UpdatesGrapevine extends UpdatesService {
 			pb.harvest();
 		}
 		//double check to ensure fruit is removed safety
+		b:FruitService, (daysSinceWinterSolstice >= harvestDAWS) ::>
+		{
+			b.unregisterReproductiveInternodeOwner();
+		}
 		b:FruitService, (daysSinceWinterSolstice >= harvestDAWS) ==>> ;
 		
 		/**

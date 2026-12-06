@@ -156,6 +156,166 @@ public class AppleFlowerToFruitDiagnosticOutputData implements Serializable {
 	@JsonPropertyDescription("Whether the source flower was marked as dropped.")
 	@Tags("Development state")
 	public boolean dropped;
+
+	@JsonProperty(value = "recordType", index = 27)
+	@JsonPropertyDescription("Row type: conversion (biological Flower to Fruit rewrite) or serviceActivation (fromInputAtDAFB prescribed state).")
+	@Tags("Development state")
+	public String recordType;
+
+	@JsonProperty(value = "initializationMode", index = 28)
+	@JsonPropertyDescription("Effective fruitInitialization.mode: legacy, fromFlower or fromInputAtDAFB.")
+	@Tags("Development state")
+	public String initializationMode;
+
+	@JsonProperty(value = "initialStateSource", index = 29)
+	@JsonPropertyDescription("Source of the fruit state after this row: legacyInput, flower, flowerPending or input.")
+	@Tags("Development state")
+	public String initialStateSource;
+
+	@JsonProperty(value = "orchardFullBloomDate", index = 30)
+	@JsonPropertyDescription("Orchard full-bloom reference date (ISO 8601).")
+	@Tags("Timing")
+	public String orchardFullBloomDate;
+
+	@JsonProperty(value = "orchardDAFB", index = 31)
+	@JsonPropertyDescription("Orchard days after full bloom at this row.")
+	@Unit("d")
+	@Tags("Timing")
+	public double orchardDAFB;
+
+	@JsonProperty(value = "flowerCreationDate", index = 32)
+	@JsonPropertyDescription("Source flower creation date (ISO 8601); empty on serviceActivation rows.")
+	@Tags("Timing")
+	public String flowerCreationDate;
+
+	@JsonProperty(value = "flowerFloweringDate", index = 33)
+	@JsonPropertyDescription("Individual flowering date of the source flower (ISO 8601); empty on serviceActivation rows.")
+	@Tags("Timing")
+	public String flowerFloweringDate;
+
+	@JsonProperty(value = "biologicalConversionDate", index = 34)
+	@JsonPropertyDescription("Date of the biological Flower to Fruit conversion (ISO 8601).")
+	@Tags("Timing")
+	public String biologicalConversionDate;
+
+	@JsonProperty(value = "conversionOrchardDAFB", index = 35)
+	@JsonPropertyDescription("Orchard days after full bloom at the biological conversion.")
+	@Unit("d")
+	@Tags("Timing")
+	public double conversionOrchardDAFB;
+
+	@JsonProperty(value = "serviceActivationDate", index = 36)
+	@JsonPropertyDescription("Date the fruit-growth service became active (ISO 8601); empty while pending.")
+	@Tags("Timing")
+	public String serviceActivationDate;
+
+	@JsonProperty(value = "serviceActivationOrchardDAFB", index = 37)
+	@JsonPropertyDescription("Orchard days after full bloom at fruit-service activation; NaN while pending.")
+	@Unit("d")
+	@Tags("Timing")
+	public double serviceActivationOrchardDAFB;
+
+	@JsonProperty(value = "fruitServiceAgeDAtInit", index = 38)
+	@JsonPropertyDescription("Fruit-service clock (ageD) immediately after this initialization.")
+	@Unit("d")
+	@Tags("Timing")
+	public double fruitServiceAgeDAtInit;
+
+	@JsonProperty(value = "fruitDemandActive", index = 39)
+	@JsonPropertyDescription("Whether the fruit has physiological carbon demand after this row (false while pending).")
+	@Tags("Development state")
+	public boolean fruitDemandActive;
+
+	@JsonProperty(value = "stateBiomassBeforeInit", index = 40)
+	@JsonPropertyDescription("Dry mass of the state replaced by this initialization (flower at conversion; pending fruit at activation).")
+	@Unit("mg")
+	@Tags("Carbon")
+	public double stateBiomassBeforeInit;
+
+	@JsonProperty(value = "stateCarbonBeforeInit", index = 41)
+	@JsonPropertyDescription("Carbon of the state replaced by this initialization.")
+	@Unit("mg C")
+	@Tags("Carbon")
+	public double stateCarbonBeforeInit;
+
+	@JsonProperty(value = "fruitCarbonAfterInit", index = 42)
+	@JsonPropertyDescription("Fruit carbon immediately after initialization in the service convention.")
+	@Unit("mg C")
+	@Tags("Carbon")
+	public double fruitCarbonAfterInit;
+
+	@JsonProperty(value = "fruitWaterMassAfterInit", index = 43)
+	@JsonPropertyDescription("Fruit water mass immediately after initialization.")
+	@Unit("mg")
+	@Tags("Water")
+	public double fruitWaterMassAfterInit;
+
+	@JsonProperty(value = "dryMassDiscontinuity", index = 44)
+	@JsonPropertyDescription("fruitBiomassAfterInit minus stateBiomassBeforeInit.")
+	@Unit("mg")
+	@Tags("Carbon")
+	public double dryMassDiscontinuity;
+
+	@JsonProperty(value = "carbonDiscontinuity", index = 45)
+	@JsonPropertyDescription("fruitCarbonAfterInit minus stateCarbonBeforeInit (carbon-fraction convention or prescribed boundary).")
+	@Unit("mg C")
+	@Tags("Carbon")
+	public double carbonDiscontinuity;
+
+	@JsonProperty(value = "stateAdjustmentType", index = 46)
+	@JsonPropertyDescription("flowerTransfer (dry mass conserved), initialConditionAdjustment (prescribed observed state) or legacySeeding (backend seeded from initial conditions).")
+	@Tags("Development state")
+	public String stateAdjustmentType;
+
+	@JsonProperty(value = "initialConditionAdjustmentDryMass", index = 47)
+	@JsonPropertyDescription("Prescribed initial-condition dry-mass adjustment (not assimilation or modelled uptake); 0 for flowerTransfer.")
+	@Unit("mg")
+	@Tags("Carbon")
+	public double initialConditionAdjustmentDryMass;
+
+	@JsonProperty(value = "initialConditionAdjustmentCarbon", index = 48)
+	@JsonPropertyDescription("Carbon equivalent of the prescribed adjustment in the fruit-service convention; outside the physiological carbon balance.")
+	@Unit("mg C")
+	@Tags("Carbon")
+	public double initialConditionAdjustmentCarbon;
+
+	@JsonProperty(value = "carbonConventionChange", index = 49)
+	@JsonPropertyDescription("flowerTransfer only: fruit-service carbon minus flower carbon for the same dry mass (carbon-fraction convention).")
+	@Unit("mg C")
+	@Tags("Carbon")
+	public double carbonConventionChange;
+
+	@JsonProperty(value = "fruitingTimeMode", index = 50)
+	@JsonPropertyDescription("Flower-to-Fruit clock: calendarDays or thermalDays.")
+	@Tags("Development state")
+	public String fruitingTimeMode;
+
+	@JsonProperty(value = "thermalDaysAfterBloom", index = 51)
+	@JsonPropertyDescription("Flower Wang-Engel thermal time since its own bloom at conversion (NaN on service-activation rows).")
+	@Unit("thermal d")
+	@Tags("Timing")
+	public double thermalDaysAfterBloom;
+
+	@JsonProperty(value = "fruitingThermalDaysAfterBloom", index = 52)
+	@JsonPropertyDescription("Configured flower-local thermal conversion threshold (thermalDays mode; NaN otherwise).")
+	@Unit("thermal d")
+	@Tags("Development state")
+	public double fruitingThermalDaysAfterBloom;
+
+	@JsonProperty(value = "activationTimeMode", index = 53)
+	@JsonPropertyDescription("fromInputAtDAFB activation clock: calendarDAFB or thermalAfterFullBloom.")
+	@Tags("Development state")
+	public String activationTimeMode;
+
+	@JsonProperty(value = "orchardThermalAfterFullBloom", index = 54)
+	@JsonPropertyDescription("Orchard Wang-Engel thermal time since orchard full bloom 00:00 at this record; NaN when the run starts after full bloom.")
+	@Unit("thermal d")
+	@Tags("Timing")
+	public double orchardThermalAfterFullBloom;
+
+	@JsonProperty(value = "inputStartThermalAfterFullBloom", index = 55)
+	@JsonPropertyDescription("Configured orchard thermal activation threshold (thermalAfterFullBloom; NaN otherwise).")
+	@Unit("thermal d")
+	@Tags("Development state")
+	public double inputStartThermalAfterFullBloom;
 }
-
-

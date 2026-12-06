@@ -71,6 +71,9 @@ Content-Type: text/x-grogra-rgg; charset=US-ASCII
 Name: alterModules/develop/developApple.rgg
 Content-Type: text/x-grogra-rgg; charset=US-ASCII
 
+Name: dataModels/JFruit2CarbonAudit.java
+Content-Type: text/x-java; charset=UTF-8
+
 Name: alterModules/fruit/berryComplex.rgg
 Content-Type: text/x-grogra-rgg; charset=UTF-8
 
@@ -94,6 +97,9 @@ Content-Type: image/png
 
 Name: alterModules/initiation/initiationBerryPopulation.rgg
 Content-Type: text/x-grogra-rgg; charset=US-ASCII
+
+Name: dataModels/ApplePhytomerScheduleDiagnosticOutputData.java
+Content-Type: text/x-java; charset=US-ASCII
 
 Name: physioFunctions/plantHydraulics.rgg
 Content-Type: text/x-grogra-rgg; charset=UTF-8

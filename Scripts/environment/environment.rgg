@@ -69,8 +69,11 @@ const float tilt 			= 23.45 * DEGREE_TO_RADIANS;	// tilt of the earth axis
 const float c				= 0.4;      // parameter for collecting radiation transition related with elevation angle Spitter 1986
 
 static float dayLength			= 12;			// in hours updated in environment calculation
-static int sunriseTime			= 5;			// in hours updated in environment calculation
-static int sunsetTime			= 19;			// in hours updated in environment calculation
+// Continuous schedule boundaries in fixed-standard-time hours; never rounded.
+static double sunriseTime = Double.NaN;
+static double sunsetTime = Double.NaN;
+static double nextSunriseTime = Double.NaN;
+static double nextSunsetTime = Double.NaN;
 static int month;
 static int dayOfMonth;
  
@@ -121,43 +124,122 @@ static float calcDayLength(int dayOfYear, float latitude) {
     return(dayLength);
 }
 
-static int calcSunriseTime(float dayLength) {
-      float tsr = 12 - dayLength/2;			// time of sun rise
-	  int sunrise = (int) Math.round(tsr);  //the hour of the model starts from 0, hour 1 means 1-2. the calculated sunrise is using 1 as start, thus need to minus 1
-	  return(sunrise);
+// Hourly end labels: h represents [h-1,h), evaluated 30 minutes before the end.
+// Normalized physical clock hour; h0 belongs to the PREVIOUS calendar date.
+public static double intervalMidpointHour(int hour) {
+	if (hour < 0 || hour > 23 || Math.abs(DT * 24.0 - 1.0) > 1e-6)
+		throw new IllegalArgumentException("Photoperiod requires hourly end-labelled forcing, hours 0..23");
+	return hour == 0 ? 23.5 : hour - 0.5;
 }
 
-static int calcSunsetTime(float dayLength) {
-      float tst = 12 + dayLength/2;			// time of sun rise
-	  int sunset = Math.round(tst)+1;  //works better with NZ data
-	  return(sunset);
-}
-//hourOfDay starts from 0, 7 o'clock represent the hourly mean condition between 6 to 7. thus larger than the sunrise hour is better
-static boolean calcDaytime(int hourOfDay, int sunriseTime, int sunsetTime) { //check it is daytime or nighttime
-	  return(hourOfDay > sunriseTime && hourOfDay < sunsetTime);
+static double calcSunriseTime(float duration) { return 12.0 - duration / 2.0; }
+static double calcSunsetTime(float duration) { return 12.0 + duration / 2.0; }
+
+/** Duration (h); end < start explicitly wraps midnight; equal bounds mean zero. */
+public static double photoperiodDuration(double start, double end) {
+	if (Double.isNaN(start) || Double.isInfinite(start)
+		|| Double.isNaN(end) || Double.isInfinite(end)
+		|| start < 0.0 || start >= 24.0 || end < 0.0 || end > 24.0) return Double.NaN;
+	double duration = end - start;
+	return duration < 0.0 ? duration + 24.0 : duration;
 }
 
-/**
- * Biological photoperiod state used by diel carbon metabolism. This is
- * intentionally independent of measured radiation intensity: outdoor runs
- * use the solar sunrise/sunset state and indoor runs use inputDayLength.
- */
-public static boolean isPhotoperiodLight() {
-	return daytime;
+/** Inclusive sunrise, exclusive sunset, including overnight schedules. */
+public static boolean calcDaytime(int hour, double start, double end) {
+	double midpoint = intervalMidpointHour(hour);
+	double duration = photoperiodDuration(start, end);
+	double elapsed = (midpoint - start + 24.0) % 24.0;
+	return !Double.isNaN(duration) && elapsed < duration;
 }
 
-/**
- * Time from the current hourly interval to the first expected daylight
- * interval (h). Returns zero during the photoperiod.
- */
+/** First sampled light interval after schedule onset, or -1 if none exists. */
+public static int firstDaylightInterval(double start, double end) {
+	if (Double.isNaN(photoperiodDuration(start, end))) return -1;
+	int first = ((int) Math.ceil(start + 0.5) + 24) % 24;
+	return calcDaytime(first, start, end) ? first : -1;
+}
+
+public static boolean isFirstPhotoperiodInterval() {
+	return daytime && hourOfDay == firstDaylightInterval(sunriseTime, sunsetTime);
+}
+
+// Identity claims are scoped to one model step/date; no serialized organ shape change.
+private static java.util.Map dawnClaims = new java.util.IdentityHashMap();
+private static int dawnClaimStep = -1;
+private static String dawnClaimStamp = null;
+public static boolean claimPhotoperiodDawn(Object target) {
+	if (!isFirstPhotoperiodInterval()) return false;
+	String stamp = year + ":" + dayOfYear + ":" + hourOfDay;
+	if (dawnClaimStep != step || !stamp.equals(dawnClaimStamp)) {
+		dawnClaims.clear();
+		dawnClaimStep = step;
+		dawnClaimStamp = stamp;
+	}
+	if (dawnClaims.containsKey(target)) return false;
+	dawnClaims.put(target, Boolean.TRUE);
+	return true;
+}
+
+/** Biological schedule, independent of cloud/radiation and the solar horizon gate. */
+public static boolean isPhotoperiodLight() { return daytime; }
+
+public static boolean isArtificialLightSchedule() {
+	return !inputEnvironmentCondition && inputRadiation;
+}
+
+/** Solar time and elevation are joint requirements; SPA rise/set includes refraction. */
+public static boolean isOutdoorSolarLightEligible() {
+	return calcDaytime(hourOfDay, sunriseTime, sunsetTime)
+		&& !Double.isNaN(solarElevation) && !Double.isInfinite(solarElevation)
+		&& solarElevation > 0.0;
+}
+
+/** Explicit indoor and leaf gas-exchange contracts can supply light at solar night. */
+public static boolean isCurrentLightEligible() {
+	if (isLeafGasExchangeTestScenario()) return true;
+	if (isArtificialLightSchedule()) return isPhotoperiodLight();
+	return isOutdoorSolarLightEligible();
+}
+
+/** Elapsed midpoint hours to a future scheduled light sample; no radiation test. */
+public static double hoursToScheduledDawn(int hour, double start, double end,
+		double tomorrowStart, double tomorrowEnd) {
+	if (calcDaytime(hour, start, end)) return 0.0;
+	// Slot is on the physical midpoint date: end label 0 is its 23:30 sample.
+	int slot = (int) intervalMidpointHour(hour);
+	for (int ahead = 1; ahead <= 47 - slot; ahead++) {
+		int futureSlot = slot + ahead;
+		int futureEndLabel = (futureSlot + 1) % 24;
+		boolean light = futureSlot < 24 ? calcDaytime(futureEndLabel, start, end)
+			: calcDaytime(futureEndLabel, tomorrowStart, tomorrowEnd);
+		if (light) return ahead;
+	}
+	throw new IllegalStateException("No scheduled hourly dawn today or tomorrow; polar/absent schedule is unsupported");
+}
+
+/** Tomorrow is the calendar date +1, never the next (possibly packed) climate row. */
 public static double hoursUntilExpectedDawn() {
-	if (daytime) return 0.0;
-	double firstLightHour = sunriseTime + 1.0;
-	while (firstLightHour >= 24.0) firstLightHour -= 24.0;
-	double remaining = firstLightHour - hourOfDay;
-	while (remaining <= 0.0) remaining += 24.0;
-	if (Double.isNaN(remaining) || Double.isInfinite(remaining)) return 1.0;
-	return Math.max(DT * 24.0, remaining);
+	if (isPhotoperiodLight()) return 0.0;
+	return hoursToScheduledDawn(hourOfDay, sunriseTime, sunsetTime,
+		nextSunriseTime, nextSunsetTime);
+}
+
+/** Use the continuous sunrise anchor and the same midpoint for root circadian phase. */
+public static double hoursSinceContinuousSunrise() {
+	return intervalMidpointHour(hourOfDay) - sunriseTime;
+}
+
+/** Missing/polar SPA events stay invalid, never yesterday's schedule. */
+public static double[] solarSchedule(GregorianCalendar date, double lat, double lon) {
+	GregorianCalendar[] events = SPA.calculateSunriseTransitSet(date, lat, lon, DeltaT.estimate(date));
+	if (events == null || events.length < 3 || events[0] == null || events[2] == null)
+		return new double[] { Double.NaN, Double.NaN };
+	return new double[] { decimalClockHour(events[0]), decimalClockHour(events[2]) };
+}
+
+public static double decimalClockHour(GregorianCalendar date) {
+	return date.get(Calendar.HOUR_OF_DAY) + date.get(Calendar.MINUTE) / 60.0
+		+ date.get(Calendar.SECOND) / 3600.0 + date.get(Calendar.MILLISECOND) / 3600000.0;
 }
 
 static float calcTemperature(float Tmax, float Tmin) {
@@ -428,6 +510,10 @@ static void GueymardSolarModel(float airPressure, float Tk, float humidity,
    }
   
    
+	 // Convert both energy components to the model's photon-flux-equivalent
+	 // radiation unit. Because the same factor is applied to both components,
+	 // fPAR * globalRadiation remains exactly Eb_PAR * WATT_TO_PPFD in the
+	 // clear-sky path: PAR photon flux density in umol m-2 s-1.
 	 Eb_PAR = Eb_PAR * WATT_TO_PPFD;
 	 Eb_NIR = Eb_NIR * WATT_TO_PPFD;
 	 Eb = Eb_PAR + Eb_NIR;
@@ -485,37 +571,38 @@ local x-axis of the light node as well) as the EAST direction,  and
 negative direction of the global y-axis (positive direction of the local z axis of the light node) as the NORTH direction. 
 See the following screenshot of the axis. So RU(0) is the north direction and RU(180) is the south direction. 
 */
+/** Date-aware shared end-label conversion; timezone is set BEFORE resolving the instant. */
+public static GregorianCalendar solarMidpointCalendar(int year, int month, int dayOfMonth,
+        int hourOfDay, float longitude) {
+    LocalDate labelDate;
+    try {
+        labelDate = LocalDate.of(year, month, dayOfMonth);
+    } catch (java.time.DateTimeException e) {
+        throw new IllegalArgumentException("Invalid hourly climate end-label date", e);
+    }
+    LocalDateTime midpoint = intervalEndMidpoint(year, labelDate.getDayOfYear(), hourOfDay);
+    int offsetMillis = Math.round(longitude / 15f) * 60 * 60 * 1000;
+    GregorianCalendar dateTime = new GregorianCalendar(new SimpleTimeZone(offsetMillis, "Custom Time Zone"));
+    dateTime.clear();
+    dateTime.setLenient(false);
+    // java.time month 1..12, GregorianCalendar month 0..11; includes h0 date rollover.
+    dateTime.set(midpoint.getYear(), midpoint.getMonthValue() - 1, midpoint.getDayOfMonth(),
+        midpoint.getHour(), midpoint.getMinute(), 0);
+    dateTime.getTimeInMillis();
+    return dateTime;
+}
+
 static void updateSolarPosition(int year, int month, int dayOfMonth, 
 							  int hourOfDay, float lat, float lon, float elv, 
 							  float airPressure, float Ta) {
-	//hour of day minus 1 is because the current hourOfDay starts from 0, 12 o'clock represent the hourly mean condition between 11 to 12. 
-	/* GregorianCalendar dateTime = new GregorianCalendar(year, month, dayOfMonth, hourOfDay-1, 30, 0);
-	//setTime zone remove the daylight issue
-	String utcOffset = getTimeZoneOffset(longitude);
-	*/
-	//if (printFlag) { println("time " + dateTime.getTimeZone()); }
-		
-	// Adjust hourOfDay for mean hourly condition and create the calendar
-	GregorianCalendar dateTime = new GregorianCalendar(year, month, dayOfMonth, hourOfDay-1, 30, 0);
-	 // Calculate UTC offset in milliseconds based on longitude
-     int offsetHours = Math.round(longitude / 15f);  // Longitude to hours
-     int offsetMillis = offsetHours * 60 * 60 * 1000;  // Hours to milliseconds
-     
-     // Create a custom time zone based on the calculated offset
-     SimpleTimeZone customTimeZone = new SimpleTimeZone(offsetMillis, "Custom Time Zone");
-     dateTime.setTimeZone(customTimeZone);
-        
-	// Set the time zone based on the calculated UTC offset
-/* 	String utcOffset = getTimeZoneOffset(longitude);  // Ensure this function is accurate
-	TimeZone timeZone = TimeZone.getTimeZone("Pacific/Auckland");
-    dateTime.setTimeZone(timeZone); */
-	
-	// Print out to verify
-/* 	if (printFlag) { println("DateTime: " + dateTime.getTime()); }
-	if (printFlag) { println("Time Zone: " + timeZone.getDisplayName()); }
-	println("UTC Offset: " + utcOffset); */
-					   
-                           
+	daytime = false;
+	sunriseTime = Double.NaN; sunsetTime = Double.NaN;
+	nextSunriseTime = Double.NaN; nextSunsetTime = Double.NaN;
+	dayLength = Float.NaN;
+	solarElevation = Double.NaN; azimuth = Double.NaN; zenith = Double.NaN;
+	intervalMidpointHour(hourOfDay);
+	GregorianCalendar dateTime = solarMidpointCalendar(year, month, dayOfMonth, hourOfDay, longitude);
+
     solarPosition = SPA.calculateSolarPosition(
                                             dateTime,
                                             lat, // latitude (degrees)
@@ -531,46 +618,19 @@ static void updateSolarPosition(int year, int month, int dayOfMonth,
 	
 	//if (printFlag) { println(" hourOfDay " + hourOfDay + " SPA: " + solarPosition +" " + " solarElevation " + solarElevation + "_cos(Zenith)_" + cos(toRadians(zenith))); }
 	//if (printFlag) { println(" SPA: " + solarPosition); }
-	GregorianCalendar[] sunriseTransitSet = SPA.calculateSunriseTransitSet(
-                                    dateTime, 
-                                    lat, // latitude (degrees)
-                                    lon, // longitude (degrees)
-                                    DeltaT.estimate(dateTime));// delta T
-                                    
-	  
-	int sunriseHour = sunriseTransitSet[0].get(Calendar.HOUR_OF_DAY);
-	int sunriseMin = sunriseTransitSet[0].get(Calendar.MINUTE);
-	int sunsetHour = sunriseTransitSet[2].get(Calendar.HOUR_OF_DAY);
-	int sunsetMin = sunriseTransitSet[2].get(Calendar.MINUTE);
-	//hourOfDay starts from 0, 7 o'clock represent the hourly mean condition between 6 to 7. thus larger than the sunrise hour is better
-	sunriseTime = round(sunriseHour + sunriseMin/60f);
-	sunsetTime = round(sunsetHour + sunsetMin/60f);
-	dayLength = sunsetTime - sunriseTime;  
-	       // Print out all the details
-     /*    if (printFlag) { println("Sunrise Hour: " + sunriseHour); }
-        if (printFlag) { println("Sunrise Minute: " + sunriseMin); }
-        if (printFlag) { println("Sunset Hour: " + sunsetHour); }
-        if (printFlag) { println("Sunset Minute: " + sunsetMin); }
-        if (printFlag) { println("Sunrise Time (decimal): " + sunriseTime); }
-        println("Sunset Time (decimal): " + sunsetTime); */
-        
+	double[] todaySchedule = solarSchedule(dateTime, lat, lon);
+	sunriseTime = todaySchedule[0];
+	sunsetTime = todaySchedule[1];
+	dayLength = (float) photoperiodDuration(sunriseTime, sunsetTime);
+	daytime = calcDaytime(hourOfDay, sunriseTime, sunsetTime);
+	GregorianCalendar tomorrow = (GregorianCalendar) dateTime.clone();
+	tomorrow.add(Calendar.DAY_OF_MONTH, 1);
+	double[] tomorrowSchedule = solarSchedule(tomorrow, lat, lon);
+	nextSunriseTime = tomorrowSchedule[0];
+	nextSunsetTime = tomorrowSchedule[1];
+	if (!isArtificialLightSchedule() && Double.isNaN(dayLength))
+		throw new IllegalStateException("Missing/polar SPA sunrise or sunset: no supported outdoor photoperiod schedule");
 
-        
-	//if (printFlag) { println("sunriseTime " + sunriseTime + "sunsetTime " + sunsetTime); }
-	daytime = calcDaytime(hourOfDay,sunriseTime, sunsetTime);
-	
-	
-/* 		println("Year: " + year +
-		   ", Month: " + month +
-		   ", Day: " + dayOfMonth +
-		   ", Hour: " + hourOfDay +
-		   ", Latitude: " + latitude +
-		   ", Longitude: " + longitude +
-		   ", Elevation: " + elevation +
-		   ", Air Pressure: " + airPressure +
-		   ", Temperature: " + Ta +
-		   ", Day Length: " + dayLength + " hours"); */
-		   
 	// can use this when needed
 	if(inputEnvironmentCondition == false)  //only for clear sky 
 	{
@@ -597,9 +657,14 @@ static void updateSolarPosition(int year, int month, int dayOfMonth,
 			//temporary solution for HGU simulation with 15 hours of light
 			//maybe better to read the radiation data from a 24 hour cycle
 			
-			dayLength = config.getInteger("inputDayLength", 14);
-			sunriseTime = round(12 - dayLength/2);
-			sunsetTime = round(12 +  dayLength/2);
+			dayLength = (float) config.getDouble("inputDayLength", 14);
+			if (Double.isNaN(dayLength) || Double.isInfinite(dayLength) || dayLength < 0.0 || dayLength > 24.0)
+				throw new IllegalArgumentException("inputDayLength must be finite and within 0..24 hours");
+			// Preserve noon centering and configured duration, including fractional hours.
+			sunriseTime = 12.0 - dayLength / 2.0;
+			sunsetTime = 12.0 + dayLength / 2.0;
+			nextSunriseTime = sunriseTime;
+			nextSunsetTime = sunsetTime;
 			
 			daytime = calcDaytime(hourOfDay,sunriseTime, sunsetTime);
 			

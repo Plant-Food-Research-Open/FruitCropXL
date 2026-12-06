@@ -1,3 +1,4 @@
+import static developApple.*;
 import static main.*;
 import static budBase.*;
 import static plantBase.*;
@@ -9,6 +10,7 @@ import static photosynthesisAndTranspiration.*;
 import static absOrgan.*;
 import static leafShape.*;
 import static environment.*;
+import static lightInterception.*;
 import static rootSystem.*;
 import static extraTools.*;
 import static shoot.*;
@@ -32,6 +34,149 @@ import io.github.fruitcropxl.config.params.structures.*;
 public module Leaf extends PhotosynthateOrgan
 {
 	private static final long serialVersionUID = 786985401011570709L;
+	/** Structural dry mass (mg DM leaf-1), using leaf C_CONTENT for structural tissue only. */
+	public double structuralBiomass;
+	/** Current structural mass per area (mg DM m-2); a diagnostic state. */
+	public double structuralDensity;
+	/** Structural and total mass per area (g DM m-2). */
+	public double structuralLMA;
+	public double totalLMA;
+	/** Structural and legacy total dry-mass-equivalent SLA (m2 kg-1). */
+	public double structuralSLA;
+	public double totalSLA;
+	/** Legacy total dry-mass equivalent (mg DM leaf-1); equals inherited biomass. */
+	public double totalBiomass;
+	/** NSC dry-mass equivalent (mg DM leaf-1) under the legacy common C_CONTENT convention. */
+	public double nscBiomassEquivalent;
+	/** Leaf carbon-status update residual (mg C step-1); zero means pool closure. */
+	public double leafAllocationCarbonClosureResidualMgC;
+
+	/** Refresh leaf-only mass diagnostics without changing any carbon pool. */
+	public void refreshLeafMassTraits() {
+		if (C_content <= 0.0 || area <= 0.0) return;
+		structuralBiomass = carbon_structure / C_content;
+		totalBiomass = biomass;
+		nscBiomassEquivalent = totalBiomass - structuralBiomass;
+		structuralDensity = structuralBiomass / area;
+		structuralLMA = structuralDensity * 1.0e-3;
+		totalLMA = totalBiomass / area * 1.0e-3;
+		structuralSLA = (structuralBiomass > 0.0)
+			? area / structuralBiomass * 1.0e6 : 0.0;
+		totalSLA = (totalBiomass > 0.0)
+			? area / totalBiomass * 1.0e6 : 0.0;
+	}
+
+	/** Live structural mass density (mg DM m-2), independent of NSC. */
+	public double structuralDensityForGrowth() {
+		if (C_content > 0.0 && area > 0.0) {
+			return Math.max(0.0, carbon_structure) / C_content / area;
+		}
+		return Math.max(0.0, structuralDensity);
+	}
+
+	/**
+	 * Model-assumption-derived construction LMA (g structural DM m-2).
+	 * The reference fraction is configured at initialization (1 - initial fNSC),
+	 * never the leaf's live NSC state.
+	 */
+	public double constructionLMATarget() {
+		double referenceStructuralFraction = structure_C;
+		if (Double.isNaN(referenceStructuralFraction)
+				|| Double.isInfinite(referenceStructuralFraction)) {
+			referenceStructuralFraction = 1.0;
+		}
+		referenceStructuralFraction = Math.max(0.0,
+			Math.min(1.0, referenceStructuralFraction));
+		return Math.max(0.0, LMA) * referenceStructuralFraction;
+	}
+
+	/** Retained structural C required to reach the target state at candidate area. */
+	public double retainedStructuralCarbonDemandForArea(double candidateArea) {
+		if (Double.isNaN(candidateArea) || Double.isInfinite(candidateArea)
+				|| candidateArea <= 0.0 || C_content <= 0.0) return 0.0;
+		double targetCarbon = candidateArea * constructionLMATarget()
+			* 1000.0 * C_content;
+		if (Double.isNaN(targetCarbon) || Double.isInfinite(targetCarbon)) return 0.0;
+		return Math.max(0.0, targetCarbon - Math.max(0.0, carbon_structure));
+	}
+
+	/** Gross construction demand (mg C) for a candidate target area (m2). */
+	public double structuralCarbonDemandForCandidateArea(double candidateArea) {
+		return grossConstructionCarbonFromRetained(
+			retainedStructuralCarbonDemandForArea(candidateArea));
+	}
+
+	/** Compatibility helper: target-state demand after a non-negative area increment. */
+	public double structuralCarbonDemandForArea(double areaIncrement) {
+		if (Double.isNaN(areaIncrement) || Double.isInfinite(areaIncrement)
+				|| areaIncrement <= 0.0) return 0.0;
+		return structuralCarbonDemandForCandidateArea(
+			Math.max(0.0, area) + areaIncrement);
+	}
+
+	/** Remaining nominal maxRes reserve capacity (mg C); diagnostic only. */
+	public double leafOptionalStorageCapacityMgC() {
+		return Math.max(0.0,
+			leafReserveCapacityMgC() - Math.max(0.0, carbon_nonStructure));
+	}
+
+	@Override
+	boolean preserveCarbonAboveReserveCapacity() {
+		// Local assimilation may exceed transport export in this step. Retain it
+		// for exact leaf-pool carbon closure.
+		return true;
+	}
+
+	/** Initialize traits from the configured neutral LMA prior without fake days. */
+	void initializeNeutralPPFDHistory() {
+		clearPPFDHistory();
+		assignLeafTraits(0.0, getPPFD10());
+	}
+
+	boolean isSameBiologicalAxis(Leaf other) {
+		return other != null
+			&& this.plantNumber == other.plantNumber
+			&& this.fieldInstanceId == other.fieldInstanceId
+			&& this.order == other.order
+			&& this.cordonNumber == other.cordonNumber
+			&& this.nodeNumber == other.nodeNumber
+			&& this.axis1ID == other.axis1ID
+			&& this.axis2ID == other.axis2ID
+			&& this.axis3ID == other.axis3ID
+			&& this.axis4ID == other.axis4ID
+			&& this.axis5ID == other.axis5ID
+			&& this.axis6ID == other.axis6ID
+			&& this.axis7ID == other.axis7ID
+			&& this.axis8ID == other.axis8ID
+			&& this.axis9ID == other.axis9ID;
+	}
+
+	/**
+	 * Inherit genuine ordered PPFD days from the unique rank r-1 blade facet on
+	 * the same graph-maintained axis lineage. Ambiguous rosette/bourse structures
+	 * and non-unique matches retain the neutral zero-count fallback.
+	 */
+	void initializePPFDHistoryFromPrecedingLeaf() {
+		initializeNeutralPPFDHistory();
+		if (rank <= 1 || "rosetteLeaf".equals(organType)
+				|| "bourseLeaf".equals(organType)) return;
+		long predecessorCount = count((* predecessorCandidate:Leaf, (
+			predecessorCandidate != this
+			&& predecessorCandidate.rank == this.rank - 1
+			&& predecessorCandidate.fid == this.fid
+			&& this.isSameBiologicalAxis(predecessorCandidate)
+		) *));
+		if (predecessorCount != 1) return;
+		Leaf predecessorLeaf = first((* uniquePredecessor:Leaf, (
+			uniquePredecessor != this
+			&& uniquePredecessor.rank == this.rank - 1
+			&& uniquePredecessor.fid == this.fid
+			&& this.isSameBiologicalAxis(uniquePredecessor)
+		) *));
+		if (predecessorLeaf == null) return;
+		copyAvailablePPFDHistoryFrom(predecessorLeaf);
+		assignLeafTraits(0.0, getPPFD10());
+	}
 
 	/** the leaf area above was for calculating the fraction of 
 		light penetrated to the leaf using surrogate model to speed up the simulations*/
@@ -175,7 +320,9 @@ public module Leaf extends PhotosynthateOrgan
 		if (!enableLAILeafPhotosynthesisFallback) return false;
 		if (isLeafGasExchangeTestScenario()) return false;
 		if (!calcPotential_PT) return false;
-		if (globalRadiation <= LIGHT_THRESHOLD) return false;
+		if (!calcLightInterception || !runLightModel || !isCurrentLightEligible()) return false;
+		if (Double.isNaN(globalRadiation) || Double.isInfinite(globalRadiation)
+			|| globalRadiation <= LIGHT_THRESHOLD) return false;
 		if (area <= 0.0) return false;
 
 		double threshold = leafPhotosynthesisFallbackLAI;
@@ -222,11 +369,15 @@ public module Leaf extends PhotosynthateOrgan
 		double fallbackPARm2 = Math.max(0.0, globalRadiation * fallbackFpar);
 
 		incPARm2 = fallbackPARm2;
+		// The LAI fallback supplies PAR only; do not invent far-red from PAR.
+		incFarRedm2 = 0;
+		incRedm2 = 0;
 		absm2 = fallbackPARm2;
 		absPAR = fallbackPARm2 * Math.max(0.0, area);
 		abs = absPAR;
 		fpar = fallbackFpar;
 		fabs = fallbackFpar;
+		accumulateHourlyPPFD(incPARm2, 24 * DT);
 
 		updateWindSpeed();
 		earlyLeafFallbackUsedThisStep = true;
@@ -321,6 +472,9 @@ public module Leaf extends PhotosynthateOrgan
 	public double leafCarbonCapacityOverflowMgC = 0.0;
 	/** Total mature-leaf maintenance demand (mg C leaf-1 step-1). */
 	public double leafMaintenanceDemandMgC = 0.0;
+	/** Committed explicit maintenance; negative Anet already includes its share. */
+	public double leafRealisedMaintenanceMgC = 0.0;
+	public double leafUnmetMaintenanceMgC = 0.0;
 	/** Maintenance supplied from accepted soluble carbon (mg C leaf-1 step-1). */
 	public double leafMaintenanceFromSolubleMgC = 0.0;
 	/** Maintenance supplied by nocturnal starch mobilisation (mg C leaf-1 step-1). */
@@ -496,6 +650,17 @@ public module Leaf extends PhotosynthateOrgan
 		maxLength = config.getDouble("Lmax", 0.2);
 		LMA_min = config.getDouble("LMA_min", 45.0);   // g m⁻²
 		LMA_max = config.getDouble("LMA_max", 80.0);   // g m⁻²
+		if (Double.isNaN(LMA_min) || Double.isInfinite(LMA_min) || LMA_min <= 0.0
+				|| Double.isNaN(LMA_max) || Double.isInfinite(LMA_max)
+				|| LMA_max < LMA_min) {
+			throw new IllegalArgumentException(
+				"leaf-carbon LMA bounds require 0 < LMA_min <= LMA_max (g DM m-2)");
+		}
+		if (Double.isNaN(growthCoff) || Double.isInfinite(growthCoff)
+				|| growthCoff < 1.0) {
+			throw new IllegalArgumentException(
+				"leaf-carbon GROWTHRQ must be finite and >= 1 (gross C / retained structural C)");
+		}
 		//SLA is not updated yet, so use SLA_middle as a proxy 
 		density = 1.0/SLA_middle;  //(mgDW/m2) leaf density is in terms of area not volume, see the denfition for SLA
 		//println("leaf density: " + density);
@@ -586,12 +751,10 @@ public module Leaf extends PhotosynthateOrgan
 		//carbon and nitrogen concentration
 		//if (printFlag) { println("biomass leaf:" + biomass); }
 		this.initCN_content(this.biomass);
+		refreshLeafMassTraits();
 		
 		
-		// seed PPFD buffer & assign initial traits with a benign PPFD10
-		for (int i = 0; i < PPFD_BUF_LEN; i++) ppfdBuf[i] = 10.0;
-		ppfdIdx = 0; ppfdCount = PPFD_BUF_LEN;
-		assignLeafTraits(0.0, 10.0);  // will be refined once real layer is known
+		initializeNeutralPPFDHistory();
 		//leafNcontent = inputLeafN ? leafNContent_input : nitrogen_total * mgTogram/area;
 		
 		this.waterPotential_b = inputWaterPotential;
@@ -750,15 +913,13 @@ public module Leaf extends PhotosynthateOrgan
 		biomass = area*density;
 		
 		//NITROGEN
-		  // seed PPFD buffer & assign initial traits with a benign PPFD10
-		for (int i = 0; i < PPFD_BUF_LEN; i++) ppfdBuf[i] = 10.0;
-		ppfdIdx = 0; ppfdCount = PPFD_BUF_LEN;
-		assignLeafTraits(0.0, 10.0);  // will be refined once real layer is known
+		initializeNeutralPPFDHistory();
 		//leafNcontent = inputLeafN ? leafNContent_input : nitrogen_total * mgTogram/area;
 		
 		// Initialize carbon and nitrogen content based on biomass and 
 		//carbon and nitrogen concentration
 		this.initCN_content(this.biomass);
+		refreshLeafMassTraits();
 		
 		this.waterPotential_b = inputWaterPotential;
 		this.waterPotential = inputWaterPotential+1e-2;;
@@ -814,11 +975,9 @@ public module Leaf extends PhotosynthateOrgan
 
 		this.biomass = this.area * density;
 		this.initCN_content(this.biomass);
+		refreshLeafMassTraits();
 
-		for (int i = 0; i < PPFD_BUF_LEN; i++) ppfdBuf[i] = 10.0;
-		ppfdIdx = 0;
-		ppfdCount = PPFD_BUF_LEN;
-		assignLeafTraits(0.0, 10.0);
+		initializeNeutralPPFDHistory();
 
 		this.waterPotential_b = inputWaterPotential;
 		this.waterPotential = inputWaterPotential + 1e-2;
@@ -854,13 +1013,22 @@ public module Leaf extends PhotosynthateOrgan
 		cordonNumber = a.cordonNumber;
 		cpn = a.cpn;
 		order = a.order;
+		axis1ID = a.axis1ID;
+		axis2ID = a.axis2ID;
+		axis3ID = a.axis3ID;
+		axis4ID = a.axis4ID;
+		axis5ID = a.axis5ID;
+		axis6ID = a.axis6ID;
+		axis7ID = a.axis7ID;
+		axis8ID = a.axis8ID;
+		axis9ID = a.axis9ID;
 		age = Math.max(0.01 *plastochron, a.age - plastochron);
 		
 		//STATE VARIABLES
 		length = initialLength;
 		this.potLength = this.length; 
 		
-		calcLeafRH();		
+		if (!PassivePhytomerCarbon.isQuoting()) calcLeafRH();
 		lobe = getLobes();
 		lwRatio	 = getRefLength()/getRefWidth();
 		width = this.initialLength/lwRatio; //use fixed lwratio based on the reference leaf to make the area calculation more acculate 
@@ -874,10 +1042,8 @@ public module Leaf extends PhotosynthateOrgan
 		// Initialize carbon and nitrogen content based on biomass and 
 		//carbon and nitrogen concentration
 		this.initCN_content(this.biomass);
-		// seed PPFD buffer & assign initial traits with a benign PPFD10
-		for (int i = 0; i < PPFD_BUF_LEN; i++) ppfdBuf[i] = 10.0;
-		ppfdIdx = 0; ppfdCount = PPFD_BUF_LEN;
-		assignLeafTraits(0.0, 10.0);  // will be refined once real layer is known
+		refreshLeafMassTraits();
+		initializeNeutralPPFDHistory();
 		//leafNcontent = inputLeafN ? leafNContent_input : nitrogen_total * mgTogram/area;
 		
 		this.waterPotential_b = a.waterPotential;
@@ -1209,6 +1375,8 @@ public module Leaf extends PhotosynthateOrgan
 	 * evaluation. No solver callback calls this method.
 	 */
 	public void prepareLeafCarbonStep() {
+		leafIsPhotoperiodLight = isPhotoperiodLight();
+		leafHoursUntilExpectedDawn = hoursUntilExpectedDawn();
 		if (!usesMatureTwoPoolCarbon()) return;
 		if (leafCarbonPreparedStep == step) return;
 		initializeMatureTwoPoolCarbon();
@@ -1431,9 +1599,46 @@ public module Leaf extends PhotosynthateOrgan
 		fNSC = (carbon_total > 0.0) ? carbon_nonStructure / carbon_total : 0.0;
 	}
 
+	/** Check the accepted mature-leaf budget without changing physical pools.
+	 * Signed negative Anet is a measured loss that must be funded in full.
+	 * The local-first night model retains its existing carbon-limited realised
+	 * respiration; an unpaid accepted net loss/export cannot be hidden by clipping.
+	 */
+	public void validateMatureTwoPoolCarbonBudget() {
+		if (!usesMatureTwoPoolCarbon() || !calcCarbonAllocation
+				|| !"TempWaterCarbonLimited".equals(organGrowthMethod)) return;
+		double local = calculateLocalMaintenanceMgC(Math.max(0.0, leafMaintenanceDemandMgC));
+		double negativeNet = Math.max(0.0, -carbonAssimilation);
+		double fundedRespiration = local + Math.max(0.0, maintenanceDM);
+		double available = currentSolubleForTwoPoolEvaluation() + positiveAssimilationMgC()
+			- baselineStarchSynthesisPotentialMgC() + reserveDM + potentialStarchDegradationMgC();
+		double spent = Math.max(0.0, loading) + local + Math.max(0.0, carbonMobilizationCost);
+		// Only double arithmetic roundoff is allowed, never a physiological subsidy.
+		double scale = Math.max(1.0, Math.max(available, Math.max(spent, negativeNet)));
+		double tolerance = 64.0 * Math.ulp(scale);
+		if (!Double.isFinite(available) || !Double.isFinite(spent)
+				|| !Double.isFinite(fundedRespiration) || !Double.isFinite(carbonAssimilation)
+				|| (twoPoolCarbonInitialized && (solubleCarbon < 0.0 || starchCarbon < 0.0))
+				|| fundedRespiration + tolerance < negativeNet || available + tolerance < spent) {
+			throw new IllegalStateException("[LEAF-CARBON-INFEASIBLE] organ=" + getId()
+				+ " step=" + step + " negativeNet_mgC=" + negativeNet
+				+ " fundedRespiration_mgC=" + fundedRespiration
+				+ " available_mgC=" + available + " spent_mgC=" + spent);
+		}
+	}
+
 	/** Commit soluble/starch state exactly once after the accepted carbon solve. */
 	private void commitMatureTwoPoolCarbon() {
-		if (!usesMatureTwoPoolCarbon() || leafCarbonLastCommittedStep == step) return;
+		if (!usesMatureTwoPoolCarbon()) return;
+		if (calcCarbonAllocation && "TempWaterCarbonLimited".equals(organGrowthMethod)
+				&& leafCarbonPreparedStep != step) {
+			// checkStatus() calls update() during architecture initialisation.
+			// Initialise pools without consuming this hour's future transaction.
+			initializeMatureTwoPoolCarbon();
+			return;
+		}
+		if (leafCarbonLastCommittedStep == step) return;
+		validateMatureTwoPoolCarbonBudget();
 		initializeMatureTwoPoolCarbon();
 
 		double solubleStart = solubleCarbon;
@@ -1453,7 +1658,7 @@ public module Leaf extends PhotosynthateOrgan
 				- (solubleStart + solubleAssimilation));
 		}
 		double degradation = Math.min(degradationCapacity, degradationRequired);
-		double provisionalSoluble = solubleStart + solubleAssimilation
+		double provisionalSoluble = solubleStart + solubleAssimilation + reserveDM
 			+ degradation - actualLoading - localDemand - transportCost;
 		double overflowSynthesis = 0.0;
 		if (isPhotoperiodLight() && provisionalSoluble > solubleTargetMgC()) {
@@ -1485,8 +1690,11 @@ public module Leaf extends PhotosynthateOrgan
 		leafPotentialStarchDegradationMgC = degradationCapacity;
 		leafActualLoadingMgC = actualLoading;
 		leafLocalSolubleDemandMgC = localDemand;
+		leafRealisedMaintenanceMgC = localDemand + Math.max(0.0, maintenanceDM);
+		leafUnmetMaintenanceMgC = Math.max(0.0,
+			leafMaintenanceDemandMgC - leafRealisedMaintenanceMgC);
 		leafCarbonCapacityOverflowMgC = capacityOverflow;
-		double expectedTotal = solubleStart + starchStart + assimilation
+		double expectedTotal = solubleStart + starchStart + assimilation + reserveDM
 			- actualLoading - localDemand - transportCost;
 		leafCarbonClosureResidualMgC = (solubleCarbon + starchCarbon)
 			- expectedTotal;
@@ -1530,7 +1738,24 @@ public module Leaf extends PhotosynthateOrgan
 	}
 	
 	if(res < 0) res = 0;
+	if (usesFundedAggregateMaintenance()) {
+		// Local maintenance has priority. Do not count candidate phloem imports
+		// as exportable substrate; this budget is constant during the solve.
+		res = Math.min(res, aggregateExportBudgetMgC()
+			/ (1.0 + Math.max(0.0, Q_TRANS)));
+	}
 	return res;
+	}
+
+	private boolean usesFundedAggregateMaintenance() {
+		return !usesMatureTwoPoolCarbon() && calcCarbonAllocation
+			&& "TempWaterCarbonLimited".equals(organGrowthMethod);
+	}
+
+	/** Carbon remaining for loading AND its cost after reserving maintenance. */
+	private double aggregateExportBudgetMgC() {
+		double demand = Math.max(maintenanceDM_PT, Math.max(0.0, -carbonAssimilation));
+		return Math.max(0.0, carbon_nonStructure + positiveAssimilationMgC() - demand);
 	}
 
 	 /**
@@ -1547,6 +1772,13 @@ public module Leaf extends PhotosynthateOrgan
         } else return 0;
     }
 	
+	/** Length increment (m) limited to the remaining room below maxLength; 0 when invalid. */
+	double boundLeafLengthIncrement(double increment) {
+		if (Double.isNaN(increment) || Double.isInfinite(increment) || increment <= 0.0) return 0.0;
+		if (Double.isNaN(this.maxLength) || Double.isInfinite(this.maxLength) || this.maxLength <= 0.0) return increment;
+		return Math.max(0.0, Math.min(increment, this.maxLength - this.length));
+	}
+
 	@Override	
 	void calcPTCTRAM(double sc) {
 		structureDM_SEC_PT = 0;
@@ -1558,12 +1790,15 @@ public module Leaf extends PhotosynthateOrgan
 			float primaryGrowth = primaryGrowthRate();
 			
 			deltalength_PT = growthFactor * primaryGrowth;
+			// The leaf's configured potential maximum (profile geometry x multiplier, or Lmax)
+			// bounds water-limited expansion as it bounds TempLimited growth.
+			deltalength_PT = boundLeafLengthIncrement(deltalength_PT);
 			
 			float newLength = length + deltalength_PT;
-			
-			deltaArea = calcLeafPolygonArea(newLength, newLength / lwRatio, fid) - area;
-			
-			structureDM_PRI_PT = C_content * growthCoff * density * deltaArea;
+			double candidateArea = calcLeafPolygonArea(
+				newLength, newLength / lwRatio, fid);
+			deltaArea = candidateArea - area;
+			structureDM_PRI_PT = structuralCarbonDemandForCandidateArea(candidateArea);
 			if (Float.isNaN(structureDM_PRI_PT) || Float.isInfinite(structureDM_PRI_PT)) {
 				structureDM_PRI_PT = 0.0f; // Default if invalid
 			}
@@ -1574,10 +1809,10 @@ public module Leaf extends PhotosynthateOrgan
 
 		// Ensure maintenance respiration does not produce NaN
 		maintenanceDM_PT = calcMaintanceRespiration(this.fNSCtoSC);
+		leafMaintenanceDemandMgC = Math.max(0.0, maintenanceDM_PT);
 		
 		if (usesMatureTwoPoolCarbon()) {
 			reserveDM_PT = 0.0;
-			leafMaintenanceDemandMgC = Math.max(0.0, maintenanceDM_PT);
 			/*
 			 * Loading is evaluated against the full local maintenance demand.
 			 * Afterwards CTRAM sees only the genuinely unmet phloem demand;
@@ -1615,7 +1850,7 @@ public module Leaf extends PhotosynthateOrgan
 		dbg_area_pre = this.area;
 		dbg_dt = this.age - this.age_pre;
 		if (Double.isNaN(dbg_dt) || Double.isInfinite(dbg_dt) || dbg_dt <= 0) {
-			dbg_dt = 1.0;
+			dbg_dt = 0.0;  // matches primaryGrowthPotential(): no thermal progress, no growth
 		}
 
 		// Match production primaryGrowthPotential(): no length/potLength self-penalty.
@@ -1687,14 +1922,39 @@ public module Leaf extends PhotosynthateOrgan
 			double stress = (fw < fc) ? fw : fc;
 
 			deltalength = growthFactor * Lpot * stress;
-			
-			float newLength = length + deltalength;
-			
-			deltaArea = calcLeafPolygonArea(newLength, newLength / lwRatio, fid) - 
-						calcLeafPolygonArea(length, length / lwRatio, fid);
-			
-			
-			structureDM = C_content * growthCoff * density * deltaArea;
+			deltalength = boundLeafLengthIncrement(deltalength);
+			double currentArea = calcLeafPolygonArea(length, length / lwRatio, fid);
+			double newLength = (double)length + deltalength;
+			// Keep trial geometry continuous; committed GroIMP dimensions remain float.
+			double candidateArea = constructionAreaAtTrialLength(newLength);
+
+			/*
+			 * Gross allocation is translated back to retained C with the shared
+			 * GROWTHRQ contract. Area cannot expand beyond the target construction
+			 * LMA supported by current structure plus that retained allocation.
+			 */
+			double waterLimitedFraction = (fw > 0.0)
+				? Math.max(0.0, Math.min(1.0, fc / fw)) : 0.0;
+			if (shouldUsePreT1PotentialGrowth()) waterLimitedFraction = 1.0;
+			double grossBudget = Math.max(0.0, structureDM_PRI_PT)
+				* waterLimitedFraction;
+			double constructionLMA = constructionLMATarget();
+			double denominator = constructionLMA * 1000.0 * C_content;
+			if (denominator > 0.0 && candidateArea > currentArea) {
+				double supportedArea = (Math.max(0.0, carbon_structure)
+					+ retainedConstructionCarbonFromGross(grossBudget)) / denominator;
+				double realizedArea = Math.min(candidateArea,
+					Math.max(currentArea, supportedArea));
+				if (realizedArea < candidateArea && currentArea > 0.0) {
+					newLength = length * Math.sqrt(realizedArea / currentArea);
+					// Keep trial geometry continuous; committed GroIMP dimensions remain float.
+					deltalength = Math.max(0.0, newLength - length);
+					candidateArea = constructionAreaAtTrialLength(newLength);
+				}
+			}
+			deltaArea = Math.max(0.0, candidateArea - currentArea);
+			structureDM = Math.min(grossBudget,
+				structuralCarbonDemandForCandidateArea(candidateArea));
 			if (Float.isNaN(structureDM) || Float.isInfinite(structureDM)) {
 				structureDM = 0.0f;
 			}
@@ -1704,8 +1964,8 @@ public module Leaf extends PhotosynthateOrgan
 		}
 	
 		double maintenanceDemand = calcMaintanceRespiration(this.fNSCtoSC);
+		leafMaintenanceDemandMgC = Math.max(0.0, maintenanceDemand);
 		if (usesMatureTwoPoolCarbon()) {
-			leafMaintenanceDemandMgC = Math.max(0.0, maintenanceDemand);
 			double localMaintenance = calculateLocalMaintenanceMgC(
 				leafMaintenanceDemandMgC);
 			double unmetMaintenance = Math.max(0.0,
@@ -1725,7 +1985,7 @@ public module Leaf extends PhotosynthateOrgan
 		//println("maintenanceDM: " + maintenanceDM + " Rd: " + Rd);
 		
 		if (usesMatureTwoPoolCarbon()) {
-			// Two-pool reserve storage is an internal S-to-T transfer at commit.
+			// Two-pool reserve storage is an internal soluble-to-starch transfer.
 			reserveDM = 0.0;
 		} else {
 			reserveDM = reserveSynthesis()
@@ -1737,6 +1997,66 @@ public module Leaf extends PhotosynthateOrgan
 		if (Float.isNaN(unloading) || Float.isInfinite(unloading)) {
 			unloading = 0.0f;
 		}
+	}
+
+
+	/** Candidate construction area (m2). Both carbon solvers use the continuous
+	 * fixed-shape area law A proportional to length squared; rounding its trial
+	 * dimensions to float creates discontinuous carbon sinks at solver boundaries.
+	 * Committed geometry remains native float, and all growth/budget caps remain.
+	 */
+	double constructionAreaAtTrialLength(double trialLength) {
+		double currentArea=calcLeafPolygonArea(length,length/lwRatio,fid);
+		if(length>0.0 && currentArea>0.0) {
+			double ratio=trialLength/(double)length;
+			return currentArea*ratio*ratio;
+		}
+		float roundedLength=(float)trialLength;
+		return calcLeafPolygonArea(roundedLength,roundedLength/lwRatio,fid);
+	}
+
+	/** Active-set derivative of the exact leaf construction rule with respect
+	 * to sugar. Polygon area scales with length squared at fixed shape/ratio.
+	 * Differentiate the water/carbon minimum, maximum length, supported-area
+	 * cap and gross construction budget in the same order as calcUnloading.
+	 * At a tie choose the constant/capped side. Geometry is stored as float by
+	 * GroIMP; this is the underlying continuous derivative, not a derivative
+	 * of individual float rounding steps.
+	 */
+	@Override
+	double actualStructureDerivativeSugar(double sugar) {
+		if (!(sugar > 0.0) || age >= te || shouldUsePreT1PotentialGrowth()) return 0.0;
+		double fc = Math.max(0.0, Math.min(1.0, sinkUnloading(sugar, km_pri)));
+		double dfc = (km_pri > 0.0) ? km_pri / ((km_pri + sugar) * (km_pri + sugar)) : 0.0;
+		double fw = primaryGrowthWaterEffect();
+		double growthFactor = (plantBaseID > 0) ? getPlantBase().fMb_shoot : 1.0;
+		double rawIncrement = growthFactor * primaryGrowthPotential() * Math.min(fw, fc);
+		double increment = boundLeafLengthIncrement(rawIncrement);
+		double dLength = (fc < fw && rawIncrement > 0.0 && increment >= rawIncrement)
+			? growthFactor * primaryGrowthPotential() * dfc : 0.0;
+		double currentArea = calcLeafPolygonArea(length, length / lwRatio, fid);
+		double newLength = length + increment;
+		double candidateArea = constructionAreaAtTrialLength(newLength);
+		double dArea = (newLength > 0.0) ? 2.0 * candidateArea * dLength / newLength : 0.0;
+		double fraction = (fw > 0.0) ? Math.max(0.0, Math.min(1.0, fc / fw)) : 0.0;
+		double gross = Math.max(0.0, structureDM_PRI_PT) * fraction;
+		double dGross = (fw > 0.0 && fc < fw) ? Math.max(0.0, structureDM_PRI_PT) * dfc / fw : 0.0;
+		double denominator = constructionLMATarget() * 1000.0 * C_content;
+		if (denominator > 0.0 && candidateArea > currentArea) {
+			double supportedArea = (Math.max(0.0, carbon_structure)
+				+ retainedConstructionCarbonFromGross(gross)) / denominator;
+			if (supportedArea <= currentArea) {
+				candidateArea = currentArea;
+				dArea = 0.0;
+			} else if (supportedArea < candidateArea && currentArea > 0.0) {
+				candidateArea = supportedArea;
+				dArea = dGross / (effectiveGrowthRQ() * denominator);
+			}
+		}
+		double demand = structuralCarbonDemandForCandidateArea(candidateArea);
+		double dDemand = (denominator * candidateArea > Math.max(0.0, carbon_structure))
+			? effectiveGrowthRQ() * denominator * dArea : 0.0;
+		return (gross <= demand) ? dGross : dDemand;
 	}
 
 	
@@ -1775,6 +2095,14 @@ public module Leaf extends PhotosynthateOrgan
 		} else {
 			loading = 0;
 		}
+		if (usesFundedAggregateMaintenance() && loading > 0.0f) {
+			// Loading is stored as float, and its native Q_TRANS product is float
+			// arithmetic too. Round toward affordability, never beyond the budget.
+			double budget = aggregateExportBudgetMgC();
+			while ((double) loading + Q_TRANS * loading > budget) {
+				loading = Math.nextDown(loading);
+			}
+		}
 	
 		// Optional debug print
 		// if (printFlag) {
@@ -1788,20 +2116,10 @@ public module Leaf extends PhotosynthateOrgan
 	{ 
 		//Rd is umol CO2 m-2 s-1
 		float deltaT;
-		if (usesMatureTwoPoolCarbon()) {
-			/* carbonAssimilation is accepted net exchange (Rd already included).
-			 * During the photoperiod, charge a negative net exchange exactly once;
-			 * positive net gain carries no additional generic maintenance debit.
-			 */
-			if (isPhotoperiodLight()) {
-				maintenanceDM = (carbonAssimilation < 0.0)
-					? Math.abs(carbonAssimilation) : 0.0;
-				return maintenanceDM;
-			}
-			maintenanceDM = super.calcMaintanceRespiration(this.fNSCtoSC);
-			return maintenanceDM;
-		}
-		if (globalRadiation > LIGHT_THRESHOLD ) {
+			// Use the same eligibility as the actual Anet calculation in both
+			// carbon modes. A prepared daylight field alone does not mean a small
+			// leaf had net exchange calculated; it still needs separate maintenance.
+		if (shouldCalcAnet() || earlyLeafFallbackUsedThisStep) {
 			deltaT = timeInterval; 
 			if(this.carbonAssimilation < 0) {
 				maintenanceDM = Math.abs(carbonAssimilation);
@@ -1877,6 +2195,33 @@ public module Leaf extends PhotosynthateOrgan
 	 * whether potential growth is used or other growth constraints are applied.
 	 */
 
+	/** Net-assimilation bookkeeping for the aggregate NSC mode (mg C h-1).
+	 * Negative carbonAssimilation already contains its respiratory loss. Only
+	 * maintenance beyond that net-exchange loss is a further external debit.
+	 */
+	double aggregateLeafReserveIncrement() {
+		double negativeNet = Math.max(0.0, -carbonAssimilation);
+		double demand = Math.max(maintenanceDM_PT, negativeNet);
+		double available = carbon_nonStructure + positiveAssimilationMgC()
+			+ maintenanceDM + reserveDM - loading - carbonMobilizationCost;
+		leafMaintenanceDemandMgC = demand;
+		leafRealisedMaintenanceMgC = usesFundedAggregateMaintenance()
+			? Math.min(demand, Math.max(0.0, available)) : demand;
+		leafUnmetMaintenanceMgC = Math.max(0.0, demand - leafRealisedMaintenanceMgC);
+		double additionalMaintenance = Math.max(0.0,
+			leafRealisedMaintenanceMgC - negativeNet);
+		// Keep signed Anet exact. If available < negativeNet, the stock guard
+		// rejects the transaction rather than silently altering gas exchange.
+		if (usesFundedAggregateMaintenance() && leafRealisedMaintenanceMgC >= negativeNet) {
+			// Subtract respiration from its funding first. At exact exhaustion this
+			// gives zero directly, avoiding cancellation below zero (e.g. 0.1+0.2).
+			// This is an exact funded balance, not a stock clamp or reserve floor.
+			return (available - leafRealisedMaintenanceMgC) - carbon_nonStructure;
+		}
+		return carbonAssimilation + maintenanceDM + reserveDM
+			- loading - carbonMobilizationCost - additionalMaintenance;
+	}
+
 	@Override
 	void update()
 	{
@@ -1920,8 +2265,7 @@ public module Leaf extends PhotosynthateOrgan
 		
 		if (parentID >= 0 && getPlantBase().height_low >= trunkHeight && step <= 2) {
 			assignLeafLayersByZ(getPlantBase().height_low, getPlantBase().height_mid);
-			//default input
-			assignLeafTraits(0.0, 10);
+			assignLeafTraits(0.0, getPPFD10());
 		} 
 
 
@@ -1966,9 +2310,11 @@ public module Leaf extends PhotosynthateOrgan
 		adjustedWidth = width * shapeCoefficient;
 		
 		/** update organ carbon and nitrogen status */
+		double carbonBeforeGrowth = carbon_total;
 		if(organGrowthMethod.equals("TempLimited")) {
 			biomass = area*density;
 			this.initCN_content(this.biomass);
+			leafAllocationCarbonClosureResidualMgC = 0.0;
 			//if (printFlag) { println("biomass leaf: " + this.biomass); }
 			
 		} else {
@@ -1976,20 +2322,21 @@ public module Leaf extends PhotosynthateOrgan
 			if (usesMatureTwoPoolCarbon()) {
 				carbon_structure += delta_str;
 				commitMatureTwoPoolCarbon();
+				leafAllocationCarbonClosureResidualMgC =
+					leafCarbonClosureResidualMgC;
 			} else {
-				delta_NSC = carbonAssimilation + maintenanceDM + reserveDM
-								- loading - carbonMobilizationCost - maintenanceDM_PT;
+				delta_NSC = aggregateLeafReserveIncrement();
 				updateCarbonStatus(delta_str, delta_NSC);
+				leafAllocationCarbonClosureResidualMgC = carbon_total
+					- (carbonBeforeGrowth + delta_str + delta_NSC);
 			}
 			
 			//setting the fNSC for photosynthesis test
 			if("photosynthesisTest".equals(special_scenario)) {
 				this.fNSC = 0.1; 
 			}
-			//updating specific leaf area based on new leaf area and biomass;
-			//SLA is not fluctuating based on nonstructural carbon,
-			//but this variation is removed in Nitrogen content calculation
-			//because accumulation of strach etc does not accompanied by N
+			// Retain inherited SLA/density as total-mass diagnostics for legacy outputs.
+			// Structural construction uses carbon_structure/area instead.
 			if(!Double.isNaN(this.biomass) && this.area > 4e-4) {
 				this.SLA = this.area/this.biomass;
                 this.density	  = 1/SLA;
@@ -1998,6 +2345,7 @@ public module Leaf extends PhotosynthateOrgan
 				this.initCN_content(this.biomass_pre);
 			} */
 		}
+		refreshLeafMassTraits();
 		
 	
 		

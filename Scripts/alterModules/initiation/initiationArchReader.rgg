@@ -323,7 +323,12 @@ class InitArchReader extends InitArch {
 			loadArchitectureData(); 
 			if(addLeaves == true) addLeaves();
 			if(addBuds == true) addBuds();
-			derive();  // Finalizes architectural initialization		
+			// Opt-in sitePlan "independent": startup fruit fill does not depend on addLeaves().
+			if(main.FRUIT_CREATOR.usesVirtualFruitService() && !FruitPlanner.startupFillRunsWithLeaves()) {
+				derive();
+				FruitPlanner.runStartupPlacementIfIndependent();
+			}
+			derive();  // Finalizes architectural initialization
 		} 	
 	}
 
@@ -527,7 +532,7 @@ static void readShootData()
         treeData = new XEGDataReader(PATH_INPUT, xNodeFactory);
     }
 
-    loadNodeMap(treeData, shootArchitecture_file);
+    loadShootNodeMap(treeData, shootArchitecture_file);
 }
 
 	
@@ -1358,7 +1363,7 @@ static double rootNodeVoxelCentreZ(XRootNode rn) {
 				}
 				
 				//for species except grapevine
-				if(main.FRUIT_CREATOR.usesVirtualFruitService())
+				if(main.FRUIT_CREATOR.usesVirtualFruitService() && FruitPlanner.startupFillRunsWithLeaves())
 				{
 					FruitPlanner.addInitialAppleFruitsFromTargets(false);
 				}

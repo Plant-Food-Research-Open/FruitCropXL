@@ -8,7 +8,9 @@ import static globalParameters.*;
 import static plantParameters.*;
 import static modelOptions.*;
 import static initialConditions.*;
+import static developApple.*;
 import static environment.*;
+import static lightInterception.*;
 import static extraTools.*;
 import static java.lang.Math.*;
 import static rootSystem.*;
@@ -21,6 +23,382 @@ import static structuralRoot.*;
 import static flowerBase.*;
 import static fieldBase.*;
 import static shootBase.*;
+
+/** Run-local CTRAM hour integrity and physical settlement inventory (mg C).
+ * This state is deliberately not serialized. A failed prepared hour cannot be
+ * resumed: gas exchange, water and other preparation are not fully transactional.
+ */
+public class CarbonHourIntegrity {
+    public static class Replacement {
+        public GrowingOrgan source,target;
+        public String mode;
+        public double sourceMgC,targetMgC;
+        public boolean targetSeen;
+    }
+    public static class State {
+        public int preparedStep=-1, acceptedStep=-1, settledStep=-1;
+        public GrowingOrgan marginOwner;
+        public double marginMgC, sourceScaleMgC, settlementMgC, stepSettlementMgC;
+        public int balanceStep=-1;
+        public java.util.IdentityHashMap priorOrgans=null, startOrgans=null, growthOrgans=null;
+        public double priorAfterMgC, beforeMgC, netAssimilationMgC, maintenanceMgC,
+            growthRespirationMgC, mobilizationMgC, turnoverMgC, exudationMgC,
+            externalBirthMgC, removalMgC, apexRespirationStartMgC, apexRemovedStartMgC,
+            cumulativeResidualMgC, cumulativeToleranceMgC, nativeFruitToleranceMgC;
+        public boolean balanceComplete=true;
+        public java.util.IdentityHashMap replacements=new java.util.IdentityHashMap();
+        public double prescribedInputMgC,prescribedOutputMgC,prescribedInputStartMgC,prescribedOutputStartMgC;
+        public double observedPrescribedInputMgC,observedPrescribedOutputMgC;
+        public int replacementMismatchStep=-1;
+    }
+    private static java.util.IdentityHashMap states=new java.util.IdentityHashMap();
+    private static boolean failed=false;
+    private static int failedStep=-1;
+    public static void reset() { states.clear(); failed=false; failedStep=-1; }
+    public static State state(PlantBase plant) {
+        State result=(State)states.get(plant);
+        if(result==null) { result=new State(); states.put(plant,result); }
+        return result;
+    }
+    public static boolean required() {
+        return useCTRAM && calcPotential_PT && calcActual_PT && calcCarbonAllocation
+            && !"TempLimited".equals(organGrowthMethod)
+            && !("singleLeaf".equals(special_scenario) && singleLeafCarbonTest && imposePhloemSugar);
+    }
+    public static boolean hasFailed() { return failed; }
+    public static void requireUsable() {
+        if(failed) throw new IllegalStateException("CTRAM interrupted state is nonresumable; reset required after step="+failedStep);
+    }
+    public static void fail(PlantBase plant,String reason) {
+        failed=true; failedStep=step; continueRunning=false;
+        // XL callbacks can propagate directly to GroIMP's job boundary rather
+        // than main.run's catch. Record the failed status at its actual owner.
+        touchRunProgress("ctram_hour_failed","failed");
+        println("[ct-hour-failure] step="+step+" plant="+(plant==null ? -1 : plant.plantNumber)
+            +" resumable=false reason="+reason);
+    }
+    public static void accepted(PlantBase plant) { requireUsable(); state(plant).acceptedStep=step; }
+    public static void requireAllAccepted() {
+        if(!required()) return;
+        requireUsable();
+        for(PlantBase plant : (* ctHourRequiredPlant:PlantBase *)) {
+            if(state(plant).acceptedStep!=step) {
+                fail(plant,"missing_current_hour_acceptance");
+                throw new IllegalStateException("CTRAM hour has no accepted solution for plant="+plant.plantNumber);
+            }
+        }
+    }
+    /** Freeze numerical settlement scale independently of the apex feature. */
+    public static void prepare(PlantBase plant) {
+        requireUsable(); State book=state(plant);
+        if(book.preparedStep==step) return;
+        book.preparedStep=step; book.stepSettlementMgC=0.0; book.marginOwner=null;
+        double scale=0.0,source=0.0;
+        for(GrowingOrgan organ : (* ctSettlementOrgan:GrowingOrgan, (ctSettlementOrgan.plantNumber==plant.plantNumber) *)) {
+            scale+=Math.abs(organ.loading_PT)+Math.abs(organ.maintenanceDM_PT)
+                +Math.abs(organ.structureDM_PRI_PT)+Math.abs(organ.reserveDM_PT);
+            source+=Math.max(0.0,organ.loading_PT);
+            if(book.marginOwner==null || organ.getId()<book.marginOwner.getId()) book.marginOwner=organ;
+        }
+        // No numerical demand may create a source in a zero-source network.
+        book.sourceScaleMgC=scale;
+        book.marginMgC=(source>0.0 && book.marginOwner!=null)
+            ? Math.max(1e-9,8.0*Math.ulp((float)scale)) : 0.0;
+    }
+    public static double numericalMargin(GrowingOrgan organ) {
+        for(Object value : states.values()) {
+            State book=(State)value;
+            if(book.preparedStep==step && book.marginOwner==organ) return book.marginMgC;
+        }
+        return 0.0;
+    }
+    public static double sourceRemainder(PlantBase plant) {
+        double remainder=0.0;
+        for(GrowingOrgan organ : (* ctActualBudgetOrgan:GrowingOrgan, (ctActualBudgetOrgan.plantNumber==plant.plantNumber) *))
+            remainder+=(double)organ.loading-(double)organ.leakage-organ.unloading;
+        return remainder;
+    }
+    public static double sourceScale(PlantBase plant) { return state(plant).sourceScaleMgC; }
+    public static double sourceTolerance(PlantBase plant) { return Math.max(1e-9,2.0*state(plant).marginMgC); }
+    public static boolean sourceAffordable(PlantBase plant) {
+        double remainder=sourceRemainder(plant);
+        return Double.isFinite(remainder) && remainder>=0.0 && remainder<=sourceTolerance(plant);
+    }
+    public static void acceptSettlement(PlantBase plant) {
+        State book=state(plant);
+        if(book.settledStep==step) return;
+        if(!sourceAffordable(plant)) throw new IllegalStateException("CTRAM actual source balance cannot fund settlement");
+        book.stepSettlementMgC=sourceRemainder(plant);
+        book.settlementMgC+=book.stepSettlementMgC; book.settledStep=step;
+    }
+    public static double inventory(PlantBase plant) {
+        State book=(State)states.get(plant); return book==null ? 0.0 : book.settlementMgC;
+    }
+
+    private static double stockCarbon(GrowingOrgan organ) {
+        // Generic organs own SC and NSC pools. A legacy cached total may differ
+        // after initialization; the physical inventory is the pools themselves.
+        return organ instanceof FruitService ? organ.carbon_total : organ.carbon_structure+organ.carbon_nonStructure;
+    }
+    private static double stockWeight(GrowingOrgan organ) {
+        return organ instanceof FruitService ? berryNumPerBunch : 1.0;
+    }
+    public static boolean hasSupportedActiveFruitMultiplicity(GrowingOrgan organ) {
+        return !(organ instanceof berryComplex.BerryComplex) || organ.age<0.0
+            || ((berryComplex.BerryComplex)organ).berryNum==berryNumPerBunch;
+    }
+    private static Replacement replacementTarget(State book,GrowingOrgan organ) {
+        for(Object value : book.replacements.values()) {
+            Replacement replacement=(Replacement)value;
+            if(replacement.target==organ) return replacement;
+        }
+        return null;
+    }
+    /** A queued conversion transfers ownership immediately; graph visibility is delayed. */
+    public static void addReplacementInventory(PlantBase plant,java.util.IdentityHashMap organs) {
+        State book=(State)states.get(plant); if(book==null) return;
+        for(Object value : book.replacements.values()) {
+            Replacement replacement=(Replacement)value;
+            organs.remove(replacement.source);
+            if(organs.containsKey(replacement.target)) replacement.targetSeen=true;
+            else if(!replacement.targetSeen)
+                organs.put(replacement.target,Double.valueOf(stockWeight(replacement.target)*stockCarbon(replacement.target)));
+        }
+    }
+    public static void recordPrescribedStock(PlantBase plant,GrowingOrgan organ,double beforeMgC,double afterMgC,String reason) {
+        State book=state(plant);
+        double change=stockWeight(organ)*(afterMgC-beforeMgC);
+        if(!Double.isFinite(change)) throw new IllegalStateException("Nonfinite prescribed carbon adjustment");
+        if(change>=0.0) book.prescribedInputMgC+=change; else book.prescribedOutputMgC-=change;
+        if(outputCarbonTransportDiagnostics) println("[carbon-prescribed-stock] step="+step+" plant="+plant.plantNumber
+            +" organ="+organ.getId()+" reason="+reason+" before_mgC="+(stockWeight(organ)*beforeMgC)
+            +" after_mgC="+(stockWeight(organ)*afterMgC)+" input_mgC="+Math.max(0.0,change)+" output_mgC="+Math.max(0.0,-change));
+    }
+    public static void registerReplacement(PlantBase plant,GrowingOrgan source,GrowingOrgan target,String mode) {
+        if(plant==null) throw new IllegalStateException("Carbon replacement has no plant owner");
+        State book=state(plant); Replacement old=(Replacement)book.replacements.get(source);
+        if(old!=null) {
+            if(old.target!=target) throw new IllegalStateException("Carbon source replaced more than once");
+            return;
+        }
+        Replacement replacement=new Replacement(); replacement.source=source;replacement.target=target;replacement.mode=mode;
+        replacement.sourceMgC=stockWeight(source)*stockCarbon(source);
+        replacement.targetMgC=stockWeight(target)*stockCarbon(target);
+        book.replacements.put(source,replacement);
+        double difference=replacement.targetMgC-replacement.sourceMgC;
+        boolean conserved="flower".equals(mode)||"flowerPending".equals(mode);
+        if(conserved && Math.abs(difference)>1e-9) {book.replacementMismatchStep=step;book.balanceComplete=false;}
+        if(!conserved) {
+            if(difference>=0.0) book.prescribedInputMgC+=difference;else book.prescribedOutputMgC-=difference;
+        }
+        if(outputCarbonTransportDiagnostics) println("[carbon-replacement] step="+step+" plant="+plant.plantNumber
+            +" source="+source.getId()+" target="+target.getId()+" mode="+mode+" before_mgC="+replacement.sourceMgC
+            +" after_mgC="+replacement.targetMgC+" prescribedInput_mgC="+(conserved?0.0:Math.max(0.0,difference))
+            +" prescribedOutput_mgC="+(conserved?0.0:Math.max(0.0,-difference))+" transferResidual_mgC="+(conserved?difference:0.0));
+    }
+    private static java.util.IdentityHashMap visibleInventory(PlantBase plant) {
+        java.util.IdentityHashMap result=new java.util.IdentityHashMap();
+        State book=state(plant);
+        for(GrowingOrgan organ : (* ctBalanceInventoryOrgan:GrowingOrgan, (ctBalanceInventoryOrgan.plantNumber==plant.plantNumber) *))
+            if(!book.replacements.containsKey(organ)) result.put(organ,Double.valueOf(stockWeight(organ)*stockCarbon(organ)));
+        return result;
+    }
+    private static java.util.IdentityHashMap organInventory(PlantBase plant) {
+        java.util.IdentityHashMap result=visibleInventory(plant);
+        PassivePhytomerCarbon.addPendingInventory(plant,result); addReplacementInventory(plant,result); return result;
+    }
+    private static double sumInventory(java.util.IdentityHashMap organs) {
+        double result=0.0;
+        for(Object value : organs.values()) result+=((Double)value).doubleValue();
+        return result;
+    }
+    private static double totalInventory(PlantBase plant,java.util.IdentityHashMap organs) {
+        return sumInventory(organs)+PassivePhytomerCarbon.inventory(plant)+inventory(plant);
+    }
+    /** Boundary before gas-exchange/preparation. No flux is inferred from residuals. */
+    public static void beginBalance(PlantBase plant) {
+        State book=state(plant);
+        if(book.balanceStep==step) throw new IllegalStateException("Repeated carbon-accounting hour");
+        book.balanceStep=step; book.startOrgans=organInventory(plant);
+        book.beforeMgC=book.priorOrgans==null ? totalInventory(plant,book.startOrgans) : book.priorAfterMgC;
+        book.netAssimilationMgC=book.maintenanceMgC=book.growthRespirationMgC=book.mobilizationMgC=0.0;
+        book.turnoverMgC=book.exudationMgC=book.externalBirthMgC=book.removalMgC=0.0;
+        book.nativeFruitToleranceMgC=0.0;
+        book.balanceComplete="TempWaterCarbonLimited".equals(organGrowthMethod);
+        book.apexRespirationStartMgC=PassivePhytomerCarbon.constructionRespiration(plant);
+        book.apexRemovedStartMgC=PassivePhytomerCarbon.removedCarbon(plant);
+        book.prescribedInputStartMgC=book.priorOrgans==null ? book.prescribedInputMgC : book.observedPrescribedInputMgC;
+        book.prescribedOutputStartMgC=book.priorOrgans==null ? book.prescribedOutputMgC : book.observedPrescribedOutputMgC;
+        if(book.priorOrgans!=null) classifyGraphChange(book,book.priorOrgans,book.startOrgans);
+    }
+    private static void classifyGraphChange(State book,java.util.IdentityHashMap before,java.util.IdentityHashMap after) {
+        for(Object key : after.keySet()) if(!before.containsKey(key)) {
+            GrowingOrgan organ=(GrowingOrgan)key;
+            if(PassivePhytomerCarbon.isFundedComponent(organ) || replacementTarget(book,organ)!=null) continue;
+            // Native initialization is an explicit model input, never phloem supply.
+            book.externalBirthMgC+=((Double)after.get(key)).doubleValue();
+            // A corrupted/disabled runtime flag cannot reclassify a new WC
+            // organ as a qualified external construction input.
+            if(passivePhytomerBirth || initialConditions.requiresFundedPhytomerBirth()) book.balanceComplete=false;
+        }
+        for(Object key : before.keySet()) if(!after.containsKey(key)) {
+            GrowingOrgan removed=(GrowingOrgan)key;
+            if(book.replacements.containsKey(removed)) continue;
+            book.removalMgC+=stockWeight(removed)*stockCarbon(removed);
+            if(removed instanceof Flower && ((Flower)removed).convertedToFruit) book.balanceComplete=false;
+        }
+    }
+    /** Validate current-hour stocks before any plant starts growth.
+     * Leaf WC budgets are checked in both carbon pathways, including split pools.
+     */
+    public static void preflightGrowth() {
+        boolean spatial=required();
+        boolean leafWC=calcCarbonAllocation && "TempWaterCarbonLimited".equals(organGrowthMethod);
+        if(!spatial && !leafWC) return;
+        for(GrowingOrgan organ : (* ctPreflightOrgan:GrowingOrgan *)) {
+            if(organ instanceof FruitService || (!spatial && !(organ instanceof Leaf))) continue;
+            organ.calcGrowthRespiration(); organ.calcCarbonMobilizationCost();
+            if(organ instanceof Leaf && ((Leaf)organ).usesMatureTwoPoolCarbon()) {
+                ((Leaf)organ).validateMatureTwoPoolCarbonBudget();
+                continue;
+            }
+            double structuralIncrement=organ.structureDM-organ.growthCost;
+            double reserveIncrement=organ.maintenanceDM+organ.reserveDM+(double)organ.leakage
+                -(double)organ.loading-organ.carbonMobilizationCost-organ.maintenanceDM_PT;
+            if(organ instanceof Leaf) reserveIncrement=((Leaf)organ).aggregateLeafReserveIncrement();
+            if(organ instanceof FineRoot) {
+                ((FineRoot)organ).calcTurnOver(); structuralIncrement-=((FineRoot)organ).rootTurnover;
+            }
+            if(organ instanceof Flower) structuralIncrement+=((Flower)organ).flowerSelfAssimC;
+            organ.validateConservativeCarbonUpdate(structuralIncrement,reserveIncrement);
+        }
+    }
+    public static void beforeGrowth() {
+        requireUsable();
+        try {
+            preflightGrowth();
+        } catch(RuntimeException error) {
+            fail(null,"infeasible_current_hour_stocks");
+            throw error;
+        }
+        for(PlantBase plant : (* ctBeforeGrowthPlant:PlantBase *)) {
+            State book=state(plant);
+            if(book.balanceStep!=step) continue;
+            book.growthOrgans=visibleInventory(plant);
+            java.util.IdentityHashMap current=organInventory(plant);
+            classifyGraphChange(book,book.startOrgans,current);
+            book.startOrgans=current;
+        }
+    }
+    /** Capture costs actually applied by growth, before develop rewrites or removal. */
+    public static void recordGrowth(PlantBase plant) {
+        State book=state(plant);
+        if(book.growthOrgans==null) { book.balanceComplete=false; return; }
+        for(Object key : book.growthOrgans.keySet()) {
+            GrowingOrgan organ=(GrowingOrgan)key;
+            double weight=stockWeight(organ);
+            if(outputCarbonTransportDiagnostics && step<=14) println("[carbon-organ-balance] step="+step+" plant="+plant.plantNumber
+                +" organ="+organ.getId()+" type="+organ.organType+" before_mgC="+((Double)book.growthOrgans.get(key)).doubleValue()
+                +" after_mgC="+(weight*stockCarbon(organ))+" cachedTotal_mgC="+organ.carbon_total+" SC_mgC="+organ.carbon_structure+" NSC_mgC="+organ.carbon_nonStructure
+                +" loading_mgC="+organ.loading+" unloading_mgC="+organ.unloading+" leakage_mgC="+organ.leakage
+                +" structure_mgC="+organ.structureDM+" growthCost_mgC="+organ.growthCost+" maintenancePT_mgC="+organ.maintenanceDM_PT
+                +" maintenance_mgC="+organ.maintenanceDM+" reserve_mgC="+organ.reserveDM+" mobilization_mgC="+organ.carbonMobilizationCost
+                +" deltaSC_mgC="+organ.delta_str+" deltaNSC_mgC="+organ.delta_NSC
+                +" turnover_mgC="+(organ instanceof FineRoot ? ((FineRoot)organ).rootTurnover : 0.0)
+                +" exudation_mgC="+(organ instanceof FineRoot ? ((FineRoot)organ).rootExudation : 0.0));
+            if(organ instanceof virtualFruit.VirtualFruit) {
+                virtualFruit.VirtualFruit fruit=(virtualFruit.VirtualFruit)organ;
+                if(fruit.fruitServicePending) {
+                    if(fruit.loading!=0.0 || fruit.unloading!=0.0 || fruit.leakage!=0.0) book.balanceComplete=false;
+                    continue;
+                }
+                JFruit2CarbonAudit.Audit nativeAudit=fruit.currentHourCarbonAudit();
+                if(!fruit.hasNativeCarbonContract() || nativeAudit==null || !nativeAudit.supported
+                        || !nativeAudit.completed || fruit.currentHourCarbonAuditStep()!=step) {
+                    book.balanceComplete=false;
+                    continue;
+                }
+                book.maintenanceMgC+=weight*nativeAudit.maintenanceMgC;
+                book.growthRespirationMgC+=weight*nativeAudit.growthRespirationMgC;
+                book.nativeFruitToleranceMgC+=weight*nativeAudit.closureToleranceMgC;
+                if(Math.abs(stockCarbon(fruit)-nativeAudit.physicalStockMgC)>nativeAudit.closureToleranceMgC)
+                    book.balanceComplete=false;
+                continue;
+            }
+            book.growthRespirationMgC+=organ.growthCost;
+            book.mobilizationMgC+=weight*organ.carbonMobilizationCost;
+            if(organ instanceof Leaf) {
+                Leaf leaf=(Leaf)organ;
+                double net=leaf.carbonAssimilation;
+                book.netAssimilationMgC+=net;
+                // Use the amount committed against start-of-hour substrates,
+                // never recompute funding from the already depleted pools.
+                // Net Rd is already in signed assimilation and is counted once.
+                book.maintenanceMgC+=Math.max(0.0,
+                    leaf.leafRealisedMaintenanceMgC-Math.max(0.0,-net));
+            } else if(organ instanceof berryComplex.BerryComplex) {
+                if(!hasSupportedActiveFruitMultiplicity(organ)) {
+                    book.balanceComplete=false;
+                    if(outputCarbonTransportDiagnostics) println("[carbon-unsupported] step="+step+" plant="+plant.plantNumber
+                        +" organ="+organ.getId()+" reason=berry_multiplicity_mismatch nativeCount="
+                        +((berryComplex.BerryComplex)organ).berryNum+" inventoryCount="+berryNumPerBunch);
+                }
+                book.maintenanceMgC+=weight*organ.maintenanceDM;
+            } else if(organ instanceof FruitService) {
+                // Other fruit services require their own explicit metabolic inventory.
+                book.balanceComplete=false;
+            } else {
+                book.maintenanceMgC+=organ.maintenanceDM_PT;
+                if(organ instanceof Flower) {
+                    book.netAssimilationMgC+=((Flower)organ).flowerSelfAssimC;
+                    if(((Flower)organ).convertedToFruit && !book.replacements.containsKey(organ)) book.balanceComplete=false;
+                }
+            }
+            if(organ instanceof FineRoot) {
+                book.turnoverMgC+=((FineRoot)organ).rootTurnover;
+                book.exudationMgC+=((FineRoot)organ).rootExudation;
+            }
+        }
+    }
+    /** Whole-hour balance through the post-development output boundary, mg C.
+     * Float loading/leakage feed double pools. Roundoff allowance is the sum of
+     * 16 ulps of each accepted float channel plus 64 double ulps of each stock;
+     * the 1e-9 mg floor is arithmetic tolerance, never a residual balancing flux.
+     */
+    public static void finishBalance(PlantBase plant) {
+        State book=state(plant); java.util.IdentityHashMap after=organInventory(plant);
+        classifyGraphChange(book,book.startOrgans,after);
+        double current=totalInventory(plant,after);
+        double apexRespiration=PassivePhytomerCarbon.constructionRespiration(plant)-book.apexRespirationStartMgC;
+        double apexRemoval=PassivePhytomerCarbon.removedCarbon(plant)-book.apexRemovedStartMgC;
+        double prescribedInput=book.prescribedInputMgC-book.prescribedInputStartMgC;
+        double prescribedOutput=book.prescribedOutputMgC-book.prescribedOutputStartMgC;
+        if(book.replacementMismatchStep==step) book.balanceComplete=false;
+        double externalInput=Math.max(0.0,book.netAssimilationMgC)+book.externalBirthMgC+prescribedInput;
+        double externalOutput=book.maintenanceMgC+book.growthRespirationMgC+book.mobilizationMgC
+            +book.turnoverMgC+book.exudationMgC+book.removalMgC+apexRemoval+apexRespiration+prescribedOutput
+            +Math.max(0.0,-book.netAssimilationMgC);
+        double residual=current-book.beforeMgC-externalInput+externalOutput;
+        double tolerance=1e-9+book.nativeFruitToleranceMgC;
+        for(Object key : book.startOrgans.keySet()) {
+            GrowingOrgan organ=(GrowingOrgan)key;
+            tolerance+=stockWeight(organ)*(16.0*Math.ulp((float)Math.max(Math.abs(organ.loading),Math.abs(organ.leakage)))
+                +64.0*Math.ulp(Math.max(Math.abs(organ.carbon_total),Math.abs(((Double)book.startOrgans.get(key)).doubleValue()))));
+        }
+        book.cumulativeResidualMgC+=residual; book.cumulativeToleranceMgC+=tolerance;
+        boolean passed=book.balanceComplete && Double.isFinite(residual) && Math.abs(residual)<=tolerance;
+        if(outputCarbonTransportDiagnostics) println("[carbon-balance] step="+step+" plant="+plant.plantNumber
+            +" before_mgC="+book.beforeMgC+" after_mgC="+current+" netAssimilation_mgC="+book.netAssimilationMgC
+            +" maintenance_mgC="+book.maintenanceMgC+" growthRespiration_mgC="+book.growthRespirationMgC
+            +" mobilization_mgC="+book.mobilizationMgC+" rootTurnover_mgC="+book.turnoverMgC+" rootExudation_mgC="+book.exudationMgC
+            +" externalBirth_mgC="+book.externalBirthMgC+" removal_mgC="+(book.removalMgC+apexRemoval)
+            +" apexBirthRespiration_mgC="+apexRespiration+" prescribedInput_mgC="+prescribedInput+" prescribedOutput_mgC="+prescribedOutput+" externalInput_mgC="+externalInput+" externalOutput_mgC="+externalOutput
+            +" residual_mgC="+residual+" tolerance_mgC="+tolerance+" cumulativeResidual_mgC="+book.cumulativeResidualMgC
+            +" cumulativeTolerance_mgC="+book.cumulativeToleranceMgC+" complete="+book.balanceComplete+" passed="+passed);
+        book.priorOrgans=after; book.priorAfterMgC=current;
+        book.observedPrescribedInputMgC=book.prescribedInputMgC;book.observedPrescribedOutputMgC=book.prescribedOutputMgC;
+    }
+}
 
 /**
  * This module contains plant-wide identifier variables.
@@ -462,26 +840,31 @@ module PlantBase extends PlantIdentifier
 	* Cumulative absorbed radiation (in MJ).
 	*/
 	double accumulatedRadiation;
-	/**
-	* Fraction of absorbed radiation of global radiation per square meter.
-	*/
+	/** Absorbed total radiation per ground area / global radiation. */
 	public double fabs;
 	/**
-	* Fraction of absorbed PAR per square meter.
+	* Ground-area absorbed-PAR index / above-canopy PAR
+	* (environmental fPAR * globalRadiation). It can exceed one.
 	*/
 	public double fpar;
 	/**
-	* Fraction of PAR penetrated to low layer leaves, trunk height to 1/3 of the plant height - trunk height.
+	* Mean leaf incident PAR in the low layer / above-canopy PAR.
 	*/
 	public double fPARLow;
 	/**
-	* Fraction of PAR penetrated to mid layer leaves,  1/3 to 2/3 of the plant height - trunk height
+	* Mean leaf incident PAR in the middle layer / above-canopy PAR.
 	*/
 	public double fPARMid;
 	/**
-	* Fraction of PAR penetrated to upper layer leaves,  2/3 of the canopy height. to the plant height.
+	* Mean leaf incident PAR in the upper layer / above-canopy PAR.
 	*/
 	public double fPARUp;
+	/** Mean leaf incident far-red in the low layer / (0.19 * fPAR * globalRadiation). */
+	public double fFarRedLow;
+	/** Mean leaf incident far-red in the middle layer / (0.19 * fPAR * globalRadiation). */
+	public double fFarRedMid;
+	/** Mean leaf incident far-red in the upper layer / (0.19 * fPAR * globalRadiation). */
+	public double fFarRedUp;
 	/**
 	* Assimilated carbon dioxide (in umol CO2/hour).
 	*/
@@ -511,6 +894,8 @@ module PlantBase extends PlantIdentifier
 	/**
 	* Mean net photosynthesis (in umol/m2/s).
 	*/
+	// Sampled with the photosynthesis means, before hourly organ development.
+	transient int photosynthesisContributorCount = -1;
 	double meanAnet;
 	/**
 	* Potential photosynthesis (in umol/m2/s).
@@ -736,13 +1121,31 @@ module PlantBase extends PlantIdentifier
 	double waterFlux_optimized_pre;
 	/** The fraction by which the water flux is reduced in the plant. */
 	public double f_waterFlux;
+	/** Lagged fruit water load frozen for this step's hydraulics, mg H2O plant-1 s-1 (signed;
+	 * positive = water withdrawn by fruit). Zero unless fruitWaterCouplingMode = laggedPrevious. */
+	transient double fruitWaterLoad = 0.0;
+	/** Active fruit contributing a previous-step record / bootstrapped (no record) this step. */
+	transient int fruitWaterLoadFruitCount = 0, fruitWaterBootstrapCount = 0;
+	/** Frozen fruit load per owner internode id (Long -> Double, mg H2O s-1); created lazily. */
+	transient java.util.HashMap fruitWaterLoadByOwner = null;
+	/** Part of the frozen load whose owner is not a hydraulic segment (root boundary only), mg s-1. */
+	transient double fruitWaterUnassignedLoad = 0.0;
+	/** Total committed root uptake this step (canopy flow + fruit load), mg H2O plant-1 s-1. */
+	transient double rootWaterFluxCommitted = 0.0;
+	/** Coupling mismatch, applied (frozen lagged load) minus realised fruit transfer, mg H2O
+	 * over the hour: last value, signed sum, sum of absolute values, maximum absolute, hours. */
+	transient double fruitWaterMismatchLastMg = 0.0, fruitWaterMismatchSignedMg = 0.0,
+		fruitWaterMismatchAbsMg = 0.0, fruitWaterMismatchMaxAbsMg = 0.0;
+	transient int fruitWaterMismatchHours = 0;
 	/** The water flux in the plant, measured in mmol/m2/s, for comparison with real data. */
 	double waterFluxMMol;
 	
 	/** The xylem water potential in the plant. */
 	public double xylemWaterPotential;
+    /** Transient per-hour commit provenance, independent of a daytime numerical solve. */
+    transient boolean waterFluxCommittedThisStep=false;
 	/** The concentration of Abscisic Acid (ABA) in the plant. */
-	public float ABA;
+	public double ABA;
 	/** The sum of potential demand for biomass from all growing organs of the plant. */
 	double potentialBiomassDemand;
 	/** The sum of potential supply of biomass from all growing organs of the plant. */
@@ -769,7 +1172,20 @@ module PlantBase extends PlantIdentifier
 		/** The fraction by which the water flux is reduced in the plant on daily average. */
 	double daily_waterFluxReduction;
 	/** collect information on whether water logging happens*/
-	boolean waterLogging = false; 
+	boolean waterLogging = false;
+	/** Transient per-hour diagnostic: solved canopy-common stomatal opening factor of a
+	 * committed or rejected waterlogged daytime hour (dimensionless, 0..1); NaN otherwise. */
+	transient double waterLoggingStomatalFactor = Double.NaN;
+	/** Per-hour Feddes record of a waterlogged hour (NaN/"" otherwise): desired canopy flux
+	 * alpha*P and actual canopy flux minus that target (mg H2O plant-1 s-1). A nonzero deviation
+	 * appears only under waterloggingContinuationPolicy=bounded; it is a declared policy
+	 * departure from the Feddes target, not missing water (root uptake follows actual flow). */
+	transient double feddesTargetMgPerS = Double.NaN, feddesDeviationMgPerS = Double.NaN;
+	/** EXACT, BASAL_FLOOR, OPEN_CEILING, OPEN_REPRESENTATION_GAP or ADJUSTED_NIGHT_DEMAND; "" when not waterlogged. */
+	transient String feddesContinuationReason = "";
+	/** Run-cumulative Feddes departures over hourly steps (mg H2O plant-1) and their hour count. */
+	transient double feddesDeviationSignedMg = 0.0, feddesDeviationAbsMg = 0.0;
+	transient int feddesDeviationHours = 0;
 	/**transient field to calculate the daily_waterFluxReduction by using an buffer array 
 	and mean calculation */
 	transient int bufferIndex = 0;
@@ -1074,6 +1490,7 @@ void calcAge(){
  */
 	double updateCarbonAssimilation()
 	{  
+		photosynthesisContributorCount = (int) count((* v:PhotosynthateOrgan, (v.plantNumber == plantNumber) *));
 		//calculate the assimilated co2 per hour during daytime 
 		if(globalRadiation > LIGHT_THRESHOLD ) {
 			assimilatedCO2 = sum((* v:PhotosynthateOrgan, (v.plantNumber == plantNumber) *)[assimilatedCO2]);  //umol co2 per hour
@@ -1202,13 +1619,18 @@ public boolean shouldCalcWaterFlux()
 				if (!hasLeaf) {
 					hasLeaf = count((* lf:Leaf, (lf.plantNumber == plantNumber) *)) > 0;
 				}
-				return(globalRadiation > LIGHT_THRESHOLD && hasLeaf);
+				return plantHydraulics.isDaytimeWaterFlux() && hasLeaf;
 			}
-			return(globalRadiation > LIGHT_THRESHOLD && leafArea > 1e-2);
+			return plantHydraulics.isDaytimeWaterFlux() && leafArea > 1e-2;
 		} else {
 			return true;
 		} 
 	} 
+
+/** Compatibility wrapper: measure the lagged fruit-water coupling after fruit growth. */
+void measureFruitWaterCoupling() {
+	plantHydraulics.measureFruitWaterCoupling(this);
+}
 
 /**
  * Compatibility wrapper for the whole-plant hydraulic solver.
@@ -1235,7 +1657,14 @@ public double calcPhloemSugarConcentration() {
 	 * Execute graph-resolved carbon transport for this plant.
 	 */
 	public void updateCarbonTransport() {
-		carbonTransport.updateC_Transport(this);
+        CarbonHourIntegrity.requireUsable();
+        try {
+            carbonTransport.updateC_Transport(this);
+            CarbonHourIntegrity.accepted(this);
+        } catch(RuntimeException failure) {
+            CarbonHourIntegrity.fail(this,"native_transport_rejected");
+            throw failure;
+        }
 	}
 
 
@@ -1283,6 +1712,9 @@ void updateCarbonPartition() {
 		
 		carbon_total = sum((* g:GrowingOrgan, (g.plantNumber == plantNumber &&
 							!(g instanceof FruitService))*)[carbon_total]) + carbon_total_fruit;
+        // Physical pools, representative fruit, finite storage and queued funded
+        // newborns (mg C), each counted once across graph-visibility boundaries.
+        carbon_total = PassivePhytomerCarbon.plantCarbon(this);
 	
 		freshWeightFruit = sum((* g:FruitService, (g.plantNumber == plantNumber) *).freshWeight)* berryNumPerBunch;		
 		
@@ -1302,11 +1734,20 @@ void updateCarbonPartition() {
 		
 		/**growth cost*/
 		growthCost = sum((* g:GrowingOrgan, (g.plantNumber == plantNumber) *).growthCost);
+		if (passivePhytomerBirth) {
+			PassivePhytomerCarbon.Ledger account = PassivePhytomerCarbon.ledger(this);
+			if (account.respirationStep == step) growthCost += account.stepRespiration;
+		}
 		
 		growthCostLeaf = sum((* l:Leaf, (l.plantNumber == plantNumber) *).growthCost);
 		growthCostInternode = sum((* l:Internode, (l.plantNumber == plantNumber)*).growthCost);
 		
-		growthCostFruit = Math.max(0, sum((* g:FruitService, (g.plantNumber == plantNumber) *).growthCost)* berryNumPerBunch);
+        // BerryComplex publishes a whole-bunch cost; other fruit services publish
+        // one representative fruit. Preserve each module's explicit unit here.
+        growthCostFruit=0.0;
+        for(FruitService costFruit : (* reportCostFruit:FruitService, (reportCostFruit.plantNumber==plantNumber) *))
+            growthCostFruit+=costFruit.growthCost*(costFruit instanceof berryComplex.BerryComplex ? 1.0 : berryNumPerBunch);
+        growthCostFruit=Math.max(0.0,growthCostFruit);
 		
 		growthCostFineRoot = sum((* l:FineRoot, (l.plantNumber == plantNumber) *).growthCost);
 		growthCostStructuralRoot = sum((* l:StructuralRoot,(l.plantNumber == plantNumber)*).growthCost);
@@ -1544,8 +1985,16 @@ double calcNCRatio() {
  * based on the presence of leaf area.
  */
 	void updateSurfaceArea() {
-		leafArea = sum((* l:Leaf, (l.plantNumber == plantNumber) *)[area]);
-		sunExposedLeafFraction = Math.max(0.1, sum((* l:Leaf, (l.plantNumber == plantNumber & l.fpar >= 0.1) *)[area])/leafArea);
+		// Leaf area (m2) of this plant instance only: plantNumber is not unique across
+		// field instances, so match fieldInstanceId as updateAbsorbedRadiation() does.
+		leafArea = sum((* l:Leaf, (l.plantNumber == plantNumber && l.fieldInstanceId == fieldInstanceId) *)[area]);
+		if (leafArea > 0.0 || Double.isNaN(leafArea)) {
+			sunExposedLeafFraction = Math.max(0.1, sum((* l:Leaf, (l.plantNumber == plantNumber
+				&& l.fieldInstanceId == fieldInstanceId && l.fpar >= 0.1) *)[area])/leafArea);
+		} else {
+			// Empty canopy (-): 1.0 is the value root consumers already substituted for the former NaN.
+			sunExposedLeafFraction = 1.0;
+		}
 		//runLightModel = leafArea > 1e-4 ? true : false; 
 		
 	}
@@ -1650,6 +2099,29 @@ double calcNCRatio() {
 			fPARLow = Double.isNaN(lowMean) ? 0 : lowMean / (fPAR * globalRadiation);
 			fPARMid = Double.isNaN(midMean) ? 0 : midMean / (fPAR * globalRadiation);
 			fPARUp  = Double.isNaN(upMean)  ? 0 : upMean / (fPAR * globalRadiation);			
+
+			double lowFarRedMean = mean((* l:Leaf,(
+				l.plantNumber == plantNumber &&
+				l.fieldInstanceId == this.fieldInstanceId &&
+				l.layer == LAYER_LOW
+				)*)[incFarRedm2]);
+			double midFarRedMean = mean((* l:Leaf,(
+				l.plantNumber == plantNumber &&
+				l.fieldInstanceId == this.fieldInstanceId &&
+				l.layer == LAYER_MID
+				)*)[incFarRedm2]);
+			double upFarRedMean = mean((* l:Leaf,(
+				l.plantNumber == plantNumber &&
+				l.fieldInstanceId == this.fieldInstanceId &&
+				l.layer == LAYER_UP
+				)*)[incFarRedm2]);
+
+			fFarRedLow = normalizeFarRedByAboveCanopy(Double.isNaN(lowFarRedMean) ? 0 : lowFarRedMean,
+				fPAR, globalRadiation);
+			fFarRedMid = normalizeFarRedByAboveCanopy(Double.isNaN(midFarRedMean) ? 0 : midFarRedMean,
+				fPAR, globalRadiation);
+			fFarRedUp = normalizeFarRedByAboveCanopy(Double.isNaN(upFarRedMean) ? 0 : upFarRedMean,
+				fPAR, globalRadiation);
 		}
 		else {
 			leafRad = 0;
@@ -1659,6 +2131,9 @@ double calcNCRatio() {
 			fPARLow = 0;
 			fPARMid = 0;
 			fPARUp = 0;
+			fFarRedLow = 0;
+			fFarRedMid = 0;
+			fFarRedUp = 0;
 			hourlyAbsorbedRadiation = 0;        //umol/m2/s * S /WATT_TO_PPFD, J	Watt(umol/m2/s)
 			accumulatedRadiation += 0;  //MJ
 		}
@@ -1690,6 +2165,28 @@ double calcNCRatio() {
 		
 		FieldBase fb = first((* this (<--)+ FieldBase *));
 		fb.harvested = true;
+		for (FruitService fruit : (* candidate:FruitService, (candidate.plantNumber == plantNumber) *)) {
+			Organ owner = fruit.getParent();
+			int registryCountBefore = (owner instanceof Internode)
+				? ((Internode) owner).getChildFruitCount() : -1;
+			boolean wasRegistered = (owner instanceof Internode)
+				&& ((Internode) owner).hasChildFruitId(fruit.getId());
+			fruit.unregisterReproductiveInternodeOwner();
+			int registryCountAfter = (owner instanceof Internode)
+				? ((Internode) owner).getChildFruitCount() : -1;
+			fruit.recordRemovalDiagnostic("FruitService", registryCountBefore, registryCountAfter);
+			if (outputAppleDevelopmentDiagnostics) {
+				println("[organ-lifetime][before-removal] type=FruitService"
+					+ " id=" + fruit.getId()
+					+ " nodeID=" + fruit.nodeID
+					+ " parentID=" + fruit.parentID
+					+ " plantBaseID=" + fruit.plantBaseID
+					+ " queryCount=" + count((* FruitService *))
+					+ " registeredBefore=" + wasRegistered
+					+ " registryCountBefore=" + registryCountBefore
+					+ " registryCountAfter=" + registryCountAfter);
+			}
+		}
 		[b:FruitService, (b.plantNumber == plantNumber) ==>> ;]
 	}
 	

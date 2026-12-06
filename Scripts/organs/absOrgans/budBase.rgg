@@ -40,6 +40,18 @@ public abstract class ApexService extends absApex {
 
 }
 
+/** Normalize saved Apex ownership after graph IDs and topology are stable. */
+public static void normalizeApexOwnershipAfterGraphFlush() {
+	for (ApexService apexNode : (* ApexService *)) {
+		Internode resolvedOwner = apexNode.resolveLiveApexInternodeOwner();
+		if (resolvedOwner == null) {
+			resolvedOwner = first((* apexNode (<--)+ topologyOwner:Internode *));
+		}
+		if (resolvedOwner != null) apexNode.bindApexInternodeOwner(resolvedOwner);
+		else apexNode.clearApexInternodeOwner("post-load topology owner unresolved");
+	}
+}
+
 public module BudCreator {
     private String species;
 
@@ -284,13 +296,249 @@ public abstract class absBud extends Organ implements IBud {
  * </ul>
  */
 public abstract class absApex extends Organ implements IApex {
+	/** Preserve the pre-repair generated UID of the serialized absApex class. */
+	private static final long serialVersionUID = 4695685857780337655L;
 	/**
 	 * Pointers to base classes.
 	 */
 	ShootBase sb; /**< Pointing to the shoot base */
 	PlantBase pb; /**< Pointing to the plant base */
 	GrowingOrgan[] parent = new GrowingOrgan[1];
+	/** Legacy serialized compatibility mirror; Organ.parentID is canonical at runtime. */
 	long parentID;
+
+	public long getCanonicalApexParentId() {
+		return getStoredParentId();
+	}
+
+	public long getLegacyApexParentId() {
+		return this.parentID;
+	}
+
+	/** Test/support hook for loading the legacy serialized mirror without changing the canonical field. */
+	public void setLegacyApexParentIdForCompatibility(long id) {
+		this.parentID = id;
+	}
+
+	/** Explicit detached state: both owner IDs unset and the direct parent cache cleared. */
+	public void clearApexInternodeOwner(String reason) {
+		clearStoredParentId();
+		this.parentID = 0L;
+		this.parent[0] = null;
+		if (debug || printFlag || outputAppleDevelopmentDiagnostics) {
+			println("[apex-ownership][detached] apexId=" + this.getId()
+				+ " plantNumber=" + this.plantNumber + " reason=" + reason);
+		}
+	}
+
+	private void validateApexInternodeOwner(Internode owner) {
+		if (owner == null || owner.getId() <= 0L) {
+			throw new IllegalStateException("missing live Apex Internode owner: apexId=" + this.getId());
+		}
+		if (owner.plantNumber != this.plantNumber) {
+			throw new IllegalStateException("Apex owner plant mismatch: apexId=" + this.getId()
+				+ " apexPlant=" + this.plantNumber + " ownerId=" + owner.getId()
+				+ " ownerPlant=" + owner.plantNumber);
+		}
+		owner.getPlantBaseID();
+		if (owner.plantBaseID <= 0L) {
+			throw new IllegalStateException("Apex owner has no PlantBase identity: apexId="
+				+ this.getId() + " ownerId=" + owner.getId());
+		}
+		Object plantBaseObject = graph().getNodeForId(owner.plantBaseID);
+		if (!(plantBaseObject instanceof PlantBase)
+				|| ((PlantBase) plantBaseObject).plantNumber != this.plantNumber) {
+			throw new IllegalStateException("Apex owner PlantBase does not resolve to same plant: apexId="
+				+ this.getId() + " ownerId=" + owner.getId()
+				+ " ownerPlantBaseID=" + owner.plantBaseID);
+		}
+		if (this.plantBaseID > 0L && owner.plantBaseID > 0L
+				&& this.plantBaseID != owner.plantBaseID) {
+			throw new IllegalStateException("Apex owner PlantBase mismatch: apexId=" + this.getId()
+				+ " apexPlantBaseID=" + this.plantBaseID + " ownerPlantBaseID="
+				+ owner.plantBaseID);
+		}
+	}
+
+	/** Bind canonical ownership and keep the retained serialized mirror synchronized. */
+	public void bindApexInternodeOwner(Internode owner) {
+		validateApexInternodeOwner(owner);
+		long ownerId = owner.getId();
+		long canonicalId = getStoredParentId();
+		long legacyId = this.parentID;
+		if ((canonicalId > 0L && canonicalId != ownerId)
+				|| (legacyId > 0L && legacyId != ownerId)) {
+			throw new IllegalStateException("conflicting Apex owner IDs: apexId=" + this.getId()
+				+ " canonicalParentID=" + canonicalId + " legacyParentID=" + legacyId
+				+ " expectedOwnerID=" + ownerId);
+		}
+		storeParentId(owner);
+		this.parentID = ownerId;
+		if (owner.plantBaseID > 0L) this.plantBaseID = owner.plantBaseID;
+		this.parent[0] = owner;
+	}
+
+	/**
+	 * Advance a continuing terminal Apex to the newly emitted Internode.
+	 * This is the only intentional positive-ID owner transition; the new tip
+	 * must itself be owned by the Apex's current canonical attachment.
+	 */
+	public void advanceApexInternodeOwner(Internode newOwner) {
+		validateApexInternodeOwner(newOwner);
+		long canonicalId = getStoredParentId();
+		long legacyId = this.parentID;
+		if (canonicalId > 0L && legacyId > 0L && canonicalId != legacyId) {
+			throw new IllegalStateException("conflicting Apex owner IDs before tip advance: apexId="
+				+ this.getId() + " canonicalParentID=" + canonicalId
+				+ " legacyParentID=" + legacyId);
+		}
+		long currentId = (canonicalId > 0L) ? canonicalId : legacyId;
+		if (currentId <= 0L || currentId == newOwner.getId()) {
+			bindApexInternodeOwner(newOwner);
+			return;
+		}
+		if (newOwner.getStoredParentId() != currentId) {
+			throw new IllegalStateException("invalid Apex tip-owner transition: apexId="
+				+ this.getId() + " currentOwnerID=" + currentId + " newOwnerID="
+				+ newOwner.getId() + " newOwnerParentID=" + newOwner.getStoredParentId());
+		}
+		storeParentId(newOwner);
+		this.parentID = newOwner.getId();
+		if (newOwner.plantBaseID > 0L) this.plantBaseID = newOwner.plantBaseID;
+		this.parent[0] = newOwner;
+	}
+
+	/** Normalize one-field legacy saves and reject two positive, conflicting owners. */
+	public Internode normalizeApexInternodeOwner() {
+		try {
+			long canonicalId = getStoredParentId();
+			long legacyId = this.parentID;
+			if (canonicalId > 0L && legacyId > 0L && canonicalId != legacyId) {
+				throw new IllegalStateException("conflicting saved Apex owner IDs: apexId=" + this.getId()
+					+ " canonicalParentID=" + canonicalId + " legacyParentID=" + legacyId);
+			}
+			long selectedId = (canonicalId > 0L) ? canonicalId : legacyId;
+			if (selectedId <= 0L) {
+				GrowingOrgan cached = this.parent[0];
+				if (cached instanceof Internode && cached.getId() > 0L
+						&& graph().getNodeForId(cached.getId()) == cached) {
+					bindApexInternodeOwner((Internode) cached);
+					return (Internode) cached;
+				}
+				this.parent[0] = null;
+				return null;
+			}
+			Object ownerObject = graph().getNodeForId(selectedId);
+			if (ownerObject == null) {
+				// Not yet indexed after emission: keep the live cached owner (removed nodes report id -2).
+				Internode pendingOwner = pendingCachedApexOwner(selectedId);
+				if (pendingOwner != null) return pendingOwner;
+				clearApexInternodeOwner("stored owner no longer resolves: " + selectedId);
+				return null;
+			}
+			if (!(ownerObject instanceof Internode)) {
+				throw new IllegalStateException("saved Apex owner is not an Internode: apexId="
+					+ this.getId() + " ownerId=" + selectedId);
+			}
+			Internode owner = (Internode) ownerObject;
+			bindApexInternodeOwner(owner);
+			return owner;
+		} catch (RuntimeException e) {
+			throw e;
+		}
+	}
+
+	/**
+	 * Resolve only a live, ID-consistent cached parent; never accept removed id -2.
+	 * A just-emitted Internode can carry its positive ID before the graph ID index and
+	 * typed queries see it (until the next derive); such a pending owner is kept, not
+	 * treated as removed. Only an index hit on a different object invalidates the cache.
+	 */
+	public Internode resolveLiveApexInternodeOwner() {
+		GrowingOrgan cached = this.parent[0];
+		long canonicalId = getStoredParentId();
+		if (cached != null) {
+			Object indexed = (cached.getId() > 0L) ? graph().getNodeForId(cached.getId()) : null;
+			if (cached.getId() <= 0L
+					|| (canonicalId > 0L && cached.getId() != canonicalId)
+					|| (indexed != null && indexed != cached)) {
+				this.parent[0] = null;
+			}
+		}
+		return normalizeApexInternodeOwner();
+	}
+
+	/** Cached owner with this positive ID that is pending graph indexing (not removed), else null. */
+	private Internode pendingCachedApexOwner(long ownerId) {
+		GrowingOrgan cached = this.parent[0];
+		if (ownerId > 0L && cached instanceof Internode && cached.getId() == ownerId) {
+			return (Internode) cached;
+		}
+		return null;
+	}
+
+	public void cacheApexPlantBase(PlantBase owner) {
+		if (owner == null || owner.plantNumber != this.plantNumber) {
+			throw new IllegalStateException("invalid Apex PlantBase cache: apexId=" + this.getId());
+		}
+		long ownerId = owner.getId();
+		if (ownerId <= 0L) {
+			// Initial graph productions call initiate_pb before GroIMP assigns IDs.
+			// Retain only the fresh/fresh object link; never persist the transient -1 ID.
+			if (this.getId() != -1L || ownerId != -1L || this.plantBaseID > 0L) {
+				throw new IllegalStateException("invalid transient Apex PlantBase cache: apexId="
+					+ this.getId() + " ownerId=" + ownerId);
+			}
+			this.pb = owner;
+			return;
+		}
+		if (this.plantBaseID > 0L && this.plantBaseID != ownerId) {
+			throw new IllegalStateException("conflicting Apex PlantBase cache: apexId=" + this.getId()
+				+ " plantBaseID=" + this.plantBaseID + " ownerId=" + ownerId);
+		}
+		this.plantBaseID = ownerId;
+		this.pb = owner;
+	}
+
+	public PlantBase resolveLiveApexPlantBase() {
+		if (this.pb != null && this.plantBaseID <= 0L && this.pb.getId() > 0L
+				&& this.pb.plantNumber == this.plantNumber
+				&& graph().getNodeForId(this.pb.getId()) == this.pb) {
+			// Promote the initialization-only reference after graph insertion.
+			this.plantBaseID = this.pb.getId();
+		}
+		if (this.pb != null && (this.pb.getId() <= 0L
+				|| (this.plantBaseID > 0L && this.pb.getId() != this.plantBaseID)
+				|| this.pb.plantNumber != this.plantNumber
+				|| graph().getNodeForId(this.pb.getId()) != this.pb)) {
+			this.pb = null;
+		}
+		if (this.pb == null && this.plantBaseID > 0L) {
+			Object ownerObject = graph().getNodeForId(this.plantBaseID);
+			if (ownerObject != null && !(ownerObject instanceof PlantBase)) {
+				throw new IllegalStateException("Apex plantBaseID resolves to wrong type: apexId="
+					+ this.getId() + " plantBaseID=" + this.plantBaseID);
+			}
+			if (ownerObject instanceof PlantBase) cacheApexPlantBase((PlantBase) ownerObject);
+		}
+		return this.pb;
+	}
+
+	public void cacheApexShootBase(ShootBase owner) {
+		if (owner == null || owner.getId() <= 0L || owner.plantNumber != this.plantNumber) {
+			throw new IllegalStateException("invalid Apex ShootBase cache: apexId=" + this.getId());
+		}
+		this.sb = owner;
+	}
+
+	public ShootBase resolveLiveApexShootBase() {
+		if (this.sb != null && (this.sb.getId() <= 0L
+				|| this.sb.plantNumber != this.plantNumber
+				|| graph().getNodeForId(this.sb.getId()) != this.sb)) {
+			this.sb = null;
+		}
+		return this.sb;
+	}
 	
 	//bud planner based on bud gamma distribution
 	int totalNodes;

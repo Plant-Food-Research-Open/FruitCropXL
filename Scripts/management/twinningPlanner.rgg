@@ -92,6 +92,9 @@ import fruitPlanner.*;
  *       domain in local row X (m).</li>
  *   <li>{@code twinningGrids.zMin}, {@code twinningGrids.zMax} – management
  *       domain in local Z height (m).</li>
+ *   <li>{@code twinningGrids.boundsMode} – {@code PREDEFINED} uses the supplied
+ *       limits; {@code AUTO_FIT} resolves all four limits once from the current
+ *       leaf-base coordinates used for cell assignment.</li>
  * </ul>
  *
  * <h3>Bud planner options</h3>

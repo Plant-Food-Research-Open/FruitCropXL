@@ -80,7 +80,8 @@
       "harvestDOY": 232,
       "varDelay": 0,
       "halt": 7,
-      "hourOfDay": 0
+      "hourOfDay": 0,
+      "RNG_SEED": 12345
     },
     "morphology": {
       "CORDEN_NUM": 1,

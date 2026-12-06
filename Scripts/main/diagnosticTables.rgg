@@ -12,6 +12,7 @@ public class DiagnosticTableCoordinator {
 	public static final String TABLE_APPLE_SPUR_BOURSE = "appleSpurBourse";
 	public static final String TABLE_APPLE_FLOWER_TO_FRUIT = "appleFlowerToFruit";
 	public static final String TABLE_APPLE_LEAF_AXIS = "appleLeafAxis";
+	public static final String TABLE_APPLE_PHYTOMER_SCHEDULE = "applePhytomerSchedule";
 
 	private static final java.util.HashMap writers = new java.util.HashMap();
 	private static final java.util.HashMap csvPaths = new java.util.HashMap();
@@ -89,6 +90,10 @@ public class DiagnosticTableCoordinator {
 				"apple_leaf_axis_debug.csv"));
 			deleteIfExists(new java.io.File(diagnosticDirectory,
 				"apple_leaf_axis_debug.metadata.json"));
+			deleteIfExists(new java.io.File(diagnosticDirectory,
+				"apple_phytomer_schedule_debug.csv"));
+			deleteIfExists(new java.io.File(diagnosticDirectory,
+				"apple_phytomer_schedule_debug.metadata.json"));
 		}
 		if (!waterEnabled && !leafEnabled && !carbonEnabled && !appleEnabled) return;
 		if (!ensureDirectory(outputDirectory)) return;
@@ -150,6 +155,10 @@ public class DiagnosticTableCoordinator {
 				new java.io.File(diagnosticDirectory, "apple_leaf_axis_debug.csv"),
 				new java.io.File(diagnosticDirectory, "apple_leaf_axis_debug.metadata.json"),
 				AppleLeafAxisDiagnosticOutputData.class);
+			register(TABLE_APPLE_PHYTOMER_SCHEDULE,
+				new java.io.File(diagnosticDirectory, "apple_phytomer_schedule_debug.csv"),
+				new java.io.File(diagnosticDirectory, "apple_phytomer_schedule_debug.metadata.json"),
+				ApplePhytomerScheduleDiagnosticOutputData.class);
 		}
 	}
 
@@ -229,6 +238,10 @@ public class DiagnosticTableCoordinator {
 
 	public static void writeAppleLeafAxis(AppleLeafAxisDiagnosticOutputData row) {
 		write(TABLE_APPLE_LEAF_AXIS, row);
+	}
+
+	public static void writeApplePhytomerSchedule(ApplePhytomerScheduleDiagnosticOutputData row) {
+		write(TABLE_APPLE_PHYTOMER_SCHEDULE, row);
 	}
 
 	public static synchronized boolean isRegistered(String tableKey) {

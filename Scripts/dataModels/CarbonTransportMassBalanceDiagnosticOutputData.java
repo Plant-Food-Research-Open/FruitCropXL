@@ -244,7 +244,7 @@ public class CarbonTransportMassBalanceDiagnosticOutputData implements Serializa
 	public boolean ctRetryConverged;
 
 	@JsonProperty(value = "ctSolverFallbackUsed", index = 41)
-	@JsonPropertyDescription("Whether both attempts failed and the accepted pre-hour transport state was restored.")
+	@JsonPropertyDescription("Whether the solve failed after all eligible attempts and the transport snapshot was restored.")
 	@Unit("-")
 	@Tags("Solver diagnostics")
 	public boolean ctSolverFallbackUsed;
@@ -256,7 +256,7 @@ public class CarbonTransportMassBalanceDiagnosticOutputData implements Serializa
 	public int ctInvalidUnfoldTrialCount;
 
 	@JsonProperty(value = "ctFinalIterationLimit", index = 43)
-	@JsonPropertyDescription("Iteration limit of the final solver attempt (30 normal or 60 retry).")
+	@JsonPropertyDescription("Iteration limit of the final solver attempt (30 normal, 60 retry or 30 bounded recovery).")
 	@Unit("iterations")
 	@Tags("Solver diagnostics")
 	public int ctFinalIterationLimit;
@@ -662,4 +662,106 @@ public class CarbonTransportMassBalanceDiagnosticOutputData implements Serializa
 	@Unit("-")
 	@Tags("Solver diagnostics")
 	public double simpleRootRelativeClosureResidual;
+
+	@JsonProperty(value = "ctExactLoadingMg", index = 111)
+	@JsonPropertyDescription("Actual loading into phloem, mg C per hourly step.")
+	@Unit("mg C")
+	@Tags("Solver diagnostics")
+	public double ctExactLoadingMg;
+
+	@JsonProperty(value = "ctExactUnloadingMg", index = 112)
+	@JsonPropertyDescription("Actual unloading including relay once, mg C per hourly step.")
+	@Unit("mg C")
+	@Tags("Solver diagnostics")
+	public double ctExactUnloadingMg;
+
+	@JsonProperty(value = "ctExactLeakageMg", index = 113)
+	@JsonPropertyDescription("Signed actual leakage, mg C per hourly step.")
+	@Unit("mg C")
+	@Tags("Solver diagnostics")
+	public double ctExactLeakageMg;
+
+	@JsonProperty(value = "ctExactRelayMg", index = 114)
+	@JsonPropertyDescription("Dedicated parent to apex uptake, already included in actual unloading.")
+	@Unit("mg C")
+	@Tags("Solver diagnostics")
+	public double ctExactRelayMg;
+
+	@JsonProperty(value = "ctExactRemainderMg", index = 115)
+	@JsonPropertyDescription("Actual loading minus unloading minus signed leakage, before settlement.")
+	@Unit("mg C")
+	@Tags("Solver diagnostics")
+	public double ctExactRemainderMg;
+
+	@JsonProperty(value = "ctExactRemainderToleranceMg", index = 116)
+	@JsonPropertyDescription("Maximum inventoried nonnegative numerical settlement.")
+	@Unit("mg C")
+	@Tags("Solver diagnostics")
+	public double ctExactRemainderToleranceMg;
+
+	@JsonProperty(value = "ctExactLocalResidualMg", index = 117)
+	@JsonPropertyDescription("Maximum exact node or equivalent segment residual.")
+	@Unit("mg C")
+	@Tags("Solver diagnostics")
+	public double ctExactLocalResidualMg;
+
+	@JsonProperty(value = "ctExactLocalToleranceMg", index = 118)
+	@JsonPropertyDescription("Frozen float-resolution exact network tolerance.")
+	@Unit("mg C")
+	@Tags("Solver diagnostics")
+	public double ctExactLocalToleranceMg;
+
+	@JsonProperty(value = "ctExactScaleMg", index = 119)
+	@JsonPropertyDescription("Frozen prepared flux scale used for numerical tolerances.")
+	@Unit("mg C")
+	@Tags("Solver diagnostics")
+	public double ctExactScaleMg;
+
+	@JsonProperty(value = "ctExactMarginMg", index = 120)
+	@JsonPropertyDescription("Numerical sink targeting an affordable inventory remainder.")
+	@Unit("mg C")
+	@Tags("Solver diagnostics")
+	public double ctExactMarginMg;
+
+	@JsonProperty(value = "ctActualBalancePassed", index = 121)
+	@JsonPropertyDescription("Actual source affordability and local equations passed.")
+	@Unit("-")
+	@Tags("Solver diagnostics")
+	public boolean ctActualBalancePassed;
+
+	@JsonProperty(value = "ctCurrentHourAccepted", index = 122)
+	@JsonPropertyDescription("This plant current-hour solve accepted; global progress separately commits the hour.")
+	@Unit("-")
+	@Tags("Solver diagnostics")
+	public boolean ctCurrentHourAccepted;
+
+	@JsonProperty(value = "ctRejectionReason", index = 123)
+	@JsonPropertyDescription("Explicit current-hour solve outcome.")
+	@Unit("-")
+	@Tags("Solver diagnostics")
+	public String ctRejectionReason;
+
+	@JsonProperty(value = "ctAttemptCount", index = 124)
+	@JsonPropertyDescription("Number of native solve attempts including any bounded recovery.")
+	@Unit("-")
+	@Tags("Solver diagnostics")
+	public int ctAttemptCount;
+
+	@JsonProperty(value = "ctBacktrackCount", index = 125)
+	@JsonPropertyDescription("Total coupled line-search candidates evaluated.")
+	@Unit("-")
+	@Tags("Solver diagnostics")
+	public int ctBacktrackCount;
+
+    @JsonProperty(value = "ctNonlinearIterationCount", index = 126)
+    @JsonPropertyDescription("Total nonlinear iterations across all native solve attempts.")
+    @Unit("count")
+    @Tags("Solver diagnostics")
+    public int ctNonlinearIterationCount;
+    @JsonProperty(value = "sumFruitExactPassive", index = 127)
+    @JsonPropertyDescription("Integrated native passive fruit import at the final candidate, separate from active and direct mass flow.")
+    @Unit("g C h-1")
+    @Tags("Solver diagnostics")
+    public double sumFruitExactPassive;
+
 }

@@ -17,6 +17,9 @@ import java.io.IOException;
 import java.util.Properties;
 import java.util.Map;
 import java.util.HashMap;
+import java.lang.management.ManagementFactory;
+import java.lang.management.GarbageCollectorMXBean;
+import java.util.List;
      
 import java.nio.file.Path;
 import java.nio.file.Paths;
@@ -33,7 +36,29 @@ import io.github.fruitcropxl.output.util.SchemaMetadataWriter;
 import java.util.Random;
 // At the top of BudAppleService (class level)
 global long RNG_SEED = 12345L;   // fixed seed for reproducibility
-global Random rng = new Random(RNG_SEED); 
+global Random rng = new Random(RNG_SEED);
+// Seeded commons-math streams for distribution sampling (same Well19937c algorithm as the
+// distributions' default generator). Separate streams keep flower draws from shifting bud draws.
+global org.apache.commons.math3.random.RandomGenerator budDistributionRng =
+	new org.apache.commons.math3.random.Well19937c(RNG_SEED);
+global org.apache.commons.math3.random.RandomGenerator flowerDistributionRng =
+	new org.apache.commons.math3.random.Well19937c(RNG_SEED + 1L);
+// Further seeded streams, each reset from RNG_SEED in main.resetModelRandomStreams(), so
+// identical runs repeat. Separate offsets keep one module's draws from shifting another's.
+/** Grapevine shoot phytomer types and secondary-apex termination/production draws. */
+global Random grapevineDevelopmentRng = new Random(RNG_SEED + 2L);
+/** Grapevine budburst timing scatter and bud-break draws in phenology. */
+global Random phenologyRng = new Random(RNG_SEED + 3L);
+/** Utility integer draws (extraTools.random_int). */
+global Random utilityRng = new Random(RNG_SEED + 4L);
+/** Utility distribution sampling (extraTools.generateSampleWithinCI). */
+global org.apache.commons.math3.random.RandomGenerator utilityDistributionRng =
+	new org.apache.commons.math3.random.Well19937c(RNG_SEED + 5L);
+/** Shoot structural-variation multivariate normal samples. */
+global org.apache.commons.math3.random.RandomGenerator structuralVariationRng =
+	new org.apache.commons.math3.random.Well19937c(RNG_SEED + 6L);
+// Offset keeping the established DHS GroIMP library seed (12345679) for the default RNG_SEED.
+global long LIBRARY_SEED_OFFSET = 12333334L;
 
 global Config CONFIG = Config.getInstance();
 /**
@@ -48,7 +73,8 @@ global String MODEL_ID = "FruitCropModel";
  */
 
 /* default single shoot with apple virtual fruit and root for fast testing */
-global String FILE_NAME_MODEL_OPTIONS = "model.options.default.json";
+//global String FILE_NAME_MODEL_OPTIONS = "model.options.default.json";
+//global String FILE_NAME_MODEL_OPTIONS = "model.options.Sauvignon.blanc.SV.json";
 //global String FILE_NAME_MODEL_OPTIONS = "model.options.FOPS-D34-singleUpright-50Fruit.json";
 //global String FILE_NAME_MODEL_OPTIONS = "model.options.water.grid.example.json";
 //global String FILE_NAME_MODEL_OPTIONS = "model.options.dynamicApple.leafInspect.carbon.json";
@@ -70,7 +96,7 @@ global String FILE_NAME_MODEL_OPTIONS = "model.options.default.json";
 //global String FILE_NAME_MODEL_OPTIONS = "model.options.FOPS-dynamic-twinning.json";
 
 /* FOPS related use cases */
-//global String FILE_NAME_MODEL_OPTIONS = "model.options.FOPS-D34.json";
+global String FILE_NAME_MODEL_OPTIONS = "model.options.FOPS-D34.json";
 //global String FILE_NAME_MODEL_OPTIONS = "model.options.FOPS-2021-D34.json";
 //global String FILE_NAME_MODEL_OPTIONS = "model.options.FOPS-2023-D65.json";
 //global String FILE_NAME_MODEL_OPTIONS = "model.options.FOPS-2024-D24.json";
@@ -373,6 +399,29 @@ global boolean addBuds = false;
 global boolean inputVesselConditions = false;
 /** Use detail carbon transport model or not; normally a central carbon pool is enough for symmetric canopy. */
 global boolean useCTRAM = false;
+global String carbonTransportContinuationPolicy = "strict";
+/** Fruit water coupling in the whole-plant hydraulic solve: "none" (default) or
+ * "laggedPrevious" (previous accepted hour's fruit xylem + phloem water uptake is added
+ * to the total root flux and the shoot path flows; leaf transpiration stays the canopy unknown). */
+global String fruitWaterCouplingMode = "none";
+/** Split of root uptake between soil layers: "currentHourBalance" (default; current-hour
+ * hydraulic balance of all layers on one collar potential, gravity included) or
+ * "previousGradient" (previous rule: weights from last hour's soil-to-collar gradient).
+ * The earlier names "hydraulic" and "gradient" are accepted as aliases. */
+global String rootUptakeAllocationMode = "currentHourBalance";
+/** Waterlogged-hour policy when the Feddes canopy target alpha*P conflicts with the retained
+ * leaf limits: "strict" (default; such hours reject and stop the run) or "bounded" (continue
+ * at the nearest attainable complete state, i.e. basal or fully open daytime transpiration or
+ * the native night demand, and record the departure from alpha*P; root uptake and soil debit
+ * follow the actual flow). Hours with no valid root/shoot/soil state still reject in both. */
+global String waterloggingContinuationPolicy = "strict";
+/** Common-pool native VirtualFruit exchange: nativeExact (default, integrates every
+ * trial sugar) or laggedPredictor (opt-in previous-hour algebraic trials). */
+global String commonPoolFruitExchangeMode = "nativeExact";
+/** laggedPredictor only: largest accepted relative discrepancy (dimensionless, [0,1))
+ * between the effective native sugar input a fruit was integrated with and the one
+ * the final pool would supply (both mol L-1). 0 requires identical forcing. */
+global double commonPoolFruitMaxForcingMismatchFraction = 0.0;
 /** Leaf reserve representation: aggregateNSC (legacy default) or solubleStarch. */
 global String leafCarbonModel = "aggregateNSC";
 /** Leaf photosynthetic carbon feedback: legacyTotalNSC, starchAcclimation,
@@ -435,8 +484,18 @@ global boolean outputIndividualInternode = true;
 /** Organ-array output interval in days. */
 global int outputOrganArrayEveryNDays = 1;
 
+/** Write organ arrays at every hourly step on selected output days. */
+global boolean outputOrganArrayHourly = false;
+
 /** Hour of day when scheduled organ-array outputs are written. */
 global int outputOrganArrayHour = 12;
+
+/** Comma-separated leaf-array columns to write; empty writes every serialized column. */
+global String outputLeafArrayColumns = "";
+/** Comma-separated internode-array columns to write; empty writes every serialized column. */
+global String outputInternodeArrayColumns = "";
+/** Comma-separated fruit-array columns to write; empty writes every serialized column. */
+global String outputFruitArrayColumns = "";
 
 /** Write organ-array output at harvest even when it is off the normal interval. */
 global boolean outputOrganArrayAtHarvest = true;
@@ -455,6 +514,12 @@ global boolean outputAppleDevelopmentDiagnostics = false;
 
 /** Write explicit carbon-transport mass-balance diagnostics. */
 global boolean outputCarbonTransportDiagnostics = false;
+
+/** Write compact per-iteration CTRAM diagnostics to the console. */
+global boolean debugCarbonTransportIterations = false;
+
+/** Restrict compact CTRAM iteration diagnostics to one step; -1 means all steps. */
+global int debugCarbonTransportStep = -1;
 
 /** Write plant hydraulic-solver diagnostics to a separate CSV stream. */
 global boolean outputWaterFluxSolverDebug = false;
@@ -866,6 +931,26 @@ global double transmittancePAR = 0.07;
 const double reflectanceRed = 0.04;
 /** Transmittance of red light by leaves. */
 const double transmittanceRed = 0.03;
+/**
+ * Provisional solar-spectrum approximation.
+ * Red = 600-700 nm; fraction relative to PAR (400-700 nm), derived from the
+ * photon-weighted ASTM G173 reference spectrum.
+ * References:
+ * - ASTM G173, Standard Tables for Reference Solar Spectral Irradiances.
+ * - Kusuma, P. and Bugbee, B. (2021). Far-red Fraction: An Improved Metric
+ *   for Characterizing Phytochrome Effects on Morphology. JASHS 146:3-13.
+ *   doi:10.21273/JASHS05002-20.
+ */
+const double RED_FRACTION_OF_PAR = 0.36;
+/**
+ * Provisional reference-sunlight photon-flux ratio for 700-750 nm far-red
+ * relative to 400-700 nm PAR. This scales incident far-red intensity; it is
+ * not a canopy attenuation or calibration coefficient.
+ *
+ * Zhen, van Iersel and Bugbee (2022), New Phytologist 236:538-546,
+ * doi:10.1111/nph.18375.
+ */
+const double FAR_RED_TO_PAR_PPF = 0.19;
 /** Reflectance of far-red light by leaves and stem. */
 const double reflectanceFarRed = 0.38;
 /** Transmittance of far-red light by leaves and stem. */
@@ -1155,7 +1240,8 @@ const float CARBON_FRACTION_SORBITOL = 0.3956;
 const float CARBON_FRACTION_DM_Berry = 0.41;
 /** Conversion factor to calculate maintenance cost using biomass. */
 const float CONVERT_CH2O_TO_C = 12.0 / (12.0 + 2.0 + 16.0);
-/** Conversion factor to convert stomata conductance (gs) from m/s to mol/(m2s). */
+/** Legacy initialization-only approximation retained for compatibility/old diagnostics.
+ * Active hydraulics use the per-leaf frozen stomatalMolarDensity(Tref) conversion. */
 const float UNIT_CONVERSION_STOMATA = -0.1424 * Ta + 43.917;
 /** Conversion factor for ABA from ng/mL to umol/m3. */
 const float ngML_umolM3 = 3.783293;
@@ -1275,6 +1361,7 @@ global String meanFruitOutputFilePath;
 global String fieldLevelOutputFilePath;
 global String waterFluxSolverDebugOutputFilePath;
 global String runProgressOutputFilePath;
+global String runStageProfileOutputFilePath;
 
 global String plantLevelMetadataFilePath;
 global String meanFruitMetadataFilePath;
@@ -1290,6 +1377,91 @@ static HashMap csvWriters = new HashMap();
 static volatile long runProgressHeartbeatMillis = 0L;
 /** Wall-clock origin for the elapsedMs column in run-progress.csv. */
 static long runProgressStartMillis = 0L;
+/** One active phase per simulation thread; the watchdog reads these without locking. */
+static volatile String activeRunPhase = "none";
+static volatile String completedRunPhase = "none";
+static volatile long activeRunPhaseStartMillis = 0L;
+
+static long runGcMillis() {
+	long total = 0L;
+	List collectors = ManagementFactory.getGarbageCollectorMXBeans();
+	for (int i = 0; i < collectors.size(); i++) {
+		long value = ((GarbageCollectorMXBean) collectors.get(i)).getCollectionTime();
+		if (value > 0L) total += value;
+	}
+	return total;
+}
+
+/** CSV fields use bytes and milliseconds. No phase event refreshes the stall heartbeat. */
+private static synchronized void writeRunPhase(String phase, String event, long durationMs, String status) {
+	if (runStageProfileOutputFilePath == null || runStageProfileOutputFilePath.length() == 0) return;
+	long now = System.currentTimeMillis();
+	Runtime runtime = Runtime.getRuntime();
+	PrintWriter writer = null;
+	try {
+		File file = new File(runStageProfileOutputFilePath);
+		boolean header = !file.exists() || file.length() == 0L;
+		writer = new PrintWriter(new FileWriter(file, true));
+		if (header) writer.println("timestamp,step,year,dayOfYear,hourOfDay,phase,event,durationMs,status,heapUsedBytes,heapMaxBytes,gcTimeMs");
+		String wallClock = new java.text.SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSSZ")
+			.format(new java.util.Date(now));
+		writer.println(wallClock + "," + step + "," + year + "," + dayOfYear + ","
+			+ hourOfDay + "," + phase + "," + event + "," + durationMs + "," + status
+			+ "," + (runtime.totalMemory() - runtime.freeMemory()) + "," + runtime.maxMemory()
+			+ "," + runGcMillis());
+		writer.flush();
+		if (writer.checkError()) throw new IOException("flush failed");
+	} catch (IOException e) {
+		System.err.println("Run stage profile disabled after write failure: "
+			+ runStageProfileOutputFilePath + ": " + e);
+		runStageProfileOutputFilePath = null;
+	} finally {
+		if (writer != null) writer.close();
+	}
+}
+
+static void startRunPhase(String phase) {
+	activeRunPhase = phase;
+	activeRunPhaseStartMillis = System.currentTimeMillis();
+	writeRunPhase(phase, "start", 0L, "running");
+	// Explicit test fixture: block after flushing the start row, without touching model state.
+	if (phase.equals(System.getProperty("fruitcropxl.diagnostics.blockPhaseForTest"))) {
+		try { Thread.sleep(30000L); } catch (InterruptedException ignored) { }
+	}
+}
+
+static void endRunPhase(String phase) {
+	long duration = System.currentTimeMillis() - activeRunPhaseStartMillis;
+	writeRunPhase(phase, "end", duration < 0L ? 0L : duration, "ok");
+	completedRunPhase = phase;
+	activeRunPhase = "none";
+}
+
+static void skipRunPhase(String phase) {
+	writeRunPhase(phase, "skip", 0L, "disabled");
+}
+
+static void skipRunPhase(String phase, String reason) {
+	writeRunPhase(phase, "skip", 0L, reason);
+}
+
+static void failRunPhase() {
+	if (!"none".equals(activeRunPhase)) {
+		long elapsed = System.currentTimeMillis() - activeRunPhaseStartMillis;
+		writeRunPhase(activeRunPhase, "end", elapsed < 0L ? 0L : elapsed, "failed");
+		activeRunPhase = "none";
+	}
+}
+
+static String runPhaseWatchdogSummary(long now) {
+	Runtime runtime = Runtime.getRuntime();
+	return "step=" + step + " time=" + year + "/" + dayOfYear + "/" + hourOfDay
+		+ " activePhase=" + activeRunPhase + " phaseElapsedMs="
+		+ (activeRunPhaseStartMillis > 0L ? now - activeRunPhaseStartMillis : 0L)
+		+ " completedPhase=" + completedRunPhase + " heapUsedBytes="
+		+ (runtime.totalMemory() - runtime.freeMemory()) + " heapMaxBytes="
+		+ runtime.maxMemory() + " gcTimeMs=" + runGcMillis();
+}
 
 private static void createEmptyOutputPlaceholder(String filePath) {
 	FileOutputStream placeholder = null;
@@ -1353,12 +1525,39 @@ static synchronized void touchRunProgress(String stage, String status) {
 }
 
 static void initCsvWriters(String outputTable_name) {
+	// A delayed first array write must not append to a previous run's CSV.
+	// This run has its own output directory; remove only its organ-array CSVs.
+	File organArrayDirectory = new File(PATH_OUTPUT);
+	File[] priorOrganArrayFiles = organArrayDirectory.listFiles();
+	if (priorOrganArrayFiles == null && organArrayDirectory.exists()) {
+		throw new RuntimeException("Cannot list prior organ-array outputs: " + organArrayDirectory);
+	}
+	if (priorOrganArrayFiles != null) {
+		String[] organArrayPrefixes = {"leafArray_", "internodeArray_", "fruitArray_"};
+		for (int i = 0; i < priorOrganArrayFiles.length; i++) {
+			String name = priorOrganArrayFiles[i].getName();
+			for (int j = 0; j < organArrayPrefixes.length; j++) {
+				String stem = organArrayPrefixes[j] + outputTable_name;
+				if (name.equals(stem + ".csv") ||
+					(name.startsWith(stem + "-step-") && name.endsWith(".csv"))) {
+					if (!priorOrganArrayFiles[i].delete()) {
+						throw new RuntimeException("Cannot clear prior organ-array output: " + priorOrganArrayFiles[i]);
+					}
+					break;
+				}
+			}
+		}
+	}
 	// Init file paths
 	plantLevelOutputFilePath = PATH_OUTPUT + "plant-level" + "-" + outputTable_name + ".csv";
 	meanFruitOutputFilePath = PATH_OUTPUT + "mean-fruit"+ "-" + outputTable_name + ".csv";
 	fieldLevelOutputFilePath = PATH_OUTPUT + "field-level"+ "-" + outputTable_name + ".csv";
 	waterFluxSolverDebugOutputFilePath = PATH_OUTPUT + "waterFluxSolverDebug_" + outputTable_name + ".csv";
 	runProgressOutputFilePath = PATH_OUTPUT + "run-progress.csv";
+	runStageProfileOutputFilePath = PATH_OUTPUT + "run-stage-profile.csv";
+	activeRunPhase = "none";
+	completedRunPhase = "none";
+	activeRunPhaseStartMillis = 0L;
 	runProgressStartMillis = System.currentTimeMillis();
 	runProgressHeartbeatMillis = runProgressStartMillis;
 
@@ -1368,6 +1567,7 @@ static void initCsvWriters(String outputTable_name) {
 	createEmptyOutputPlaceholder(meanFruitOutputFilePath);
 	createEmptyOutputPlaceholder(fieldLevelOutputFilePath);
 	createEmptyOutputPlaceholder(runProgressOutputFilePath);
+	createEmptyOutputPlaceholder(runStageProfileOutputFilePath);
 
 	plantLevelMetadataFilePath = PATH_OUTPUT + "plant-level.metadata.json";
 	meanFruitMetadataFilePath = PATH_OUTPUT + "mean-fruit.metadata.json";

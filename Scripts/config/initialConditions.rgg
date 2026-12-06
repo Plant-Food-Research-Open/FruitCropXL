@@ -17,15 +17,35 @@ import static photosynthesisAndTranspiration.*;
 
 import io.github.fruitcropxl.config.params.groups.*;
 import io.github.fruitcropxl.config.params.structures.*;
+import com.fasterxml.jackson.databind.node.JsonNodeType;
 
 //*********************************Parameter definitions ********************************************************/
 /* Parameters will be read and values will be overwritten in the loadInitialConditions function */
 //******************************************************************************************/
 
 //********************************* initial_condition_organ_age *********************************/
+/** Derived funding state for dynamic Apple/grapevine WC; not a user switch. */
+global boolean passivePhytomerBirth = false;
+/** Retained migration/error state: ConfigLoader may catch the initial exception. */
+global boolean passiveBudFundingExplicitlyDisabled = false;
+global String passiveBudStockConfigurationError = null;
+/** Additional opening structural/NSC carbon, mg C per eligible opening bud, not rates. */
+global double openingBudStructuralC_mg = 0.0;
+global double openingBudNSC_mg = 0.0;
+/** NSC-equivalent opening bud dry mass (mg DM/bud); defaults Apple 33, grapevine 15 in funded growth. */
+global double openingBudDryMass_mg = 0.0;
+
 /** Plant age at the start of model simulation, for fruit cutting, this should be the time after budburst. */
 global double PLANT_AGE_DAYS;
-/** Plant thermal-day age after budburst at simulation start (thermal day). */
+/** Calendar days from orchard/vineyard bud burst to the simulation start (d); -1 when absent (legacy file). */
+global double PLANT_AGE_DAYS_AFTER_BUDBURST = -1;
+/** Mean air temperature from bud burst to the simulation start (degC); rough spring mean for the thermal conversion. */
+global double MEAN_TEMP_AFTER_BUDBURST = 15.0;
+/**
+ * Plant age after bud burst at simulation start (thermal day), derived after plant parameters are loaded:
+ * PLANT_AGE_DAYS_AFTER_BUDBURST x Wang-Engel(MEAN_TEMP_AFTER_BUDBURST). Legacy files that only carry
+ * PLANT_AGE_TD_AFTER_BUDBURST keep that thermal-day value. Not used by the current model processes.
+ */
 global double PLANT_AGE_TD_AFTER_BUDBURST = 0;
 /** 26 optimal days from budburst to flowering + 6 optimal days from flowering to fruit set. */
 global double thermalDay_BB_FS = 32;
@@ -147,6 +167,8 @@ global double Narea_upper  = 2.1;
 public static boolean loadInitialConditions(String file_name) {
 	boolean error = false;
 	error = error || loadPropertyFile(file_name);
+	if (error && requiresFundedPhytomerBirth() && passiveBudStockConfigurationError==null)
+		passiveBudStockConfigurationError="Initial conditions failed to load; mandatory apex funding requires a valid opening inventory";
 	if (error == true) if (printFlag) { println("Error during reading of parameter file(s)!"); }
 	return error;
 }
@@ -170,18 +192,102 @@ private class LoadInitialConditionsCommand implements LoadCommand {
 
 
 
+/** Carbon stages are prerequisites, never exemptions from payment. */
+public static boolean requiresFundedPhytomerBirth() {
+    return !useStaticArc && "TempWaterCarbonLimited".equals(organGrowthMethod)
+        && ("apple".equals(species) || "grapevine".equals(species));
+}
+
+/** Typed getters coerce malformed text to zero; validate the stored JSON type first. */
+private static void requireBudStockType(CategoryStore config,String key,JsonNodeType type) {
+    if (config.getCategory("passive_bud_stock").getParameter(key).getType()!=type)
+        throw new IllegalArgumentException("passive_bud_stock."+key+" must have JSON type "+type);
+}
+
+/** Read inventory independently of the retired opt-in switch. */
+public static void loadOpeningBudStock(CategoryStore config) {
+    passivePhytomerBirth=requiresFundedPhytomerBirth();
+    passiveBudFundingExplicitlyDisabled=false; passiveBudStockConfigurationError=null;
+    openingBudStructuralC_mg=0.0; openingBudNSC_mg=0.0; openingBudDryMass_mg=0.0;
+    if (!passivePhytomerBirth) return; // Static and P/W reference runs create no funded ledger.
+    try {
+        boolean categoryPresent=false;
+        try { config.setCategoryContext("passive_bud_stock"); categoryPresent=true; }
+        catch (io.github.fruitcropxl.config.util.exceptions.KeyNotFoundException missing) {}
+        if (categoryPresent) {
+            try {
+                requireBudStockType(config,"enabled",JsonNodeType.BOOLEAN);
+                passiveBudFundingExplicitlyDisabled=!config.getBoolean("enabled");
+            }
+            catch (io.github.fruitcropxl.config.util.exceptions.KeyNotFoundException missing) {}
+            if (passiveBudFundingExplicitlyDisabled)
+                throw new IllegalArgumentException("passive_bud_stock.enabled=false is obsolete: dynamic Apple/grapevine WC requires apex-funded phytomers; remove enabled (useStaticArc disables development)");
+            try {
+                requireBudStockType(config,"structuralCPerBud_mg",JsonNodeType.NUMBER);
+                openingBudStructuralC_mg=config.getDouble("structuralCPerBud_mg");
+            }
+            catch (io.github.fruitcropxl.config.util.exceptions.KeyNotFoundException missing) {}
+            try {
+                requireBudStockType(config,"nonStructuralCPerBud_mg",JsonNodeType.NUMBER);
+                openingBudNSC_mg=config.getDouble("nonStructuralCPerBud_mg");
+            }
+            catch (io.github.fruitcropxl.config.util.exceptions.KeyNotFoundException missing) {}
+        }
+        if (!Double.isFinite(openingBudStructuralC_mg) || !Double.isFinite(openingBudNSC_mg)
+            || openingBudStructuralC_mg<0.0 || openingBudNSC_mg<0.0)
+            throw new IllegalArgumentException("Legacy opening carbon must be finite nonnegative mg C/bud");
+        double legacy=openingBudStructuralC_mg+openingBudNSC_mg;
+        openingBudDryMass_mg=legacy>0.0 ? 0.0 : ("apple".equals(species) ? 33.0 : 15.0);
+        if (categoryPresent) {
+            try {
+                requireBudStockType(config,"dryMassPerBud_mg",JsonNodeType.NUMBER);
+                openingBudDryMass_mg=config.getDouble("dryMassPerBud_mg");
+            }
+            catch (io.github.fruitcropxl.config.util.exceptions.KeyNotFoundException missing) {}
+        }
+        if (!Double.isFinite(openingBudDryMass_mg) || openingBudDryMass_mg<0.0)
+            throw new IllegalArgumentException("dryMassPerBud_mg must be finite nonnegative mg DM/bud");
+        if (legacy>0.0 && openingBudDryMass_mg>0.0)
+            throw new IllegalArgumentException("Specify opening bud dry mass OR legacy carbon amounts, not both");
+        openingBudNSC_mg=legacy+openingBudDryMass_mg*calculateCarbonFraction();
+        if (!Double.isFinite(openingBudNSC_mg))
+            throw new IllegalArgumentException("Opening bud carbon exceeds finite mg C/bud");
+        openingBudStructuralC_mg=0.0;
+    } catch (RuntimeException invalid) {
+        passiveBudStockConfigurationError=invalid.getMessage();
+        if (passiveBudStockConfigurationError==null) passiveBudStockConfigurationError=invalid.toString();
+        throw invalid;
+    }
+}
+
 //replace = NANANA.*  to remove all na and the duplicate names after it
 private static void loadProperties(String file_name) {
 
-	CategoryStore config = ((DocumentCategoryNameGroup) CONFIG.getGroup(file_name, 
+	CategoryStore config = ((DocumentCategoryNameGroup) CONFIG.getGroup(file_name,
         DocumentCategoryNameGroup.class)).getCategoryStore();
+
+    loadOpeningBudStock(config);
 
     config.setCategoryContext("organ_age");
     PLANT_AGE_DAYS = config.getDouble("PLANT_AGE_DAYS");
+    // Compatibility: calendar-day key replaces the legacy thermal-day PLANT_AGE_TD_AFTER_BUDBURST input.
+    PLANT_AGE_TD_AFTER_BUDBURST = 0;
     try {
-    	PLANT_AGE_TD_AFTER_BUDBURST = config.getDouble("PLANT_AGE_TD_AFTER_BUDBURST", PLANT_AGE_TD_AFTER_BUDBURST);
+    	PLANT_AGE_DAYS_AFTER_BUDBURST = config.getDouble("PLANT_AGE_DAYS_AFTER_BUDBURST", -1);
     } catch (RuntimeException e) {
-    	PLANT_AGE_TD_AFTER_BUDBURST = 0;
+    	PLANT_AGE_DAYS_AFTER_BUDBURST = -1;
+    }
+    try {
+    	MEAN_TEMP_AFTER_BUDBURST = config.getDouble("MEAN_TEMP_AFTER_BUDBURST", 15.0);
+    } catch (RuntimeException e) {
+    	MEAN_TEMP_AFTER_BUDBURST = 15.0; // degC rough spring mean
+    }
+    if (PLANT_AGE_DAYS_AFTER_BUDBURST < 0) {
+    	try {
+    		PLANT_AGE_TD_AFTER_BUDBURST = config.getDouble("PLANT_AGE_TD_AFTER_BUDBURST", 0);
+    	} catch (RuntimeException e) {
+    		PLANT_AGE_TD_AFTER_BUDBURST = 0;
+    	}
     }
     if (printFlag) { println("PLANT_AGE_DAYS:" + PLANT_AGE_DAYS); }
     FRUIT_AGE_AFTER_FULLBLOOM = config.getInteger("FRUIT_AGE_AFTER_FULLBLOOM", 10);

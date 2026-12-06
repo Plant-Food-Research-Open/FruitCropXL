@@ -36,10 +36,24 @@ import org.inra.psh.jfruit2.config.ParametersFactory;
 /** COMPLEX grapevine BERRY module 
 * 	this module uses mg as the unit
 *   for fruit calculation, all water potential parts needs to converted from MPa to bar (1 bar = 0.1 MPa; needs * 10);
+*   Active biomass and carbon_total represent pulp plus skin only (mg DM and mg C).
+*   seedDryWeight is separate initialized seed metadata, excluded from active
+*   structural biomass, carbon inventory and growth allocation. Thus carbon_total
+*   is not a whole-berry total including seeds, despite its legacy name.
 */
 public module BerryComplex extends FruitService implements Configurable,Serializable 
 {
 	private static final long serialVersionUID = 1L;
+
+	/** Negative-age bunches are scheduled placeholders: updateWithoutODE does
+	 * not change their stock, so they cannot exchange or respire carbon yet. */
+	private void clearInactiveBerryCarbon() {
+		unloading=unloadingPerFruit=0.0; loading=leakage=0.0f;
+		structureDM=structureDM_PRI=structureDM_SEC=reserveDM=maintenanceDM=0.0;
+		structureDM_PRI_PT=structureDM_SEC_PT=reserveDM_PT=maintenanceDM_PT=loading_PT=0.0;
+		sugarUptake_active=sugarUptake_massflow=sugarUptake_passive=0.0;
+		growthCost=carbonMobilizationCost=0.0;
+	}
 
 	@Override
 	void updateCarbonAllocation(double sugarConcentration) {
@@ -72,9 +86,9 @@ public module BerryComplex extends FruitService implements Configurable,Serializ
 	 * Variables used in the grapevine fruit model but not exposed in the virtual fruit.
 	 */
 	double Lpmax; /**< Maximum conductivity for water transport (g.cm-2.h-1.bar-1). */
-	double Lpstar; /**< Proportional to the slope at the inflection point of Lp (g-1). */
+	double Lpstar; /**< Phloem-conductance inflection age after veraison (d). */
 	double Lxmax; /**< Maximum conductivity for water transport in the xylem (g.cm-2.h-1.bar-1). */
-	double Lxstar; /**< Proportional to the slope at the inflection point of Lx (g-1). */
+	double Lxstar; /**< Xylem-conductance inflection age after veraison (d). */
 	double sigmap = 0.9; /**< Reflection coefficient for sugar entering the phloem composite membrane (dimensionless), default value = 0.9. */
 	/** Signed accepted physical mass flow retained for the next hour (mg C h-1 per bunch). */
 	double previousMassFlowCarbon = 0.0;
@@ -99,7 +113,7 @@ public module BerryComplex extends FruitService implements Configurable,Serializ
 	float permeability_sugar; /**< Permeability of the composite membrane for diffusion (cm h-1), default value = 0.0027. */
 	float acnst; /**< Coefficient to compute the area of the composite membrane (dimensionless), default value = 0.0045. */
 	float Lpmin; /**< Parameter for computing the hydraulic conductance of phloem. */
-	float Lpscale; /**< Scaling parameter for computing the hydraulic conductance of phloem. */
+	float Lpscale; /**< Phloem-conductance logistic slope (d-1). */
 	float Lxmin; /**< Parameter for computing the hydraulic conductance of xylem. */
 	float Lxscale; /**< Scaling parameter for computing the hydraulic conductance of xylem. */
 	float el0; /**< Default elasticity (bar), default value = 153.2. */
@@ -156,9 +170,9 @@ public module BerryComplex extends FruitService implements Configurable,Serializ
 	/**
 	 * Parameters for maximum uptake rates and scaling factors.
 	 */
-	public float Vmax_berry; /**< Maximum uptake rate of carbon per unit of dry mass (mgC/mgDM), default value = 2.5e-3. */
-	float Cscale; /**< Scaling factor for the function (unitless), default value = not applicable (na). */
-	public float Cstar; /**< Inflection point for sugar concentration describing the activity of an inhibitor. */
+	public float Vmax_berry; /**< Active sugar uptake capacity (g sugar/g dry mass/h). */
+	float Cscale; /**< Age-response logistic scale (h). */
+	public float Cstar; /**< Age-response inflection (h after full bloom). */
 	
 	/**
 	 * Grapevine yield estimation parameters.
@@ -345,7 +359,7 @@ public module BerryComplex extends FruitService implements Configurable,Serializ
 		solubleSugar = sugarConcentration_fruit * freshWeight;
 		malicAcid    = malicConcentration_fruit * freshWeight;
 		tartaricAcid = tartaricConcentration_fruit * freshWeight;
-		structuralBiomass = biomass - solubleSugar - malicAcid - tartaricAcid + seedDryWeight;
+		structuralBiomass = biomass - solubleSugar - malicAcid - tartaricAcid;
   		freshWeight = waterMass + biomass; 
 		carbon_total = biomass * CARBON_FRACTION_GLUCOSE;
 		waterContent = waterMass/freshWeight; //WATER_CONTENT_BERRY;  //pulp
@@ -424,7 +438,7 @@ public module BerryComplex extends FruitService implements Configurable,Serializ
 		solubleSugar = sugarConcentration_fruit * waterMass;
 		malicAcid    = malicConcentration_fruit * waterMass;
 		tartaricAcid = tartaricConcentration_fruit * waterMass;
-		structuralBiomass = biomass - solubleSugar - malicAcid - tartaricAcid + seedDryWeight;
+		structuralBiomass = biomass - solubleSugar - malicAcid - tartaricAcid;
   		freshWeight = waterMass + biomass; 
 		carbon_total = biomass * CARBON_FRACTION_GLUCOSE;
 		waterContent = waterMass/freshWeight; //WATER_CONTENT_BERRY;  //pulp
@@ -508,7 +522,7 @@ public module BerryComplex extends FruitService implements Configurable,Serializ
 		solubleSugar = sugarConcentration_fruit * waterMass;
 		malicAcid    = malicConcentration_fruit * waterMass;
 		tartaricAcid = tartaricConcentration_fruit * waterMass;
-		structuralBiomass = biomass - solubleSugar - malicAcid - tartaricAcid + seedDryWeight;
+		structuralBiomass = biomass - solubleSugar - malicAcid - tartaricAcid;
   		freshWeight = waterMass + biomass; 
 		carbon_total = biomass * CARBON_FRACTION_GLUCOSE;
 		waterContent = waterMass/freshWeight; //WATER_CONTENT_BERRY;  //pulp
@@ -565,6 +579,10 @@ public module BerryComplex extends FruitService implements Configurable,Serializ
 		ageHour = 120;
 		ageGdd = 5; 
 		length = 1e-3;
+		// The represented bunch owns berryNumPerBunch berries even when the
+		// optional phenology/yield calculation is disabled. Transport and
+		// per-berry growth must use the same multiplicity as its stock budget.
+		berryNum = berryNumPerBunch;
 		
 		//CARBON
 		seedDryWeight =  0.017/2;
@@ -579,7 +597,7 @@ public module BerryComplex extends FruitService implements Configurable,Serializ
 		solubleSugar = sugarConcentration_fruit * waterMass;
 		malicAcid    = malicConcentration_fruit * waterMass;
 		tartaricAcid = tartaricConcentration_fruit * waterMass;
-		structuralBiomass = biomass - solubleSugar - malicAcid - tartaricAcid + seedDryWeight;
+		structuralBiomass = biomass - solubleSugar - malicAcid - tartaricAcid;
   		freshWeight = waterMass + biomass; 
 		carbon_total = biomass * CARBON_FRACTION_GLUCOSE;
 		waterContent = waterMass/freshWeight; //WATER_CONTENT_BERRY;  //pulp
@@ -627,7 +645,7 @@ public module BerryComplex extends FruitService implements Configurable,Serializ
 		Ka = 1; //add a fake ka
 		//GENERATE RANDOM RACHIS LENGTH
 		for(int i:(0:berryNumPerBunch-1)) {
-		rachiesLength[i] = lognormal(lengthOfRachis_u, lengthOfRachis_sigma);
+		rachiesLength[i] = (developApple.PassivePhytomerCarbon.isQuoting() ? 0.0 : lognormal(lengthOfRachis_u, lengthOfRachis_sigma));
 		}
 		calcDimensions();
 
@@ -676,6 +694,9 @@ void updateInput()
 	{
 		this.ageD = berryModelInput[step][0];
 		this.ageHour = (int)(this.ageD)*24 + (int) berryModelInput[step][1];
+		// The vessel-input path skips calcAge(); advance days after veraison
+		// from the same one-hour step clock used by whole-plant fruit (days).
+		this.ageD_afver = FRUIT_AGE_AFTER_FULLBLOOM - BERRY_AGE_AT_VERASION + step * DT;
 		Ta = berryModelInput[step][2];  //This is a global parameters
 		rh = berryModelInput[step][3];  //This is a global parameters
 		this.sugarConcentration_phloem = berryModelInput[step][4];  
@@ -694,15 +715,21 @@ void updateInput()
 			}
 	   }
 	
-	  if (parentID <= 0) {  // Assuming 0 is an uninitialized ID
-		GrowingOrgan parentOrgan = (GrowingOrgan) first((* this (<--)+ Internode*));
-		if (parentOrgan != null) {
-			storeParentId(parentOrgan);
-			//this is based on the organ type of the current organ
-			parentOrgan.addChildFruitId(this.nodeID);
-			
+	  Internode owner = null;
+	  try {
+		if (parentID > 0) {
+			Organ storedParent = getParent();
+			if (storedParent instanceof Internode) owner = (Internode) storedParent;
+		} else {
+			owner = first((* this (<--)+ Internode*));
 		}
-	}
+	  } catch (RuntimeException e) {
+		// Keep legacy recovery best-effort; CTRAM retains strict owner validation.
+		owner = null;
+	  }
+	  if (owner != null && plantBaseID > 0L) {
+		storeReproductiveInternodeOwner(owner, plantBaseID);
+	  }
 	
 		//FineRoot rt = first((*fr:FineRoot, (fr.plantNumber == this.plantNumber)*));
 		waterPotential_xylem =  parentID > 0 ? getParent().waterPotential * 10 : -1.0; //convert from MPa to bar 
@@ -726,7 +753,8 @@ void updateInput()
 	  /* OVERALL FUNCTIONS TO CALCULATE CARBON DEMNAD */
 	@Override
 	void calcPTCTRAM(double sugarConcentration_phloem_input) 
-	{   
+	{
+		if(age<0.0) { clearInactiveBerryCarbon(); return; }
 		//need to fix this, the int[0] should be replaced by findinternode id
 		
 		
@@ -936,7 +964,7 @@ void updateInput()
 
 	@Override
 	double getDirectMassFlowCarbon(double sugarConcentration_phloem_input) {
-		if (!previousMassFlowCarbonInitialized) return 0.0;
+		if (age<0.0 || !previousMassFlowCarbonInitialized) return 0.0;
 		return laggedBerryMassFlowCarbon(previousMassFlowCarbon,
 			massFlowPhloemSugarReference, massFlowWaterFlowReference,
 			sugarConcentration_phloem_input);
@@ -945,7 +973,7 @@ void updateInput()
 	@Override
 	double getDirectMassFlowDerivativePhi(double cp,
 			double sugarConcentration_phloem_input) {
-		if (!previousMassFlowCarbonInitialized) return 0.0;
+		if (age<0.0 || !previousMassFlowCarbonInitialized) return 0.0;
 		return laggedBerryMassFlowDerivativePhi(previousMassFlowCarbon,
 			massFlowPhloemSugarReference, massFlowWaterFlowReference,
 			cp, sugarConcentration_phloem_input);
@@ -955,6 +983,7 @@ void updateInput()
 	
 	@Override	
 	void calcUnloading(double sugarConcentration_phloem_input) {
+		 if(age<0.0) { clearInactiveBerryCarbon(); return; }
 		 this.sugarConcentration_phloem = sugarConcentration_phloem_input;
 		 updateBerryImportPotentialChannels();
 
@@ -1292,16 +1321,13 @@ void updateInput()
 		double growth = berryInternalCarbonAfterCosts(unloadingPerFruit,
 			growthCost/berryNum, maintenanceDM, carbonMobilizationCost);  //growth cost calculated in all growing organ in relation to unloading
 		
-		double deltaBiomass = growth/CARBON_FRACTION_SUCROSE;   //mg
+		// The stored pulp-plus-skin carbon convention is glucose-equivalent at
+		// initialization and update. Invert that same fraction for incoming C;
+		// sucrose belongs only to transport-unit conversion, not retained mass.
+		double deltaBiomass = growth/CARBON_FRACTION_GLUCOSE;   // mg DM per fruit
 		
-		double Stot = biomass + seedDryWeight;
-		double dSstone = share1 * share2 * Math.exp(-share2 * Stot)/(1-share1 * share2 * Math.exp(-share2 * Stot))*deltaBiomass;
-		seedDryWeight += dSstone; 
-		SEED_FRESH_MASS = noysf1 + noysf2 * seedDryWeight;
-			
-		
-		deltaBiomass = deltaBiomass - dSstone;
-		//biomass exclude the stone/seed biomass
+		// Seeds are outside this active compartment. Retain their initialized
+		// metadata; no share1/share2 diversion may remove paid pulp carbon.
 		
 		biomass += deltaBiomass;
 			
@@ -1312,7 +1338,7 @@ void updateInput()
         malicAcid    = malicAcid + kmalic * deltaNonStructural - DegradationRateMalic * malicAcid * ((Ta-baseT)*DT); 
         tartaricAcid = tartaricAcid + ktartaric * deltaNonStructural;
 		
-        carbon_total = (biomass + seedDryWeight) * CARBON_FRACTION_GLUCOSE;
+        carbon_total = biomass * CARBON_FRACTION_GLUCOSE;
 
 		//water
 		respirationWater = rwtr * (growthCost + maintenanceDM) * mgTogram;  //gram
@@ -1419,6 +1445,7 @@ void updateInput()
 		//this.cpt = SOURCEcp - cpn * length * SOURCEj * Rs;
 		//this.cpb = SOURCEcp - (cpn - 1) * length * SOURCEj * Rs;
 		this.j = j;
+		if(age<0.0) { clearInactiveBerryCarbon(); return; }
 		try {
 			double initializedSugar = sugarFromCp(this.cpt);
 			calcPTCTRAM(initializedSugar);
@@ -1504,6 +1531,7 @@ void updateInput()
 	
 	// Update all attributes of fruit without ODE
 	void updateWithoutODE() {
+		if(age<0.0) { clearInactiveBerryCarbon(); return; }
 		
 		if(age >= 0) {
 			calcDimensions();
@@ -1544,6 +1572,8 @@ void updateInput()
 				// Install the accepted physical flux only after this fruit update succeeds.
 				commitBerryMassFlowReference(nextMassFlowCarbon,
 					sugarConcentration_phloem, waterUptake_phloem);
+				// Accepted fruit update: publish its water exchange (g H2O h-1 per berry x berryNum).
+				publishAcceptedWaterExchange(waterUptake_xylem, waterUptake_phloem, berryNum);
 			//if (printFlag) { println("Biomass: "+biomass + " sugar uptake: "+unloading); }
 				
 			//N balance
@@ -1571,12 +1601,20 @@ void updateInput()
 		/**searching and update state and pointer variables */
 		if(this.plantBaseID <= 0) { this.plantBaseID = first((* p:PlantBase, (p.plantNumber == this.plantNumber)*)).nodeID;} 
 		
-		if (parentID <= 0) {  // Assuming 0 is an uninitialized ID
-			GrowingOrgan parentOrgan = (GrowingOrgan) first((* this (<--)+ Internode*));
-			if (parentOrgan != null) {
-				this.parentID = parentOrgan.nodeID;
-				parentOrgan.addChildFruitId(this.nodeID);
+		Internode owner = null;
+		try {
+			if (parentID > 0) {
+				Organ storedParent = getParent();
+				if (storedParent instanceof Internode) owner = (Internode) storedParent;
+			} else {
+				owner = first((* this (<--)+ Internode*));
 			}
+		} catch (RuntimeException e) {
+			// Keep legacy recovery best-effort; CTRAM retains strict owner validation.
+			owner = null;
+		}
+		if (owner != null && plantBaseID > 0L) {
+			storeReproductiveInternodeOwner(owner, plantBaseID);
 		}
 		
 		updateWithoutODE();
@@ -1594,7 +1632,10 @@ void updateInput()
 	void initOutputFilePath() {
 		if(outputIndividualFruit == true) {
 			outputFilePath = PATH_OUTPUT + "P_" +plantNumber + "_F_" + this.ID  + ".output.csv";
-			initializeOutputFile(outputFilePath);			
+			// Quotation only prepares the path. The accepted develop action
+			// calls initiate_apex again and initializes its output file once.
+			if(!developApple.PassivePhytomerCarbon.isQuoting())
+				initializeOutputFile(outputFilePath);
 		}
 	}
 	
@@ -1614,6 +1655,11 @@ void updateInput()
 	public BerryComplex(ParametersFactory parametersFactory, int delta) {}
 
 	void initiate_pb(PlantBase pb, Internode N) {
+		plantBaseID = pb.getId();
+		plantNumber = pb.plantNumber;
+		border = pb.border;
+		organType = "Fruit";
+		storeReproductiveInternodeOwner(N, pb.getId());
 		initOutputFilePath();
 		initOutputHeaders();
 	}

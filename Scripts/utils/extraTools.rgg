@@ -353,7 +353,7 @@ static void calcSimTime() {
 //random integer function
 public static int random_int(int Min, int Max)
 {
-     return (int) (Math.random()*(Max-Min))+Min;
+     return (int) (utilityRng.nextDouble()*(Max-Min))+Min; // seeded run stream
 }
 
 
@@ -1209,7 +1209,7 @@ public static void modifyProperties(String input_params, String output_params, S
         double stdDev = mean * CV;
         
         // Instantiate a normal distribution with the calculated standard deviation
-        NormalDistribution fruit_nor = new NormalDistribution(mean, stdDev);
+        NormalDistribution fruit_nor = new NormalDistribution(utilityDistributionRng, mean, stdDev); // seeded run stream
         
         // Calculate the "95% CI" range
         double lowerBound = mean - (1.96 * stdDev);
@@ -1506,17 +1506,23 @@ public static void clearDirectory(File dir) {
 }
 
 
-/**
- * Get the timestamp for the given year, dayOfYear and hourOfDay in ISO date-time format.
+/** Literal hourly interval end minus 30 minutes; raw forcing fields remain unchanged.
+ * Only 0..23 end labels are supported. Convert D,24 to (D+1),00 upstream.
+ * Local standard time, without DST or an additional longitude clock shift.
  */
+public static LocalDateTime intervalEndMidpoint(int year, int dayOfYear, int hourOfDay) {
+    if (hourOfDay < 0 || hourOfDay > 23)
+        throw new IllegalArgumentException("Hourly climate end labels must be 0..23; convert D,24 to (D+1),00 upstream");
+    try {
+        return Year.of(year).atDay(dayOfYear).atTime(hourOfDay, 0).minusMinutes(30);
+    } catch (java.time.DateTimeException e) {
+        throw new IllegalArgumentException("Invalid hourly climate end-label date", e);
+    }
+}
+
+/** Representative physical midpoint; year/DOY/hour output fields retain end labels. */
 public static String getTimestamp(int year, int dayOfYear, int hourOfDay) {
-    final int FIXED_MINUTE = 30; // The model steps through outputting the hour average, so set minute to 30
-
-    // Convert dayOfYear to date (month and day)
-    Year y = Year.of(year);
-    LocalDateTime ld = y.atDay(dayOfYear).atTime(hourOfDay, FIXED_MINUTE);
-
-    return DateTimeFormatter.ISO_LOCAL_DATE_TIME.format(ld);
+    return DateTimeFormatter.ISO_LOCAL_DATE_TIME.format(intervalEndMidpoint(year, dayOfYear, hourOfDay));
 }
 
 
@@ -1562,6 +1568,7 @@ public static String getTimestamp(int year, int dayOfYear, int hourOfDay) {
  * 	double fUp  = SFT.getFparUp (year, doy, hour);
  */
 public class ShadingFactorTable implements Serializable {
+    private static final long serialVersionUID = -6590021293177821275L;
 
     private static final int IDX_FPAR_LOW = 0;
     private static final int IDX_FPAR_MID = 1;
@@ -1571,6 +1578,10 @@ public class ShadingFactorTable implements Serializable {
     private static final int IDX_FABS_FAR_RED = 5;
     private static final int VALUE_COUNT = 6;
 
+    // Donor provenance excludes missing/invalid cells that legacy getters map to1.
+    private Map canopyDonors = new LinkedHashMap();
+    private double[][][] donorSum = new double[367][24][3];
+    private int[][][] donorCount = new int[367][24][3];
     private int[] keys = new int[0];
     private double[][] vals = new double[0][];
     private boolean loaded = false;
@@ -1587,6 +1598,9 @@ public class ShadingFactorTable implements Serializable {
         ArrayList valList = new ArrayList();
         int debugRowsPrinted = 0;
 
+        canopyDonors = new LinkedHashMap();
+        donorSum = new double[367][24][3];
+        donorCount = new int[367][24][3];
         keys = new int[0];
         vals = new double[0][];
         loaded = false;
@@ -1640,6 +1654,14 @@ public class ShadingFactorTable implements Serializable {
 
                 double[] row = parseRowValues(t, headerMap);
                 int k = serializeHour(year, doy, hour);
+                double[] donors = parseCanopyDonors(t, headerMap);
+                canopyDonors.put(Integer.valueOf(k), donors);
+                for (int c = 0; c < 3; c++) {
+                    if (!Double.isNaN(donors[c])) {
+                        donorSum[doy][hour][c] += donors[c];
+                        donorCount[doy][hour][c]++;
+                    }
+                }
                 if (printFlag && debugRowsPrinted < 3) {
                     println(formatDebugRow("[SFT] parsed", year, doy, hour, row));
                     debugRowsPrinted++;
@@ -1706,6 +1728,63 @@ public class ShadingFactorTable implements Serializable {
     public double getFabsLowRatio(int y, int d, int h) { return getValues(y, d, h)[IDX_FPAR_LOW]; }
     public double getFabsMidRatio(int y, int d, int h) { return getValues(y, d, h)[IDX_FPAR_MID]; }
     public double getFabsUpRatio(int y, int d, int h) { return getValues(y, d, h)[IDX_FPAR_UP]; }
+
+    /** Active ray-traced canopy policy, not a change to the source table.
+     * Returns three dimensionless ratios followed by their donor hours (-1 means unchanged).
+     * Only exact zero is imputed. Search the same day, with linear hour distance and
+     * earlier-hour ties. Exact-year targets use exact-year donors; otherwise use the
+     * cross-year DOY/hour means of valid nonnegative source cells. Never invent a donor from day/hour averages.
+     * Positive values (including >1), nonzero invalid values and no-donor zeros survive.
+     */
+    public double[] resolveActiveCanopyFactors(int year, int doy, int hour, boolean activeRayTrace) {
+        double[] original = getValues(year, doy, hour);
+        double[] result = new double[] {original[0], original[1], original[2], -1, -1, -1};
+        if (!activeRayTrace || !loaded || doy < 1 || doy > 366 || hour < 0 || hour > 23) return result;
+        // Old serialized tables lack donor provenance. Keep raw values until reloaded.
+        if (canopyDonors == null || donorSum == null || donorCount == null) return result;
+        boolean exactYear = Arrays.binarySearch(keys, serializeHour(year, doy, hour)) >= 0;
+        // A target without a DOY/hour record is not evidence for a temporal zero.
+        if (!exactYear && cntDOYHour[doy][hour] == 0) return result;
+        for (int layer = 0; layer < 3; layer++) {
+            if (original[layer] != 0.0) continue;
+            int bestDistance = 25;
+            for (int donorHour = 0; donorHour < 24; donorHour++) {
+                if (donorHour == hour) continue;
+                double donor = Double.NaN;
+                if (exactYear) {
+                    double[] known = (double[])canopyDonors.get(Integer.valueOf(serializeHour(year, doy, donorHour)));
+                    if (known != null) donor = known[layer];
+                } else {
+                    int count = donorCount[doy][donorHour][layer];
+                    if (count > 0) donor = donorSum[doy][donorHour][layer] / count;
+                }
+                int distance = Math.abs(donorHour - hour);
+                if (donor > 0 && !Double.isNaN(donor) && !Double.isInfinite(donor)
+                    && distance < bestDistance) {
+                    result[layer] = donor;
+                    result[layer + 3] = donorHour;
+                    bestDistance = distance;
+                }
+            }
+        }
+        return result;
+    }
+
+    private double[] parseCanopyDonors(String[] tokens, Map headerMap) {
+        double[] donors = new double[] {Double.NaN, Double.NaN, Double.NaN};
+        String[][] names = new String[][] {{"fparlowratio", "fparlow"}, {"fparmidratio", "fparmid"}, {"fparupratio", "fparup"}};
+        for (int i = 0; i < 3; i++) {
+            // Match the supported headerless layouts in parseRowValues.
+            int canopyStart = tokens.length >= 11 ? 5 : 3;
+            Integer column = headerMap == null ? (tokens.length >= 6 ? Integer.valueOf(i + canopyStart) : null) : findHeaderIndex(headerMap, names[i]);
+            if (column == null || column.intValue() < 0 || column.intValue() >= tokens.length) continue;
+            try {
+                double value = Double.parseDouble(tokens[column.intValue()]);
+                if (value >= 0 && !Double.isNaN(value) && !Double.isInfinite(value)) donors[i] = value;
+            } catch (NumberFormatException invalid) { /* Missing is not a measured donor. */ }
+        }
+        return donors;
+    }
 
     private double[] getValues(int year, int doy, int hour) {
         if (!loaded || keys.length == 0) return defaultValues();
@@ -2227,6 +2306,8 @@ static void writeLeafExpansionDiagnostic(Leaf lf) {
 	row.leafStarchCarbonMgCPerGDM = (lf.biomass > 0.0)
 		? 1000.0 * lf.starchCarbon / lf.biomass : 0.0;
 	row.leafMaintenanceDemandMgC = lf.leafMaintenanceDemandMgC;
+	row.leafRealisedMaintenanceMgC = lf.leafRealisedMaintenanceMgC;
+	row.leafUnmetMaintenanceMgC = lf.leafUnmetMaintenanceMgC;
 	row.leafMaintenanceFromSolubleMgC = lf.leafMaintenanceFromSolubleMgC;
 	row.leafMaintenanceFromStarchMgC = lf.leafMaintenanceFromStarchMgC;
 	row.leafMaintenanceFromPhloemMgC = lf.leafMaintenanceFromPhloemMgC;
@@ -2239,6 +2320,26 @@ static void writeLeafExpansionDiagnostic(Leaf lf) {
 		lf.leafPotentialLoadingPerStructuralCPerHour;
 	row.leafCarbonPreparationCount = lf.leafCarbonPreparationCount;
 	row.globalRadiation = globalRadiation;
+	row.leafStructuralDryMass = lf.structuralBiomass;
+	row.leafTotalDryMassEquivalent = lf.totalBiomass;
+	row.leafNSCDryMassEquivalent = lf.nscBiomassEquivalent;
+	row.leafStructuralLMA = lf.structuralLMA;
+	row.leafTotalLMA = lf.totalLMA;
+	row.leafStructuralSLA = lf.structuralSLA;
+	row.leafTotalSLA = lf.totalSLA;
+	row.leafOptionalNSCImportMgC = lf.reserveDM;
+	row.leafRetainedStructuralCMgC = lf.structureDM - lf.growthCost;
+	row.leafOptionalNSCCapacityMgC = lf.leafOptionalStorageCapacityMgC();
+	row.leafAllocationCarbonClosureResidualMgC =
+		lf.leafAllocationCarbonClosureResidualMgC;
+	row.ppfdHistoryCount = lf.ppfdCount;
+	row.ppfdWorkingMean = lf.getPPFD10();
+	row.ppfdHistorySource = lf.getPPFDHistorySource();
+	row.morphologicalLMATarget = lf.LMA;
+	row.constructionLMATarget = lf.constructionLMATarget();
+	row.grossConstructionDemandMgC = lf.structureDM;
+	row.growthRespirationMgC = lf.growthCost;
+	row.morphologicalLMALocked = lf.LMA_locked;
 
 	DiagnosticTableCoordinator.writeLeafExpansion(row);
 }

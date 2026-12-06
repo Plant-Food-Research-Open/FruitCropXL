@@ -14,6 +14,8 @@ import static structuralRoot.*;
 import static flowerBase.*;
 import static berryComplex.*;
 import static virtualFruit.*;
+import static initialConditions.*;
+import static developApple.*;
 
 /**
  * Common-pool whole-plant carbon-allocation service.
@@ -22,6 +24,13 @@ import static virtualFruit.*;
  * Graph-resolved CTRAM transport remains implemented by carbonTransport.
  * Persistent concentration history and diagnostics remain on {@link PlantBase}.
  */
+
+/** The pool problem itself has no bracket, feasible point or closing root.
+ * Still an IllegalStateException for existing callers; the opt-in lagged path
+ * may answer only this type with the exact solver. */
+private class PoolSolveFailure extends IllegalStateException {
+	PoolSolveFailure(String message) { super(message); }
+}
 
 private class PhloemConcentrationCandidateException extends RuntimeException {
 	private final double x;
@@ -50,25 +59,42 @@ private class PhloemConcentrationCandidateException extends RuntimeException {
  */
 	private class PhloemSugarConcentrationResidual implements UnivariateFunction {
 		private PlantBase pb;
+		private boolean nativeDomainRejected;
 
 		PhloemSugarConcentrationResidual(PlantBase pb) {
 			this.pb = pb;
 		}
+		private void evaluateOrgan(GrowingOrgan organ,double sugar) {
+			try {
+                organ.prepareActualCarbonExchange(sugar);
+                // Native fruit preparation freezes the hour; common-pool trials
+                // must also install the integrated exchange at this candidate.
+                if(organ instanceof VirtualFruit && ((VirtualFruit)organ).hasNativeCarbonContract())
+                    organ.actualCarbonExchange(sugar);
+            }
+			catch(JFruit2CarbonAudit.NativeFruitDomainException rejected) { nativeDomainRejected=true; }
+		}
 		public double value(double sugarConcentration) {
+		nativeDomainRejected=false;
+        // Annual internode allometry reads candidate leaf construction demand.
+        // Install every leaf at this sugar before evaluating dependent organs.
+        for(Leaf poolLeaf : (* commonPoolLeaf:Leaf, (commonPoolLeaf.plantNumber==pb.plantNumber) *))
+            evaluateOrgan(poolLeaf,sugarConcentration);
 		[
 		 	//It is not safe to use cocurrent solve method for the catask here
 		 	//not multithread safe.
-			g:GrowingOrgan, (g.plantNumber == pb.plantNumber && !(g instanceof FruitService) )::> 
+			g:GrowingOrgan, (g.plantNumber == pb.plantNumber && !(g instanceof FruitService) && !(g instanceof Leaf) )::>
 			 {
-				 g.updateCarbonAllocation(sugarConcentration);
+				 evaluateOrgan(g,sugarConcentration);
 			 }
 		
-			b:FruitService, (b.plantNumber == pb.plantNumber && b.age > 0)::>  //directly calling Growing organ did not update the fruit carbon PT variables?
+			b:FruitService, (b.plantNumber == pb.plantNumber && b.age >= 0)::>  //directly calling Growing organ did not update the fruit carbon PT variables?
 			 {
-				b.updateCarbonAllocation(sugarConcentration);
+				evaluateOrgan(b,sugarConcentration);
 			} 
 		 ]
-		
+		if(nativeDomainRejected) return Double.NaN;
+
 		//double fruitnumber = count((* b:FruitService, (b.plantNumber == pb.plantNumber)*));
 		//double individualfruit = mean((* b:FruitService, (b.plantNumber == pb.plantNumber)*)[unloadingPerFruit]);
 		pb.fruitUnloading = sum((* b:FruitService, (b.plantNumber == pb.plantNumber)*).unloading);
@@ -80,10 +106,12 @@ private class PhloemConcentrationCandidateException extends RuntimeException {
 		
 		pb.totalUnloading = sum((* g:GrowingOrgan, (g.plantNumber == pb.plantNumber && 
 							  !(g instanceof FruitService))*).unloading) + pb.fruitUnloading;
+
 	
 		//the difference between loading and unloading
 		// target for the solvers
 		double y = pb.totalLoading - pb.totalLeakage - pb.totalUnloading;
+		if(!Double.isFinite(y)) throw new IllegalStateException("Nonfinite common-pool exchange outside native domain rejection");
 		
 		 if (sugarConcentration < 0) {
 		   throw new PhloemConcentrationCandidateException(sugarConcentration);
@@ -423,15 +451,233 @@ private static PhloemSolveResult tryBracketedSolve(UnivariateFunction function, 
         if (!result.acceptable) {
             result.rejectionReason = "residual or bounds acceptance failed";
         }
-    } catch (Exception ex) {
+    } catch (org.apache.commons.math3.exception.MathIllegalArgumentException ex) {
+        result.rejectionReason = "solver exception: " + ex.getMessage();
+    } catch (org.apache.commons.math3.exception.MathIllegalStateException ex) {
         result.rejectionReason = "solver exception: " + ex.getMessage();
     }
     return result;
 }
 
+/** Opt-in common-pool allocation with parent-relayed apex NSC uptake.
+ * Maintenance and apex demand compete at maintenance-like affinity; no strict reservation.
+ * Quantized roots settle on the affordable side, retaining the real nonnegative remainder.
+ */
+public static double calcPriorityBirthPhloemConcentration(PlantBase pb) {
+    PassivePhytomerCarbon.prepare(pb);
+    PassivePhytomerCarbon.Ledger book=PassivePhytomerCarbon.ledger(pb);
+    if (book.allocationStep==step) return pb.sugarConcentration_phloem;
+    UnivariateFunction residual=new PhloemSugarConcentrationResidual(pb);
+    double[] solved=solvePriorityBirthPool(pb,residual);
+    return commitPriorityBirthPool(pb,solved[0],solved[1]);
+}
+
+/** Affordable-side apex solve. Returns {sugar, actual remainder mg C, tolerance mg C};
+ * organ trial fields hold the returned point. No ledger, history or output changes. */
+private static double[] solvePriorityBirthPool(PlantBase pb,UnivariateFunction residual) {
+    double lower=0.0,upper=1.0;
+    double low=actualPoolRemainder(pb,residual,lower);
+    boolean zeroDomainRejected=Double.isNaN(low);
+    if(zeroDomainRejected) {
+        double feasible=findFinitePoolConcentration(residual,pb.sugarConcentration_phloem_pre);
+        lower=poolDomainBoundary(residual,0.0,feasible);
+        low=actualPoolRemainder(pb,residual,lower);
+    }
+    if (!isFiniteNumber(low) || low<0.0) {
+        reportUnfundedPoolBoundary(pb,lower,low,zeroDomainRejected);
+        throw new PoolSolveFailure("Unfunded zero-sugar carbon boundary: "+low);
+    }
+    double tolerance=Math.max(1e-9,4.0*Math.ulp((float)Math.abs(pb.totalLoading)));
+    double high=actualPoolRemainder(pb,residual,upper);
+    if(Double.isNaN(high)) { upper=poolDomainBoundary(residual,1.0,lower); high=actualPoolRemainder(pb,residual,upper); }
+    if (!Double.isFinite(high) || high>tolerance) throw new PoolSolveFailure("Apex carbon solve has no upper bracket");
+    // Always retain the actually affordable side. No proportional-subtraction cancellation or negative clipping.
+    if (low>tolerance) {
+        for (int k=0;k<100;k++) {
+            double middle=(lower+upper)*0.5;
+            double value=actualPoolRemainder(pb,residual,middle);
+            if (!isFiniteNumber(value)) throw new IllegalStateException("Nonfinite apex carbon residual");
+            if (value>=0.0) {lower=middle;low=value;} else upper=middle;
+            if (low<=tolerance || Math.nextUp(lower)>=upper) break;
+        }
+    }
+    double accepted=actualPoolRemainder(pb,residual,lower);
+    if (accepted<0.0 || accepted>tolerance) throw new PoolSolveFailure("Apex carbon solve did not close: "+accepted
+        +" mg C; tolerance="+tolerance+" mg C; sugar bracket=["+lower+", "+upper+"]");
+    return new double[] {lower,accepted,tolerance};
+}
+
+/** The single accepted apex settlement of a plant-hour: sugar history, apex
+ * funding, settlement remainder and partition outputs. */
+private static double commitPriorityBirthPool(PlantBase pb,double lower,double accepted) {
+    PassivePhytomerCarbon.Ledger book=PassivePhytomerCarbon.ledger(pb);
+    pb.sugarConcentration_phloem=lower;pb.sugarConcentration_phloem_pre=lower;
+    PassivePhytomerCarbon.acceptFunding(pb,lower,false);
+    book.stepSettlementRemainder=accepted;book.settlementRemainder+=accepted;
+    updateCarbonPartition(pb);
+    return lower;
+}
+
+/** Evaluate the actual float-backed exchanges with a double accumulation. */
+/** Installed candidate only: totals use the guard's exact organ accumulation.
+ * Components are a decomposition, never additional charges to unloading. */
+private static void reportUnfundedPoolBoundary(PlantBase pb,double effective,double remainder,boolean zeroRejected) {
+    println("[pool-boundary] step="+step+" plant="+pb.plantNumber
+        +" options="+FILE_NAME_MODEL_OPTIONS+" parameters="+FILE_NAME_PLANT_PARAMETERS
+        +" requestedSugar=0.0 effectiveSugar="+effective+" zeroNativeDomainRejected="+zeroRejected
+        +" candidateValid="+isFiniteNumber(remainder)+" remainder_mgC="+remainder
+        +" tolerance_mgC="+Math.max(1e-9,4.0*Math.ulp((float)Math.abs(pb.totalLoading))));
+    if (!isFiniteNumber(remainder)) return; // Rejected callbacks may leave stale exchange fields.
+    double loading=0.0,leakage=0.0,unloading=0.0,check=0.0;
+    java.util.List stems=new java.util.ArrayList();
+    for (GrowingOrgan organ : (* boundaryOrgan:GrowingOrgan, (boundaryOrgan.plantNumber==pb.plantNumber) *)) {
+        loading+=organ.loading;leakage+=organ.leakage;unloading+=organ.unloading;
+        check+=(double)organ.loading-(double)organ.leakage-organ.unloading;
+        println("[pool-boundary-organ] id="+organ.getId()+" type="+organ.getClass().getSimpleName()
+            +" loading="+organ.loading+" leakage="+organ.leakage+" unloading="+organ.unloading
+            +" structure="+organ.structureDM+" secondary="+organ.structureDM_SEC
+            +" maintenance="+organ.maintenanceDM+" reserve="+organ.reserveDM
+            +" apexRelay="+PassivePhytomerCarbon.relayUptake(organ,effective)
+            +" units=mgC_per_hour componentsAlreadyInUnloading=true");
+        if (organ instanceof Internode) stems.add(organ);
+    }
+    println("[pool-boundary-total] loading="+loading+" leakage="+leakage+" unloading="+unloading
+        +" exactRemainder="+check+" units=mgC_per_hour fruitAndApexAlreadyInUnloading=true");
+    for (int rank=0;rank<5 && !stems.isEmpty();rank++) {
+        int best=0;
+        for(int j=1;j<stems.size();j++)
+            if(((Internode)stems.get(j)).unloading>((Internode)stems.get(best)).unloading) best=j;
+        Internode stem=(Internode)stems.remove(best);
+        println("[pool-boundary-internode] "+stem.leafAllometryBoundaryDiagnostic());
+    }
+}
+
+private static double actualPoolRemainder(PlantBase pb,UnivariateFunction residual,double sugar) {
+    if(Double.isNaN(residual.value(sugar))) return Double.NaN;
+    double result=CarbonHourIntegrity.sourceRemainder(pb);
+    if(!Double.isFinite(result)) throw new IllegalStateException("Nonfinite common-pool carbon residual");
+    return result;
+}
+
+/** Find a valid native forcing point without declaring invalid physiology a flux. */
+public static double findFinitePoolConcentration(UnivariateFunction residual,double preferred) {
+    double center=Double.isFinite(preferred) ? clampPhloemValue(preferred,0.0,1.0) : 0.0;
+    if(Double.isFinite(residual.value(center))) return center;
+    if(Double.isFinite(residual.value(1.0))) return 1.0;
+    if(Double.isFinite(residual.value(0.0))) return 0.0;
+    for(int sample=1;sample<256;sample++) {
+        double candidate=sample/256.0;
+        if(Double.isFinite(residual.value(candidate))) return candidate;
+    }
+    throw new PoolSolveFailure("No finite native common-pool forcing point");
+}
+
+/** Retain the valid side of a known invalid/valid native forcing boundary. */
+public static double poolDomainBoundary(UnivariateFunction residual,double invalid,double valid) {
+    if(!Double.isFinite(residual.value(valid))) throw new PoolSolveFailure("Missing feasible native domain endpoint");
+    for(int attempt=0;attempt<80;attempt++) {
+        double middle=invalid+(valid-invalid)*0.5;
+        if(middle==invalid || middle==valid) break;
+        if(Double.isFinite(residual.value(middle))) valid=middle; else invalid=middle;
+    }
+    residual.value(valid);
+    return valid;
+}
+
+/** Refine the selected legacy root without accepting an unfunded signed residual.
+ * The local bracket retains the selected concentration branch where possible.
+ * Only the actual nonnegative quantization remainder enters physical inventory.
+ */
+public static double polishAffordablePoolConcentration(PlantBase pb,UnivariateFunction residual,double selected) {
+    double tolerance=CarbonHourIntegrity.sourceTolerance(pb);
+    double chosen=clampPhloemValue(selected,0.0,1.0);
+    double value=actualPoolRemainder(pb,residual,chosen);
+    if(Double.isNaN(value)) {
+        chosen=findFinitePoolConcentration(residual,chosen);
+        value=actualPoolRemainder(pb,residual,chosen);
+    }
+    if(value>=0.0 && value<=tolerance) return chosen;
+    double lower=chosen,upper=chosen,low=value,high=value;
+    double distance=Math.max(1e-9,Math.abs(chosen)*1e-5);
+    for(int attempt=0;attempt<64 && !(low>=0.0 && high<=0.0);attempt++) {
+        if(low<0.0) {
+            double previousLower=lower;
+            lower=Math.max(0.0,chosen-distance);
+            low=actualPoolRemainder(pb,residual,lower);
+            if(Double.isNaN(low)) {
+                lower=poolDomainBoundary(residual,lower,previousLower);
+                low=actualPoolRemainder(pb,residual,lower);
+                if(low<0.0) throw new PoolSolveFailure("Native fruit minimum feasible import is unfunded");
+            }
+        }
+        if(high>0.0) {
+            double previousUpper=upper;
+            upper=Math.min(1.0,chosen+distance);
+            high=actualPoolRemainder(pb,residual,upper);
+            if(Double.isNaN(high)) {
+                upper=poolDomainBoundary(residual,upper,previousUpper);
+                high=actualPoolRemainder(pb,residual,upper);
+                if(high>0.0) throw new PoolSolveFailure("Native fruit domain has no funded upper root bracket");
+            }
+        }
+        distance*=2.0;
+    }
+    if(low<0.0 || high>0.0) throw new PoolSolveFailure("No affordable common-pool carbon bracket: lower="+low+" upper="+high);
+    for(int attempt=0;attempt<128 && low>tolerance;attempt++) {
+        double middle=lower+(upper-lower)*0.5;
+        if(middle==lower || middle==upper) break;
+        double candidate=actualPoolRemainder(pb,residual,middle);
+        if(Double.isNaN(candidate)) throw new PoolSolveFailure("Disconnected native common-pool root bracket");
+        if(candidate>=0.0) { lower=middle; low=candidate; } else upper=middle;
+    }
+    double accepted=actualPoolRemainder(pb,residual,lower);
+    if(accepted<0.0 || accepted>tolerance)
+        throw new PoolSolveFailure("Common-pool carbon solve did not close: "+accepted);
+    return lower;
+}
+
+/** Root selection of one legacy common-pool solve, before any settlement. */
+private class PoolSelection {
+    double value = Double.NaN;          // selected and polished sugar, g sugar g-1 sap
+    double previousValue = Double.NaN;
+    double residualTolerance, fallbackResidualToleranceMultiplier, flatEpsilon;
+    String resolutionPath = "", acceptedSource = "";
+    boolean fallbackUsed = false, emergency = false;
+    String debugHead = null, debugFallback = null;
+}
+
 public static double calcPhloemSugarConcentration(PlantBase pb) {
     try {
+        long started=System.nanoTime();
+        long nativeBefore=JFruit2CarbonAudit.Counters.nativeSteps;
+        if (tryLaggedFruitCommonPool(pb)) return pb.sugarConcentration_phloem;
+	    if (passivePhytomerBirth) {
+            double settled=calcPriorityBirthPhloemConcentration(pb);
+            reportExactFruitExchange(pb,started,nativeBefore);
+            return settled;
+        }
         UnivariateFunction function = new PhloemSugarConcentrationResidual(pb);
+        commitPoolSelection(pb,selectPoolConcentration(pb,function));
+        reportExactFruitExchange(pb,started,nativeBefore);
+    } catch (Exception e) {
+        CarbonHourIntegrity.fail(pb,"unresolved_common_pool_carbon");
+        println("Error in calcphloemSugarConcentration: " + e.getMessage());
+        throw new RuntimeException("Exception encountered in calcphloemSugarConcentration", e);
+    }
+
+    return pb.sugarConcentration_phloem;
+}
+
+/** Existing multi-stage root scan, selection policy and affordable polishing.
+ * Organ trial fields hold the returned point; nothing is settled or counted
+ * and no accepted sugar is written here (see commitPoolSelection). Only the
+ * legacy step-1 start value and idempotent search-range repairs touch the plant. */
+private static PoolSelection selectPoolConcentration(PlantBase pb, UnivariateFunction function) {
+        boolean emergency = false;
+        // Legacy pool preparation lives in updateCarbonAllocation. Populate PT
+        // once before freezing its numeric scale; initialized Apple PT may be zero.
+        findFinitePoolConcentration(function,pb.sugarConcentration_phloem_pre);
+        CarbonHourIntegrity.prepare(pb);
 
         int maxEval = 1200;
         double solverAbsoluteAccuracy = 1.0e-6;
@@ -744,11 +990,43 @@ public static double calcPhloemSugarConcentration(PlantBase pb) {
             accepted.converged = true;
             accepted.acceptable = isFiniteNumber(accepted.residual);
             fallbackUsed = true;
-            pb.phloemSolverFailureCount++;
+            emergency = true;
         }
 
         double acceptedValue = clampPhloemValue(accepted.value, pb.broadLower, pb.broadUpper);
-        double acceptedResidual = finalizePhloemSugarState(pb, function, acceptedValue);
+        acceptedValue=polishAffordablePoolConcentration(pb,function,acceptedValue);
+        PoolSelection selection=new PoolSelection();
+        selection.value=acceptedValue; selection.previousValue=previousValue;
+        selection.residualTolerance=residualTolerance;
+        selection.fallbackResidualToleranceMultiplier=fallbackResidualToleranceMultiplier;
+        selection.flatEpsilon=flatEpsilon;
+        selection.resolutionPath=resolutionPath; selection.acceptedSource=accepted.source;
+        selection.fallbackUsed=fallbackUsed; selection.emergency=emergency;
+        if(debug) {
+            String bestExactSummary = (bestExactCandidate == null) ? "none" : (bestExactCandidate.source + ":value=" + bestExactCandidate.value + ",residual=" + bestExactCandidate.residual + ",distanceToPrevious=" + bestExactCandidate.distanceToPrevious + ",warnLow=" + bestExactCandidate.warningLowFraction + ",warnDelta=" + bestExactCandidate.warningLargeDelta);
+            String bestFallbackSummary = (bestFallbackNear == null && bestFallback == null) ? "none" : ((bestFallbackNear != null ? bestFallbackNear : bestFallback).source + ":value=" + (bestFallbackNear != null ? bestFallbackNear.value : bestFallback.value) + ",residual=" + (bestFallbackNear != null ? bestFallbackNear.residual : bestFallback.residual));
+            selection.debugHead = ", acceptedSelectedByNearEqualDistance=" + accepted.selectedByNearEqualDistance + ", acceptedWarningLowFraction=" + accepted.warningLowFraction + ", acceptedWarningDelta=" + accepted.warningLargeDelta + ", fallbackUsed=" + fallbackUsed + ", signChangeIntervalsFound=" + signChangeIntervalsFound + ", exactCandidatesSolved=" + exactCandidatesSolved + ", multipleExactCandidates=" + (exactCandidatesSolved > 1) + ", bestExactCandidate=" + bestExactSummary + ", bestFallbackCandidate=" + bestFallbackSummary + ", plateauBreakActive=" + plateauBreakActive;
+            if (fallbackUsed || "previous value emergency fallback".equals(resolutionPath)) {
+                selection.debugFallback = "Phloem fallback diurnalAmplitude=" + diurnalAmplitude + ", shapeNow=" + diurnalShapeNow + ", shapePrev=" + diurnalShapePrev + ", shapeDelta=" + diurnalShapeDelta + ", diurnalDelta=" + diurnalDelta + ", diurnalDeltaCandidate=" + diurnalDeltaCandidate + ", diurnalTarget=" + diurnalTarget + ", plateauBreakCandidate=" + plateauBreakCandidate
+                    + "\nPhloem fallback diagnostics:\n" + fallbackDiagnostics.toString();
+            }
+        }
+        return selection;
+}
+
+/** The single accepted settlement of a plant-hour: source settlement, solver
+ * outcome counters, partition outputs and plant sugar history. */
+private static void commitPoolSelection(PlantBase pb, PoolSelection selection) {
+        double acceptedValue=selection.value, previousValue=selection.previousValue;
+        double residualTolerance=selection.residualTolerance;
+        double fallbackResidualToleranceMultiplier=selection.fallbackResidualToleranceMultiplier;
+        double flatEpsilon=selection.flatEpsilon;
+        String resolutionPath=selection.resolutionPath;
+        boolean fallbackUsed=selection.fallbackUsed;
+        double acceptedResidual=CarbonHourIntegrity.sourceRemainder(pb);
+        CarbonHourIntegrity.acceptSettlement(pb);
+        updateCarbonPartition(pb);
+        if (selection.emergency) pb.phloemSolverFailureCount++;
 
         if ("exact solve accepted".equals(resolutionPath) || "expanded-range exact solve accepted".equals(resolutionPath) || "grid-scan local solve accepted".equals(resolutionPath)) {
             pb.phloemConsecutiveFallbackCount = 0;
@@ -761,10 +1039,10 @@ public static double calcPhloemSugarConcentration(PlantBase pb) {
             } else {
                 pb.phloemConsecutiveFlatFallbackCount = 0;
             }
-            if (fallbackUsed && accepted.source != null && accepted.source.startsWith("diurnal")) {
+            if (fallbackUsed && selection.acceptedSource != null && selection.acceptedSource.startsWith("diurnal")) {
                 pb.phloemDiurnalFallbackWinCount++;
             }
-            if (fallbackUsed && "plateauBreakCandidate".equals(accepted.source)) {
+            if (fallbackUsed && "plateauBreakCandidate".equals(selection.acceptedSource)) {
                 pb.phloemPlateauBreakWinCount++;
             }
         }
@@ -780,13 +1058,8 @@ public static double calcPhloemSugarConcentration(PlantBase pb) {
         }
 
         if(debug) {
-            String bestExactSummary = (bestExactCandidate == null) ? "none" : (bestExactCandidate.source + ":value=" + bestExactCandidate.value + ",residual=" + bestExactCandidate.residual + ",distanceToPrevious=" + bestExactCandidate.distanceToPrevious + ",warnLow=" + bestExactCandidate.warningLowFraction + ",warnDelta=" + bestExactCandidate.warningLargeDelta);
-            String bestFallbackSummary = (bestFallbackNear == null && bestFallback == null) ? "none" : ((bestFallbackNear != null ? bestFallbackNear : bestFallback).source + ":value=" + (bestFallbackNear != null ? bestFallbackNear.value : bestFallback.value) + ",residual=" + (bestFallbackNear != null ? bestFallbackNear.residual : bestFallback.residual));
-            println("Phloem solver path=" + resolutionPath + ", previousValue=" + previousValue + ", acceptedValue=" + acceptedValue + ", acceptedResidual=" + acceptedResidual + ", acceptedSource=" + accepted.source + ", acceptedDistanceToPrevious=" + Math.abs(acceptedValue - previousValue) + ", acceptedSelectedByNearEqualDistance=" + accepted.selectedByNearEqualDistance + ", acceptedWarningLowFraction=" + accepted.warningLowFraction + ", acceptedWarningDelta=" + accepted.warningLargeDelta + ", fallbackUsed=" + fallbackUsed + ", signChangeIntervalsFound=" + signChangeIntervalsFound + ", exactCandidatesSolved=" + exactCandidatesSolved + ", multipleExactCandidates=" + (exactCandidatesSolved > 1) + ", bestExactCandidate=" + bestExactSummary + ", bestFallbackCandidate=" + bestFallbackSummary + ", plateauBreakActive=" + plateauBreakActive + ", failureCount=" + pb.phloemSolverFailureCount + ", unresolvedCount=" + pb.phloemConsecutiveUnresolvedCount);
-            if (fallbackUsed || "previous value emergency fallback".equals(resolutionPath)) {
-                println("Phloem fallback diurnalAmplitude=" + diurnalAmplitude + ", shapeNow=" + diurnalShapeNow + ", shapePrev=" + diurnalShapePrev + ", shapeDelta=" + diurnalShapeDelta + ", diurnalDelta=" + diurnalDelta + ", diurnalDeltaCandidate=" + diurnalDeltaCandidate + ", diurnalTarget=" + diurnalTarget + ", plateauBreakCandidate=" + plateauBreakCandidate);
-                println("Phloem fallback diagnostics:\n" + fallbackDiagnostics.toString());
-            }
+            println("Phloem solver path=" + resolutionPath + ", previousValue=" + previousValue + ", acceptedValue=" + acceptedValue + ", acceptedResidual=" + acceptedResidual + ", acceptedSource=" + selection.acceptedSource + ", acceptedDistanceToPrevious=" + Math.abs(acceptedValue - previousValue) + selection.debugHead + ", failureCount=" + pb.phloemSolverFailureCount + ", unresolvedCount=" + pb.phloemConsecutiveUnresolvedCount);
+            if (selection.debugFallback != null) println(selection.debugFallback);
             checkForNaN(printFlag,
                 "sugarConcentration", acceptedValue,
                 "totalLoading", pb.totalLoading,
@@ -805,13 +1078,190 @@ public static double calcPhloemSugarConcentration(PlantBase pb) {
 
         pb.sugarConcentration_phloem = acceptedValue;
         pb.sugarConcentration_phloem_pre = acceptedValue;
+}
 
-    } catch (Exception e) {
-        println("Error in calcphloemSugarConcentration: " + e.getMessage());
-        throw new RuntimeException("Exception encountered in calcphloemSugarConcentration", e);
+/** Supported native VirtualFruit evaluated by this plant's common-pool residual. */
+private static java.util.ArrayList nativeCommonPoolFruits(PlantBase pb) {
+    java.util.ArrayList fruits=new java.util.ArrayList();
+    for(FruitService laggedPoolFruit : (* laggedPoolFruitService:FruitService,
+            (laggedPoolFruitService.plantNumber==pb.plantNumber && laggedPoolFruitService.age>=0) *))
+        if(laggedPoolFruit instanceof VirtualFruit && ((VirtualFruit)laggedPoolFruit).isCommonPoolNativeFruit())
+            fruits.add(laggedPoolFruit);
+    return fruits;
+}
+
+/** Why the last laggedPredictor plant-hour used the exact solver; null otherwise. */
+private static String laggedExactReason = null;
+/** Outcome of the most recent common-pool plant-hour solve: "lagged_accepted",
+ * or "exact:" + nativeExact | bootstrap_no_previous_hour | fallback_<reason>. */
+public static String lastCommonPoolFruitExchangeOutcome = "";
+
+private static void reportFruitExchange(PlantBase pb,String outcome,String reason,int fruitCount,
+        int sweeps,double predictedSugar,double poolSugar,double mismatch,
+        double predictedImport,double actualImport,long started,long nativeBefore) {
+    println("[common-pool-fruit-exchange] step="+step+" plant="+pb.plantNumber
+        +" mode="+commonPoolFruitExchangeMode+" outcome="+outcome+" reason="+reason
+        +" eligibleFruit="+fruitCount
+        +" nativeSteps="+(JFruit2CarbonAudit.Counters.nativeSteps-nativeBefore)
+        +" sweeps="+sweeps+" predictedSugar="+predictedSugar+" poolSugar="+poolSugar
+        +" maxForcingMismatch="+mismatch+" predictedImport_mgC="+predictedImport
+        +" actualImport_mgC="+actualImport
+        +" elapsed_ms="+((System.nanoTime()-started)/1.0e6));
+}
+
+/** Opt-in evidence line for an exactly solved plant-hour with native fruit. */
+private static void reportExactFruitExchange(PlantBase pb,long started,long nativeBefore) {
+    String reason=laggedExactReason==null ? "nativeExact" : laggedExactReason;
+    laggedExactReason=null;
+    lastCommonPoolFruitExchangeOutcome="exact:"+reason;
+    if(!outputCarbonTransportDiagnostics) return;
+    java.util.ArrayList fruits=nativeCommonPoolFruits(pb);
+    if(fruits.isEmpty()) return;
+    double actual=0.0;
+    for(int i=0;i<fruits.size();i++) actual+=((VirtualFruit)fruits.get(i)).unloading;
+    reportFruitExchange(pb,"exact",reason,fruits.size(),0,Double.NaN,pb.sugarConcentration_phloem,
+        0.0,Double.NaN,actual,started,nativeBefore);
+}
+
+/** Opt-in common-pool solve with previous-hour algebraic fruit trials
+ * (commonPoolFruitExchangeMode = laggedPredictor).
+ *
+ * 1. Solve the provisional pool with every eligible native fruit represented by
+ *    its predictor: no native integration on exploratory trials.
+ * 2. Integrate each fruit once from its frozen hour start at that sugar, hold
+ *    the measured signed exchange F_i (mg C h-1) fixed and re-solve the pool, so
+ *    the plant funds the actual import through the other exchanges.
+ * 3. Accept only if the branch's own funding rule passes and each fruit's
+ *    effective native input agrees with the final pool within
+ *    commonPoolFruitMaxForcingMismatchFraction. One corrective native sweep is
+ *    allowed; otherwise all provisional work is discarded.
+ *
+ * After acceptance each fruit keeps returning its retained F_i for the rest of
+ * the step, until its growth commit adopts that candidate. This relies on the
+ * update loop dispatching exactly one of imposed-sugar, CTRAM or common-pool
+ * allocation per plant-step; the context is never honoured in another step.
+ *
+ * Returns true after the single accepted settlement. Returns false, with a
+ * clean trial context and no ledger, history or counter change, when the
+ * existing exact solver must handle this plant-hour (no eligible fruit, no
+ * trusted previous hour, or a rejected fast attempt). Tolerances are the exact
+ * solver's own; forecast error never enters them.
+ */
+static boolean tryLaggedFruitCommonPool(PlantBase pb) {
+    laggedExactReason=null;
+    if(!"laggedPredictor".equals(commonPoolFruitExchangeMode)) return false;
+    java.util.ArrayList fruits=nativeCommonPoolFruits(pb);
+    int count=fruits.size();
+    if(count==0) return false;
+    boolean apexBranch=passivePhytomerBirth;
+    if(apexBranch) {
+        PassivePhytomerCarbon.prepare(pb);
+        if(PassivePhytomerCarbon.ledger(pb).allocationStep==step) return false;
     }
-
-    return pb.sugarConcentration_phloem;
+    for(int i=0;i<count;i++) if(!((VirtualFruit)fruits.get(i)).hasCommonPoolPredictorHistory()) {
+        // First hour, conversion, reinitialization, skip or gap: the exact
+        // solve of this plant-hour seeds the reference.
+        for(int k=0;k<count;k++) ((VirtualFruit)fruits.get(k)).clearCommonPoolExchange();
+        laggedExactReason="bootstrap_no_previous_hour";
+        return false;
+    }
+    long started=System.nanoTime(), nativeBefore=JFruit2CarbonAudit.Counters.nativeSteps;
+    CarbonHourIntegrity.State integrity=CarbonHourIntegrity.state(pb);
+    boolean scalePrepared=integrity.preparedStep==step;
+    UnivariateFunction residual=new PhloemSugarConcentrationResidual(pb);
+    double threshold=commonPoolFruitMaxForcingMismatchFraction;
+    double[][] predicted=new double[count][];
+    boolean accepted=false, committed=false;
+    String reason=null;
+    int sweeps=0;
+    double trial=Double.NaN, pool=Double.NaN, mismatch=Double.NaN;
+    PoolSelection selection=null;
+    double[] apex=null;
+    try {
+        for(int i=0;i<count;i++) ((VirtualFruit)fruits.get(i)).beginCommonPoolPredictor();
+        try {
+            if(apexBranch) { apex=solvePriorityBirthPool(pb,residual); trial=apex[0]; }
+            else { selection=selectPoolConcentration(pb,residual); trial=selection.value; }
+            for(int i=0;i<count;i++) predicted[i]=((VirtualFruit)fruits.get(i)).predictedCommonPoolComponents(trial);
+        } catch(JFruit2CarbonAudit.NativeFruitDomainException rejected) {
+            reason="predicted_root_outside_native_domain";
+        } catch(PoolSolveFailure failure) {
+            // Only an unsolvable provisional pool problem; broken context
+            // invariants and nonfinite exchanges propagate as failures.
+            reason="predictor_solve_failed";
+        }
+        pool=trial;
+        while(reason==null && !accepted) {
+            sweeps++;
+            try {
+                for(int i=0;i<count;i++) ((VirtualFruit)fruits.get(i)).integrateCommonPoolNativeTrial(pool);
+            } catch(JFruit2CarbonAudit.NativeFruitDomainException rejected) {
+                reason="native_domain_rejected"; break;
+            }
+            double next;
+            try {
+                if(apexBranch) { apex=solvePriorityBirthPool(pb,residual); next=apex[0]; }
+                else next=polishAffordablePoolConcentration(pb,residual,pool);
+                // Install every exchange at the selected sugar and recheck the
+                // branch's own funding rule on the stored per-organ exchanges.
+                double remainder=actualPoolRemainder(pb,residual,next);
+                boolean funded=apexBranch ? (remainder>=0.0 && remainder<=apex[2])
+                    : CarbonHourIntegrity.sourceAffordable(pb);
+                if(!funded) { reason="unfunded_fixed_flux_root"; break; }
+                if(apexBranch) apex[1]=remainder;
+            } catch(PoolSolveFailure failure) {
+                reason="fixed_flux_solve_failed"; break;
+            }
+            double supplied=VirtualFruit.effectiveNativeInputMolPerL(next);
+            mismatch=0.0;
+            for(int i=0;i<count;i++) mismatch=Math.max(mismatch,JFruit2CarbonAudit.forcingMismatch(
+                ((VirtualFruit)fruits.get(i)).retainedCandidateInputMolPerL(),supplied));
+            pool=next;
+            if(mismatch<=threshold) accepted=true;
+            // One corrective native sweep at the corrected sugar, then exact.
+            else if(sweeps>=2) reason="forcing_mismatch";
+        }
+        if(accepted) {
+            if(apexBranch) commitPriorityBirthPool(pb,pool,apex[1]);
+            else { selection.value=pool; commitPoolSelection(pb,selection); }
+            committed=true;
+        }
+    } finally {
+        if(!committed) {
+            for(int i=0;i<count;i++) ((VirtualFruit)fruits.get(i)).clearCommonPoolExchange();
+            // The exact solve prepares its own numeric scale.
+            if(!scalePrepared) integrity.preparedStep=-1;
+        }
+    }
+    if(!committed) {
+        laggedExactReason="fallback_"+reason;
+        return false;
+    }
+    lastCommonPoolFruitExchangeOutcome="lagged_accepted";
+    if(outputCarbonTransportDiagnostics) {
+        double supplied=VirtualFruit.effectiveNativeInputMolPerL(pool);
+        double predictedSum=0.0, actualSum=0.0;
+        for(int i=0;i<count;i++) {
+            VirtualFruit fruit=(VirtualFruit)fruits.get(i);
+            JFruit2CarbonAudit.Audit audit=fruit.retainedCarbonCandidateAudit();
+            double predictedImport=predicted[i][0]+predicted[i][1]+predicted[i][2];
+            double input=fruit.retainedCandidateInputMolPerL();
+            predictedSum+=predictedImport; actualSum+=audit.importMgC;
+            println("[common-pool-fruit] step="+step+" plant="+pb.plantNumber+" fruit="+fruit.getId()
+                +" predictedActive_mgC="+predicted[i][0]+" predictedMassFlow_mgC="+predicted[i][1]
+                +" predictedPassive_mgC="+predicted[i][2]
+                +" actualActive_mgC="+audit.activeImportMgC+" actualMassFlow_mgC="+audit.directMassFlowMgC
+                +" actualPassive_mgC="+audit.passiveImportMgC
+                +" predictedImport_mgC="+predictedImport+" actualImport_mgC="+audit.importMgC
+                +" paid_mgC="+fruit.unloading+" paidMinusNative_mgC="+(fruit.unloading-audit.importMgC/audit.durationHours)
+                +" inwardAllStages="+audit.inwardPhloemFlowAllStages
+                +" fruitInput_molPerL="+input+" poolInput_molPerL="+supplied
+                +" forcingMismatch="+JFruit2CarbonAudit.forcingMismatch(input,supplied));
+        }
+        reportFruitExchange(pb,"lagged_accepted","none",count,sweeps,trial,pool,mismatch,
+            predictedSum,actualSum,started,nativeBefore);
+    }
+    return true;
 }
 
  /**
@@ -826,6 +1276,10 @@ public static void updateCarbonPartition(PlantBase pb)
 		pb.totalLoading = sum((* g:GrowingOrgan, (g.plantNumber == pb.plantNumber)*).loading);
 		pb.totalUnloading = sum((* g:GrowingOrgan, (g.plantNumber == pb.plantNumber && !(g instanceof FruitService))*).unloading) + 
 						 sum((* f:FruitService, (f.plantNumber == pb.plantNumber) *).unloading);; 
+		if (passivePhytomerBirth) {
+			PassivePhytomerCarbon.Ledger account = PassivePhytomerCarbon.ledger(pb);
+			pb.totalUnloading += account.request + account.stepSettlementRemainder;
+		}
 		pb.totalLeakage =  sum((* g:GrowingOrgan, (g.plantNumber == pb.plantNumber)*).leakage);
 		//if (printFlag) { println("totalLoading " + pb.totalLoading + " totalUnloading " + pb.totalUnloading + " totalLeakage " + pb.totalLeakage); }
 		

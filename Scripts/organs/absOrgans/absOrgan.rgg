@@ -46,6 +46,7 @@ import static environment.*;
 import static extraTools.*;
 import static archReader.*;
 import static aggregatedRoot.*;
+import static developApple.*;
 
 import static rootSystem.*;
 import static soil.*;
@@ -59,6 +60,59 @@ import static fruitBase.*;
 import static budBase.*;
 import static tasks.*;
 
+/** Immutable native exchange at one candidate sugar; all channels are mg C h-1.
+ * Unloading already includes direct mass flow and the dedicated apex relay.
+ * Numerical settlement is deliberately outside this physical contract.
+ */
+class ActualCarbonExchange {
+    final double loading, unloading, leakage, directMassFlow, relay, netSink;
+    final double structure, maintenance, reserve, exudation;
+    final boolean loadingReserveLimited;
+
+    ActualCarbonExchange(GrowingOrgan organ, double sugar) {
+        loading = organ.loading;
+        unloading = organ.unloading;
+        leakage = organ.leakage;
+        directMassFlow = organ.getDirectMassFlowCarbon(sugar);
+        relay = PassivePhytomerCarbon.relayUptake(organ, sugar);
+        netSink = unloading + leakage - loading;
+        structure = organ.structureDM;
+        maintenance = organ.maintenanceDM;
+        reserve = organ.reserveDM;
+        exudation = (organ instanceof FineRoot)
+            ? ((FineRoot) organ).rootExudation : 0.0;
+        double nominal = organ.loading_PT * organ.sourceLoading(sugar,
+            sourceLoading_b, sourceLoading_cp);
+        loadingReserveLimited = loading < nominal
+            - 1.0e-6 * Math.max(1.0e-12, Math.abs(nominal));
+    }
+}
+
+/** Persistent native callback state that cannot advance during a trial. */
+class CarbonExchangePersistentState {
+    final Internode stem;
+    final double veraisonAge, frozenPotentialDemand, frozenActualDemand;
+    final boolean frozenPotentialValid, frozenActualValid;
+
+    CarbonExchangePersistentState(Internode organ) {
+        stem = organ;
+        veraisonAge = organ.ageAtVeraison;
+        frozenPotentialDemand = organ.leafAllometryFrozenPotentialDemand;
+        frozenActualDemand = organ.leafAllometryFrozenActualDemand;
+        frozenPotentialValid = organ.leafAllometryFrozenPotentialDemandValid;
+        frozenActualValid = organ.leafAllometryFrozenActualDemandValid;
+    }
+
+    void restore() {
+        stem.ageAtVeraison = veraisonAge;
+        stem.leafAllometryFrozenPotentialDemand = frozenPotentialDemand;
+        stem.leafAllometryFrozenActualDemand = frozenActualDemand;
+        stem.leafAllometryFrozenPotentialDemandValid = frozenPotentialValid;
+        stem.leafAllometryFrozenActualDemandValid = frozenActualValid;
+    }
+}
+
+/** Closure-dependent state stays binary64 through trial, history and commit (MPa, mg/s and mol/m2/s). */
 class LeafWaterCandidate {
 	double fWaterFlux;
 	double candidateXylemWaterPotential;
@@ -73,6 +127,18 @@ class LeafWaterCandidate {
 	double eq1_alpha;
 	double gs;
 	double waterFlux;
+	double Gxl, GxlABA, Gxltranspi;
+	boolean conductanceEvaluated;
+	/** Exact float thermal argument of the potential pass-2 kernel (degC), or imposed test boundary. */
+    float thermalReference;
+    int thermalReferenceStep = -1;
+    /** Frozen conversion (mol m-3) and exact m s-1 kernel input, for dry and wet trials. */
+    double stomatalConversion = Double.NaN;
+    double stomatalConductanceMPerS = Double.NaN;
+	/** Waterlogged hours only: solved canopy-common stomatal opening factor (dimensionless, 0..1). */
+	double waterloggedStomatalFactor = Double.NaN;
+	/** Waterlogged hours only: exact double conductance (mol m-2 s-1) used for waterFlux. */
+	double gsExact = Double.NaN;
 
 	boolean valid;
 }
@@ -126,6 +192,62 @@ abstract module Organ(super.length) extends M(length) implements Configurable
 	 * Matches the UID used in saved graphs prior to recent helper-method additions.
 	 */
 	private static final long serialVersionUID = 6522110303210210030L;
+	/**
+	 * Diagnostic-only, one-pass retention of organs removed by a rewrite.
+	 * Each Object[] stores: organ reference, type, old graph ID, stored nodeID,
+	 * parentID, plantBaseID, owner registry count before cleanup, after cleanup,
+	 * and the simulation step at which removal was scheduled.
+	 */
+	private static transient java.util.List pendingRemovalDiagnostics = new java.util.ArrayList();
+	/** Owner IDs awaiting advisory vegetative-registry compaction after a graph flush. */
+	private static transient java.util.List pendingVegetativeRegistryOwnerIDs = new java.util.ArrayList();
+
+	public void recordRemovalDiagnostic(String organTypeName, int registryCountBefore, int registryCountAfter) {
+		if (!outputAppleDevelopmentDiagnostics) return;
+		pendingRemovalDiagnostics.add(new Object[] {
+			this,
+			organTypeName,
+			Long.valueOf(this.getId()),
+			Long.valueOf(this.nodeID),
+			Long.valueOf(this.parentID),
+			Long.valueOf(this.plantBaseID),
+			Integer.valueOf(registryCountBefore),
+			Integer.valueOf(registryCountAfter),
+			Integer.valueOf(step)
+		});
+	}
+
+	/** Requeue a diagnostic record while its rewrite is waiting for the next derive flush. */
+	public static void returnRemovalDiagnostic(Object[] record) {
+		if (record != null) pendingRemovalDiagnostics.add(record);
+	}
+
+	/** Return and remove diagnostic records of one organ type. */
+	public static java.util.List takeRemovalDiagnostics(String organTypeName) {
+		java.util.List selected = new java.util.ArrayList();
+		java.util.Iterator it = pendingRemovalDiagnostics.iterator();
+		while (it.hasNext()) {
+			Object value = it.next();
+			if (!(value instanceof Object[])) continue;
+			Object[] record = (Object[]) value;
+			if (record.length > 1 && organTypeName.equals(record[1])) {
+				selected.add(record);
+				it.remove();
+			}
+		}
+		return selected;
+	}
+
+	public static int getRemovalDiagnosticCount(String organTypeName) {
+		int count = 0;
+		for (int i = 0; i < pendingRemovalDiagnostics.size(); i++) {
+			Object value = pendingRemovalDiagnostics.get(i);
+			if (!(value instanceof Object[])) continue;
+			Object[] record = (Object[]) value;
+			if (record.length > 1 && organTypeName.equals(record[1])) count++;
+		}
+		return count;
+	}
 
 	public static double profileValueAt(double[][] profile, double x) {
 		if (profile == null || profile.length < 2) return Double.NaN;
@@ -162,8 +284,9 @@ abstract module Organ(super.length) extends M(length) implements Configurable
 		double safeActual = actualSize;
 		if (Double.isNaN(safeActual) || Double.isInfinite(safeActual)) safeActual = 0.0;
 		if (safeActual < 0.0) safeActual = 0.0;
-		if ("potentialFromActual".equalsIgnoreCase(leafSizeMode) &&
-			!"TempLimited".equalsIgnoreCase(organGrowthMethod)) {
+		// The multiplier defines the potential geometry in every growth mode, P (TempLimited)
+		// included; potentialLengthMultiplier=1 reproduces the observed (actual) size.
+		if ("potentialFromActual".equalsIgnoreCase(leafSizeMode)) {
 			return safeActual * potentialLengthMultiplier;
 		}
 		return safeActual;
@@ -470,6 +593,8 @@ abstract module Organ(super.length) extends M(length) implements Configurable
     */
     long plantBaseID;
     public long parentID;
+	/** True after explicit registry cleanup while a graph-removal rewrite is still queued. */
+	transient boolean reproductiveRemovalPending = false;
     
 	public void getPlantBaseID() {
     	if(plantBaseID <= 0) {
@@ -486,6 +611,196 @@ abstract module Organ(super.length) extends M(length) implements Configurable
     
 	public void storeParentId(Node n) {
 		parentID = n.getId();
+	}
+
+	/** Canonical stored owner ID; needed where a legacy subclass shadows parentID. */
+	public long getStoredParentId() {
+		return parentID;
+	}
+
+	/** Clear only the canonical stored owner ID. */
+	public void clearStoredParentId() {
+		parentID = 0L;
+	}
+
+	private static void queueVegetativeRegistryOwner(long ownerId) {
+		if (ownerId <= 0L) return;
+		Long boxed = Long.valueOf(ownerId);
+		if (!pendingVegetativeRegistryOwnerIDs.contains(boxed)) {
+			pendingVegetativeRegistryOwnerIDs.add(boxed);
+		}
+	}
+
+	public static void clearPendingVegetativeRegistryCompaction() {
+		pendingVegetativeRegistryOwnerIDs.clear();
+	}
+
+	/**
+	 * Remove this live vegetative child from its advisory Internode registry.
+	 * Graph topology is unchanged; callers schedule the existing rewrite separately.
+	 */
+	public void unregisterVegetativeInternodeOwner() {
+		if (!(this instanceof Leaf) && !(this instanceof Petiole) && !(this instanceof Internode)) return;
+		long stableId = this.getId();
+		if (stableId <= 0L || parentID <= 0L) return;
+		Object ownerObject = graph().getNodeForId(parentID);
+		if (!(ownerObject instanceof GrowingOrgan)) return;
+		GrowingOrgan owner = (GrowingOrgan) ownerObject;
+		if (this instanceof Leaf) owner.removeChildLeafId(stableId);
+		else if (this instanceof Petiole) owner.removeChildPetioleId(stableId);
+		else owner.removeChildInternodeId(stableId);
+		queueVegetativeRegistryOwner(owner.getId());
+	}
+
+	/**
+	 * Compact only owners touched by explicit vegetative deletion. Call after derive.
+	 * Pending state stores IDs, never graph-node objects.
+	 */
+	public static int compactPendingVegetativeRegistriesAfterGraphFlush() {
+		java.util.List ownerIDs = new java.util.ArrayList(pendingVegetativeRegistryOwnerIDs);
+		pendingVegetativeRegistryOwnerIDs.clear();
+		int removed = 0;
+		for (int i = 0; i < ownerIDs.size(); i++) {
+			long ownerId = ((Long) ownerIDs.get(i)).longValue();
+			Object ownerObject = graph().getNodeForId(ownerId);
+			if (ownerObject instanceof GrowingOrgan) {
+				removed += ((GrowingOrgan) ownerObject).compactStaleVegetativeChildIdsAfterGraphFlush();
+			}
+		}
+		if (outputAppleDevelopmentDiagnostics && (ownerIDs.size() > 0 || removed > 0)) {
+			println("[vegetative-registry][post-flush] owners=" + ownerIDs.size()
+				+ " staleIdsRemoved=" + removed);
+		}
+		if (outputAppleDevelopmentDiagnostics) reportVegetativeRegistryAudit("post-flush");
+		return removed;
+	}
+
+	/** Diagnostic-only whole-graph audit, invoked only at existing derive boundaries. */
+	public static void reportVegetativeRegistryAudit(String phase) {
+		int registeredLeafIds = 0;
+		int registeredPetioleIds = 0;
+		int registeredInternodeIds = 0;
+		int staleLeafIds = 0;
+		int stalePetioleIds = 0;
+		int staleInternodeIds = 0;
+		int contradictoryLiveIds = 0;
+		for (GrowingOrgan owner : (* auditOwner:GrowingOrgan *)) {
+			long ownerId = owner.getId();
+			for (int i = 0; i < owner.getChildLeafCount(); i++) {
+				registeredLeafIds++;
+				long childId = owner.getChildLeafIdAt(i);
+				Object childObject = graph().getNodeForId(childId);
+				if (childObject == null) staleLeafIds++;
+				else if (!(childObject instanceof Leaf)
+						|| ((Leaf) childObject).getStoredParentId() != ownerId
+						|| ((Leaf) childObject).plantNumber != owner.plantNumber) {
+					contradictoryLiveIds++;
+				}
+			}
+			for (int i = 0; i < owner.getChildPetioleCount(); i++) {
+				registeredPetioleIds++;
+				long childId = owner.getChildPetioleIdAt(i);
+				Object childObject = graph().getNodeForId(childId);
+				if (childObject == null) stalePetioleIds++;
+				else if (!(childObject instanceof Petiole)
+						|| ((Petiole) childObject).getStoredParentId() != ownerId
+						|| ((Petiole) childObject).plantNumber != owner.plantNumber) {
+					contradictoryLiveIds++;
+				}
+			}
+			for (int i = 0; i < owner.getChildInternodeCount(); i++) {
+				registeredInternodeIds++;
+				long childId = owner.getChildInternodeIdAt(i);
+				Object childObject = graph().getNodeForId(childId);
+				if (childObject == null) staleInternodeIds++;
+				else if (!(childObject instanceof Internode)
+						|| ((Internode) childObject).getStoredParentId() != ownerId
+						|| ((Internode) childObject).plantNumber != owner.plantNumber) {
+					contradictoryLiveIds++;
+				}
+			}
+		}
+		println("[vegetative-registry][audit] phase=" + phase
+			+ " step=" + step
+			+ " liveLeafCount=" + count((* Leaf *))
+			+ " registeredLeafIdCount=" + registeredLeafIds
+			+ " staleLeafIdCount=" + staleLeafIds
+			+ " livePetioleCount=" + count((* Petiole *))
+			+ " registeredPetioleIdCount=" + registeredPetioleIds
+			+ " stalePetioleIdCount=" + stalePetioleIds
+			+ " liveInternodeCount=" + count((* Internode *))
+			+ " registeredInternodeIdCount=" + registeredInternodeIds
+			+ " staleInternodeIdCount=" + staleInternodeIds
+			+ " contradictoryLiveIdCount=" + contradictoryLiveIds);
+		if (contradictoryLiveIds > 0) {
+			throw new IllegalStateException("live vegetative reverse-registry ownership conflict count="
+				+ contradictoryLiveIds + " phase=" + phase + " step=" + step);
+		}
+	}
+
+	/** Store the explicit internode owner for a CTRAM-participating reproductive organ. */
+	public void storeReproductiveInternodeOwner(Internode owner, long ownerPlantBaseId) {
+		if (!(this instanceof Flower) && !(this instanceof FruitService)) {
+			throw new IllegalStateException("reproductive owner binding used by non-reproductive organ id="
+				+ this.getId());
+		}
+		if (owner == null || owner.getId() <= 0L || ownerPlantBaseId <= 0L) {
+			throw new IllegalStateException("missing Internode/PlantBase owner for "
+				+ this.getClass().getSimpleName() + " id=" + this.getId()
+				+ " plantNumber=" + plantNumber);
+		}
+		if (owner.plantNumber != plantNumber) {
+			throw new IllegalStateException("reproductive organ owner plant mismatch: organId="
+				+ this.getId() + " plantNumber=" + plantNumber
+				+ " ownerInternodeId=" + owner.getId()
+				+ " ownerPlantNumber=" + owner.plantNumber);
+		}
+		if (owner.plantBaseID > 0L && owner.plantBaseID != ownerPlantBaseId) {
+			throw new IllegalStateException("reproductive organ owner PlantBase mismatch: organId="
+				+ this.getId() + " ownerInternodeId=" + owner.getId()
+				+ " internodePlantBaseID=" + owner.plantBaseID
+				+ " suppliedPlantBaseID=" + ownerPlantBaseId);
+		}
+		if ((parentID > 0L && parentID != owner.getId())
+				|| (plantBaseID > 0L && plantBaseID != ownerPlantBaseId)) {
+			throw new IllegalStateException("conflicting reproductive organ owner: organId="
+				+ this.getId() + " parentID=" + parentID
+				+ " plantBaseID=" + plantBaseID
+				+ " expectedInternodeID=" + owner.getId()
+				+ " expectedPlantBaseID=" + ownerPlantBaseId);
+		}
+		plantBaseID = ownerPlantBaseId;
+		storeParentId(owner);
+		if (reproductiveRemovalPending) return;
+		// Dynamic XL nodes may not yet have stable IDs; their update path re-registers once assigned.
+		if (this.getId() > 0L) {
+			boolean alreadyRegistered = (this instanceof Flower)
+				? owner.hasChildFlowerId(this.getId()) : owner.hasChildFruitId(this.getId());
+			if (this instanceof Flower) owner.addChildFlowerId(this.getId());
+			else owner.addChildFruitId(this.getId());
+			if (outputAppleDevelopmentDiagnostics && !alreadyRegistered) {
+				println("[organ-lifetime][registered] type="
+					+ ((this instanceof Flower) ? "Flower" : "FruitService")
+					+ " id=" + this.getId()
+					+ " nodeID=" + this.nodeID
+					+ " parentID=" + this.parentID
+					+ " plantBaseID=" + this.plantBaseID
+					+ " plantNumber=" + this.plantNumber);
+			}
+		}
+	}
+
+	/** Remove this reproductive organ's stable graph ID from its stored Internode owner. */
+	public void unregisterReproductiveInternodeOwner() {
+		if (!(this instanceof Flower) && !(this instanceof FruitService)) return;
+		reproductiveRemovalPending = true;
+		long stableId = this.getId();
+		if (stableId <= 0L || parentID <= 0L) return;
+		Object ownerObject = graph().getNodeForId(parentID);
+		if (!(ownerObject instanceof Internode)) return;
+		Internode owner = (Internode) ownerObject;
+		if (this instanceof Flower) owner.removeChildFlowerId(stableId);
+		else owner.removeChildFruitId(stableId);
 	}
 	
 	public Organ getParent() {
@@ -703,6 +1018,11 @@ module GrowingOrgan extends Organ implements TransportOrgan
 	 */
 	private static final long serialVersionUID = 2347872199995312455L;
 
+    // Per-pass distal coefficients for stable unfolding. Runtime-only state;
+    // recomputed by every fold and excluded from saved graph serialization.
+    private transient double ctUnfoldLocalA;
+    private transient double ctUnfoldLocalB;
+
 	/** Set timestamp as public to output to table. */
 	@JsonProperty(value = "timestamp", index = 0)
 	public String timestamp;
@@ -723,7 +1043,9 @@ module GrowingOrgan extends Organ implements TransportOrgan
 	/** Fresh weight of the organ (mg) */
 	double freshWeight;
 	/** Area of the organ (m2) */
-	double area;
+	@JsonPropertyDescription("Organ area (leaf blade area for leaves).")
+	@Unit("m2")
+	public double area;
 	
 	/** Total amount of carbon (mg) */
 	public double carbon_total;
@@ -801,9 +1123,9 @@ module GrowingOrgan extends Organ implements TransportOrgan
 	/** Water flux (mg/s) */
 	public double waterFlux;
 	/** Water potential in the previous step (MPa) */
-	float waterPotential_pre;	
+	double waterPotential_pre;
 	/** Water potential in the previous five steps (MPa) */
-	float[] waterPotential_preArray = new float[6];
+	double[] waterPotential_preArray = new double[6];
 	{Arrays.fill(waterPotential_preArray, inputWaterPotential);}
 
 	
@@ -1003,6 +1325,9 @@ module GrowingOrgan extends Organ implements TransportOrgan
 	
 	/** Carbon potential at the top of the segment (unit: g² cm⁻⁶). */
 	public double cpt;
+
+	/** Undamped current-pass trial potential used only while unfolding (g² cm⁻⁶). */
+	double ctRawTrialPhi;
 	
 	// Phloem transport resistance and water potential influence
 	/** Resistance of the segment to phloem carbon flow (unit: (g⋅h⋅cm−8). 
@@ -1060,6 +1385,14 @@ module GrowingOrgan extends Organ implements TransportOrgan
 		}
 		list.add(Long.valueOf(id));
 	}
+
+	/* --- internal: remove every occurrence from a raw List<Long> --- */
+	private void removeId(java.util.List list, long id) {
+		if (id <= 0) return;
+		for (int i = list.size() - 1; i >= 0; i--) {
+			if (((Long) list.get(i)).longValue() == id) list.remove(i);
+		}
+	}
 	
 	/* --- mutators --- */
 	 public void addChildPetioleId(long id)   { addUniqueId(childPetioleIDs, id); }
@@ -1067,6 +1400,11 @@ module GrowingOrgan extends Organ implements TransportOrgan
 	 public void addChildFlowerId(long id)    { addUniqueId(childFlowerIDs, id); }
 	 public void addChildFruitId(long id)     { addUniqueId(childFruitIDs, id); }
 	 public void addChildInternodeId(long id) { addUniqueId(childInternodeIDs, id); }
+	 public void removeChildPetioleId(long id) { removeId(childPetioleIDs, id); }
+	 public void removeChildLeafId(long id) { removeId(childLeafIDs, id); }
+	 public void removeChildFlowerId(long id) { removeId(childFlowerIDs, id); }
+	 public void removeChildFruitId(long id)  { removeId(childFruitIDs, id); }
+	 public void removeChildInternodeId(long id) { removeId(childInternodeIDs, id); }
 	
 	/* --- accessors (counts + id at index) --- */
 	 public int  getChildPetioleCount()   { return childPetioleIDs.size(); }
@@ -1080,6 +1418,8 @@ module GrowingOrgan extends Organ implements TransportOrgan
 	 public long getChildFlowerIdAt(int idx)    { return ((Long) childFlowerIDs.get(idx)).longValue(); }
 	 public long getChildFruitIdAt(int idx)     { return ((Long) childFruitIDs.get(idx)).longValue(); }
 	 public long getChildInternodeIdAt(int idx) { return ((Long) childInternodeIDs.get(idx)).longValue(); }
+	 public boolean hasChildPetioleId(long id) { return containsId(childPetioleIDs, id); }
+	 public boolean hasChildLeafId(long id) { return containsId(childLeafIDs, id); }
 	 public boolean hasChildFlowerId(long id) {
 		if (id <= 0) return false;
 		int i, n = childFlowerIDs.size();
@@ -1088,6 +1428,83 @@ module GrowingOrgan extends Organ implements TransportOrgan
 		}
 		return false;
 	}
+	 public boolean hasChildFruitId(long id) {
+		if (id <= 0) return false;
+		int i, n = childFruitIDs.size();
+		for (i = 0; i < n; i++) {
+			if (((Long) childFruitIDs.get(i)).longValue() == id) return true;
+		}
+		return false;
+	}
+	 public boolean hasChildInternodeId(long id) { return containsId(childInternodeIDs, id); }
+
+	 private boolean containsId(java.util.List list, long id) {
+		if (id <= 0L) return false;
+		for (int i = 0; i < list.size(); i++) {
+			if (((Long) list.get(i)).longValue() == id) return true;
+		}
+		return false;
+	 }
+
+	 private int compactVegetativeChildIds(java.util.List list, int expectedType) {
+		int removed = 0;
+		long ownerId = this.getId();
+		for (int i = list.size() - 1; i >= 0; i--) {
+			long childId = ((Long) list.get(i)).longValue();
+			Object childObject = graph().getNodeForId(childId);
+			if (childObject == null) {
+				list.remove(i);
+				removed++;
+				continue;
+			}
+			boolean expected = (expectedType == 1 && childObject instanceof Petiole)
+				|| (expectedType == 2 && childObject instanceof Leaf)
+				|| (expectedType == 3 && childObject instanceof Internode);
+			if (!expected || !(childObject instanceof Organ)) {
+				throw new IllegalStateException("live reverse-registry type conflict: ownerId="
+					+ ownerId + " childId=" + childId + " expectedType=" + expectedType);
+			}
+			Organ child = (Organ) childObject;
+			if (child.getId() <= 0L || child.getStoredParentId() != ownerId
+					|| child.plantNumber != this.plantNumber) {
+				throw new IllegalStateException("live reverse-registry ownership conflict: ownerId="
+					+ ownerId + " childId=" + childId + " childParentId="
+					+ child.getStoredParentId());
+			}
+		}
+		return removed;
+	 }
+
+	 /** Remove only IDs that no longer resolve, after a completed graph flush. */
+	 public int compactStaleVegetativeChildIdsAfterGraphFlush() {
+		int removed = compactVegetativeChildIds(childPetioleIDs, 1);
+		removed += compactVegetativeChildIds(childLeafIDs, 2);
+		removed += compactVegetativeChildIds(childInternodeIDs, 3);
+		return removed;
+	 }
+
+	 /** Advisory fallback for terminal-site logic; raw registry length remains unchanged. */
+	 public boolean hasLiveChildInternode() {
+		long ownerId = this.getId();
+		for (int i = 0; i < childInternodeIDs.size(); i++) {
+			long childId = ((Long) childInternodeIDs.get(i)).longValue();
+			Object childObject = graph().getNodeForId(childId);
+			if (childObject == null) continue;
+			if (!(childObject instanceof Internode)) {
+				throw new IllegalStateException("live child-internode registry type conflict: ownerId="
+					+ ownerId + " childId=" + childId);
+			}
+			Internode child = (Internode) childObject;
+			if (child.getId() <= 0L || child.getStoredParentId() != ownerId
+					|| child.plantNumber != this.plantNumber) {
+				throw new IllegalStateException("live child-internode registry ownership conflict: ownerId="
+					+ ownerId + " childId=" + childId + " childParentId="
+					+ child.getStoredParentId());
+			}
+			return true;
+		}
+		return false;
+	 }
 	
 	/* --- typed getters you already have (kept here for convenience) --- */
 	 Petiole getPetiole(long id)    { Organ o = getOrgan(id); return (o instanceof Petiole)   ? (Petiole) o   : null; }
@@ -1133,12 +1550,40 @@ module GrowingOrgan extends Organ implements TransportOrgan
 	boolean shouldUpdateFreshWeightFromWaterContent() {
 		return true;
 	}
+
+	/** Whether this organ keeps carbon above its legacy nominal reserve cap. */
+	boolean preserveCarbonAboveReserveCapacity() {
+		return false;
+	}
     
     
 	/**
 	 * Update carbon state variables, use delta_str and NSC as input for a general update function
 	 */
+	/** Validate a requested accepted-transport stock update before any mutation.
+	 * No reserve floor, stock clipping or synthetic carbon may repair a debit.
+	 */
+	void validateConservativeCarbonUpdate(double structuralIncrement, double reserveIncrement) {
+		double nextStructure = carbon_structure + structuralIncrement;
+		double nextReserve = carbon_nonStructure + reserveIncrement;
+		if (Double.isNaN(structuralIncrement) || Double.isInfinite(structuralIncrement)
+				|| Double.isNaN(reserveIncrement) || Double.isInfinite(reserveIncrement)
+				|| Double.isNaN(nextStructure) || Double.isInfinite(nextStructure)
+				|| Double.isNaN(nextReserve) || Double.isInfinite(nextReserve)
+				|| nextStructure < 0.0 || nextReserve < 0.0) {
+			throw new IllegalStateException("[CTRAM-STOCK-INFEASIBLE] organ=" + getId()
+				+ " type=" + getClass().getSimpleName() + " step=" + step
+				+ " nextSC_mgC=" + nextStructure + " nextNSC_mgC=" + nextReserve);
+		}
+	}
+
 	void updateCarbonStatus(double delta_str, double delta_NSC) {
+		// WC leaves must apply the same paid SC/NSC increments in common-pool
+		// and CTRAM modes. Legacy half-debits/floors would create carbon when
+		// night respiration exhausts a common-pool leaf's local reserve.
+		boolean conservativeTransport = calcCarbonAllocation && (useCTRAM
+			|| (this instanceof Leaf && "TempWaterCarbonLimited".equals(organGrowthMethod)));
+		if (conservativeTransport) validateConservativeCarbonUpdate(delta_str, delta_NSC);
 		// Check for NaN in delta_str and delta_NSC, and assign fallback values if necessary
 		if (Double.isNaN(delta_str)) {
 			delta_str = 0.0;
@@ -1156,7 +1601,7 @@ module GrowingOrgan extends Organ implements TransportOrgan
 		// Avoid carbon_nonStructure becoming negative.
 		// Plants likely down-regulate maintenance or mobilize reserves—we simulate that with scaling.
 		
-		if (delta_NSC + carbon_nonStructure <= 0) {
+		if (!conservativeTransport && delta_NSC + carbon_nonStructure <= 0) {
 			// Gradually suppress large consumption when reserves are low
 			double availableNSC = carbon_nonStructure;
 			
@@ -1174,7 +1619,7 @@ module GrowingOrgan extends Organ implements TransportOrgan
 		double reserveCapacity = Math.max(0.0, biomass * maxRes * CARBON_FRACTION_SUCROSE);
 		
 		// Final fallback: enforce minimum NSC to avoid system crash
-		if (carbon_nonStructure <= 0) {
+		if (!conservativeTransport && carbon_nonStructure <= 0) {
 			println("❗Warning: carbon_nonStructure became non-positive after correction. Resetting to safe floor.");		
 			// Restore with a tiny floor, but never above reserve capacity.
 			double safeFloor = Math.max(2 * this.maintenanceDM, 1e-9);
@@ -1182,10 +1627,11 @@ module GrowingOrgan extends Organ implements TransportOrgan
 		}
 		
 		// Clamp reserves to [0, capacity] to prevent impossible post-init states.
-		if (this.carbon_nonStructure > reserveCapacity) {
+		if (!conservativeTransport && this.carbon_nonStructure > reserveCapacity
+				&& !preserveCarbonAboveReserveCapacity()) {
 			this.carbon_nonStructure = reserveCapacity;
 		}
-		if (this.carbon_nonStructure < 0) {
+		if (!conservativeTransport && this.carbon_nonStructure < 0) {
 			this.carbon_nonStructure = 0;
 		}
 
@@ -1301,9 +1747,10 @@ module GrowingOrgan extends Organ implements TransportOrgan
 	double primaryGrowthPotential() {
 		double dt = this.age - this.age_pre;
 	
-		// Ensure dt is a valid number
+		// No thermal-age increment this step (e.g. below base temperature) means no primary
+		// growth. The former 1.0 fallback applied a whole thermal day of expansion per such hour.
 		if (Double.isNaN(dt) || Double.isInfinite(dt) || dt <= 0) {
-			dt = 1.0;  // Assign a safe default value
+			dt = 0.0;
 		}
 	
 		// Ratio should be based on the previous step, so potential length is updated later
@@ -1719,13 +2166,167 @@ module GrowingOrgan extends Organ implements TransportOrgan
 			calcLoading(sugarConcentration);
 			calcLeakage(sugarConcentration);
 			calcUnloading(sugarConcentration);
+            unloading += PassivePhytomerCarbon.relayUptake(this,sugarConcentration);
 	 }
+
+    /** Prepare candidate-independent demand and accepted-reference inputs once.
+     * The current-hour physiology/assimilation preparation must precede this.
+     * In particular BerryComplex's hydraulic/environment setup is not repeated
+     * while differentiating the phloem exchange equations.
+     */
+    void prepareActualCarbonExchange(double sugar) {
+        CarbonExchangePersistentState saved = this instanceof Internode
+            ? new CarbonExchangePersistentState((Internode) this) : null;
+        try {
+            updateCarbonAllocation(sugar);
+        } finally {
+            if (saved != null) saved.restore();
+        }
+    }
+
+    /** Evaluate actual capped exchange without advancing stock, age or events.
+     * Only disposable allocation/geometry fields retain the candidate result.
+     * calcUnloading uses prepared PT where required (leaf construction budget,
+     * fruit accepted references); concentration-dependent native channels are
+     * still evaluated at this candidate. The accepted point is evaluated once
+     * more before growth so its transient geometry agrees with its rates.
+     */
+    ActualCarbonExchange actualCarbonExchange(double sugar) {
+        CarbonExchangePersistentState saved = this instanceof Internode
+            ? new CarbonExchangePersistentState((Internode) this) : null;
+        try {
+            calcLoading(sugar);
+            calcLeakage(sugar);
+            calcUnloading(sugar);
+            unloading += PassivePhytomerCarbon.relayUptake(this, sugar);
+            return new ActualCarbonExchange(this, sugar);
+        } finally {
+            // Phenology and end-of-expansion allometry freezes belong to the
+            // accepted organ update, never a numerical candidate callback.
+            if (saved != null) saved.restore();
+        }
+    }
+
+    /** Derivative of an already realised Michaelis-Menten channel w.r.t. sugar.
+     * A nonpositive Km is the constant fully-open branch. No slope ceiling is
+     * applied: conversion to Phi is done once by actualNetDerivativePhi.
+     */
+    double actualSinkDerivativeSugar(double realised, double sugar, double km) {
+        if (!(sugar > 0.0) || !(km > 0.0)) return 0.0;
+        return realised * km / (sugar * (km + sugar));
+    }
+
+    /** Actual structural active-set derivative (mg C h-1 per sugar unit).
+     * Water/remaining-capacity limited branches have zero local derivative.
+     * At a tie the limiting constant branch is selected (one-sided rule).
+     */
+    double actualStructureDerivativeSugar(double sugar) {
+        boolean freePrimary = shouldUsePreT1PotentialGrowth();
+        double pri = freePrimary ? 0.0
+            : actualSinkDerivativeSugar(structureDM_PRI, sugar, km_pri);
+        double sec = actualSinkDerivativeSugar(structureDM_SEC, sugar, km_sec);
+        if (this instanceof FineRoot) {
+            FineRoot root = (FineRoot) this;
+            double fw = waterPotentialRes(waterPotential, growth_a, growth_b);
+            if (Double.isNaN(fw) || Double.isInfinite(fw)) fw = 1.0;
+            fw = Math.max(0.0, Math.min(1.0, fw));
+            double fc = sinkUnloading(sugar, km_pri);
+            double remaining = Math.max(0.0, root.getMaxFineRootMass() - biomass) * C_content;
+            if (fc >= fw || structureDM_PRI >= remaining) pri = 0.0;
+            return pri;
+        }
+        if (this instanceof Internode) {
+            Internode stem = (Internode) this;
+            if (stem.shouldSyncAnnualInternodeBiomassFromLeaves()) {
+                // Same-candidate leaf demand must already be evaluated by the
+                // network. Its cross-organ dependence is not a local Phi slope;
+                // native folding is a quasi-Newton direction for that coupling.
+                pri = 0.0;
+                sec = 0.0;
+            } else if (!(this instanceof Cordon) && !(this instanceof Trunk)) {
+                double fc = sinkUnloading(sugar, km_pri);
+                if (fc >= primaryGrowthWaterEffect()) pri = 0.0;
+                if (species != null && "Internode".equalsIgnoreCase(organType)
+                        && order >= 3 && age > te && age <= te + stem.te_sec) {
+                    double remaining = Math.max(0.0, pipeDiaMax / 2.0 - diameter / 2.0);
+                    if (secondaryGrowthRate() * sinkUnloading(sugar, km_sec) >= remaining) sec = 0.0;
+                }
+            }
+            double lignification = Math.max(0.0, structureDM - structureDM_PRI - structureDM_SEC);
+            return pri + sec + actualSinkDerivativeSugar(lignification, sugar, km_sec);
+        }
+        // Petiole and flower implementations write structureDM directly.
+        if (this instanceof Petiole || this instanceof Flower) {
+            return freePrimary ? 0.0 : actualSinkDerivativeSugar(structureDM, sugar, km_pri);
+        }
+        return pri + sec;
+    }
+
+    /** Exact active-branch local derivative of native net exchange, mg C/h/Phi.
+     * Must be used with the same sugar/Phi point as actualCarbonExchange.
+     * Reserve-limited loading is constant, including the MINIMUM_NSC branch.
+     * Signed direct fruit mass flow and relay are already inside unloading;
+     * their derivatives are included once here, never as additional values.
+     */
+    double actualNetDerivativePhi(double phi, double sugar) {
+        if (!(phi > 0.0) || !(sugar > 0.0)) return Double.NaN;
+        ActualCarbonExchange exact = actualCarbonExchange(sugar);
+        double dSugar = sugar / (2.0 * phi);
+        double derivativeSugar;
+        if (this instanceof FruitService) {
+            double active = exact.unloading - exact.directMassFlow - exact.relay;
+            derivativeSugar = shouldUsePreT1PotentialGrowth() ? 0.0
+                : actualSinkDerivativeSugar(active, sugar, km_pri);
+        } else {
+            derivativeSugar = actualStructureDerivativeSugar(sugar)
+                + actualSinkDerivativeSugar(exact.maintenance, sugar, KM_MTNCE)
+                + actualSinkDerivativeSugar(exact.reserve, sugar, km_res)
+                + actualSinkDerivativeSugar(exact.exudation, sugar, km_res);
+        }
+        derivativeSugar += exact.leakage / sugar;
+        if (!exact.loadingReserveLimited && loading_PT > 0.0 && exact.loading > 0.0) {
+            double response = sourceLoading(sugar, sourceLoading_b, sourceLoading_cp);
+            // Net sink subtracts loading, whose logistic derivative is negative.
+            derivativeSugar += sourceLoading_b * exact.loading * (1.0 - response);
+        }
+        return derivativeSugar * dSugar
+            + getDirectMassFlowDerivativePhi(phi, sugar)
+            + PassivePhytomerCarbon.relayDerivativePhi(this, phi);
+    }
 	 
+    /** Effective construction respiratory quotient (gross C / retained C). */
+    double effectiveGrowthRQ() {
+        double rq = growthCoff;
+        if (Double.isNaN(rq) || Double.isInfinite(rq) || rq < 1.0) {
+            rq = 1.0; // Compatibility fallback for legacy/missing organ parameters.
+        }
+        return rq;
+    }
+
+    /** Gross construction allocation (mg C) required for retained structural C. */
+    double grossConstructionCarbonFromRetained(double retainedCarbon) {
+        if (Double.isNaN(retainedCarbon) || Double.isInfinite(retainedCarbon)
+                || retainedCarbon <= 0.0) return 0.0;
+        return retainedCarbon * effectiveGrowthRQ();
+    }
+
+    /** Retained structural C (mg C) supported by a gross construction allocation. */
+    double retainedConstructionCarbonFromGross(double grossCarbon) {
+        if (Double.isNaN(grossCarbon) || Double.isInfinite(grossCarbon)
+                || grossCarbon <= 0.0) return 0.0;
+        return grossCarbon / effectiveGrowthRQ();
+    }
+
     /**
-     * Calculate the instantaneous growth respiration in mg C per hour.
+     * Calculate construction respiration (mg C per step).
+     *
+     * growthCoff/GROWTHRQ is defined once as gross construction allocation
+     * divided by retained structural carbon. Thus retained C = structureDM / RQ
+     * and respiration = structureDM - retained C.
      */
     void calcGrowthRespiration() {
-        growthCost = structureDM * (growthCoff - 1);
+        double grossCarbon = Math.max(0.0, structureDM);
+        growthCost = grossCarbon - retainedConstructionCarbonFromGross(grossCarbon);
     }
 
     /**
@@ -1821,11 +2422,22 @@ module GrowingOrgan extends Organ implements TransportOrgan
    */
   public void Update_Branch_Flux()
   {
-	float denom = (1.0 + branch_flux_b * r); 
+	ctUnfoldLocalA = branch_flux_a;
+	ctUnfoldLocalB = branch_flux_b;
+	double denom = (1.0 + branch_flux_b * r);
 	branch_flux_a = (branch_flux_a - branch_flux_b * xp) / denom; // since -xp = Xp≥0
 	branch_flux_b = branch_flux_b / denom;  
 	//println(branch_flux_a)
   }
+
+    /** Stable exact segment unfold from the distal coefficients saved by fold.
+     * The equivalent 1-foldedB*r expression loses its small positive factor
+     * when local B*r is large, precisely in low-Phi high-affinity states.
+     */
+    double rawCarbonPotentialFromParent(double parentPhi) {
+        return (parentPhi - ctUnfoldLocalA * r - xp)
+            / (1.0 + ctUnfoldLocalB * r);
+    }
     
     
     
@@ -2062,23 +2674,33 @@ module GrowingOrgan extends Organ implements TransportOrgan
  
 module PhotosynthateOrgan extends GrowingOrgan implements ILightInterceptable
 {
+    // Preserve the frozen binary64 predecessor identity; new provenance is transient/fail-closed.
+    private static final long serialVersionUID = -5810040880442309775L;
 	/***************************************************************************/
 	/* this part is for state and other variables*/
 	/**************************************************************************/
 
-	/** Absorbed total radiation in umol / s. */
+	/** Absorbed PAR plus broadband non-PAR proxy in model radiation-equivalent umol / s. */
 	double abs;
-	/** Absorbed radiation per unit area in umol / m2 / s. */
+	/** Absorbed total radiation-equivalent quantity per unit area in umol / m2 / s. */
 	double absm2;
 	/** Incident PAR per unit area in umol / m2 / s. */
-	double incPARm2;
-	/** Fraction of total radiation reached on leaf surface. */
+	@JsonPropertyDescription("Incident photosynthetically active radiation per leaf area.")
+	@Unit("umol/m2/s")
+	public double incPARm2;
+	/** Incident far-red radiation per unit area in umol / m2 / s. */
+	double incFarRedm2;
+	/** Incident 600-700 nm Red radiation per unit area in umol / m2 / s. */
+	double incRedm2;
+	/** Leaf absorbed PAR plus broadband non-PAR proxy per leaf area / global radiation. */
 	public double fabs;
-	/** Fraction of PAR reached on leaf surface. */
+	/** Leaf incident PAR / above-canopy PAR (environmental fPAR * globalRadiation). */
 	public double fpar;
 	
-	/** Absorbed PAR. (umol per square meter per second) */
-	double absPAR;
+	/** Absorbed PAR per organ (umol s-1): absorbed PAR per unit area x organ area. */
+	@JsonPropertyDescription("Photosynthetically active radiation absorbed by the leaf.")
+	@Unit("umol/s")
+	public double absPAR;
 	/** Absorbed Red light. */
 	double absRed;
 	/** Absorbed Far Red light. */
@@ -2103,6 +2725,65 @@ module PhotosynthateOrgan extends GrowingOrgan implements ILightInterceptable
 	public double AlimActual;
 	/** Leaf temperature in degrees, calculated in calcEP. */
 	double Tleaf;
+    // Exact float thermal argument of the potential pass-2 kernel, distinct from
+    // its updated energy-balance output Tleaf. Transient references are never history.
+    private transient float hydraulicThermalReference;
+    private transient int hydraulicThermalReferenceStep;
+    private transient boolean hydraulicThermalReferenceValid=false;
+    private transient double hydraulicStomatalConversion=Double.NaN;
+    @JsonProperty("acceptedStomatalConversion")
+    @JsonPropertyDescription("Frozen molar density behind the accepted leaf hydraulic conductance; only current when acceptedStomatalStep matches the hour.")
+    @Unit("mol/m3")
+    public transient double acceptedStomatalConversion=Double.NaN;
+    @JsonProperty("acceptedStomatalThermalReference")
+    @Unit("degC")
+    // Exact widening of the Float kernel argument: JSON/CSV retain its promoted value.
+    public transient double acceptedStomatalThermalReference=Double.NaN;
+    @JsonProperty("acceptedStomatalStep")
+    public transient int acceptedStomatalStep=-1;
+    @JsonProperty("acceptedStomatalConductanceMol")
+    @Unit("mol/m2/s")
+    public transient double acceptedStomatalConductanceMol=Double.NaN;
+    @JsonProperty("acceptedStomatalConductanceMPerS")
+    @Unit("m/s")
+    public transient double acceptedStomatalConductanceMPerS=Double.NaN;
+    public void invalidateHydraulicThermalReference() {
+        hydraulicThermalReferenceValid=false;hydraulicStomatalConversion=Double.NaN;invalidateAcceptedStomatalState();
+    }
+    private void invalidateAcceptedStomatalState() {
+        acceptedStomatalStep=-1;acceptedStomatalConversion=Double.NaN;
+        acceptedStomatalThermalReference=Double.NaN;
+        acceptedStomatalConductanceMol=Double.NaN;acceptedStomatalConductanceMPerS=Double.NaN;
+    }
+    /** Exact double stomatal conductance (mol m-2 s-1) behind the committed waterFlux of a
+     * waterlogged daytime hour; NaN when gs itself is the kernel input. Transient. */
+    transient double hydraulicStomatalConductanceExact = Double.NaN;
+    public boolean hasCurrentHydraulicThermalReference() {
+        return hydraulicThermalReferenceValid && hydraulicThermalReferenceStep==step
+            && !Float.isNaN(hydraulicThermalReference) && !Float.isInfinite(hydraulicThermalReference)
+            && hydraulicStomatalConversion>0.0
+            && hydraulicStomatalConversion==stomatalMolarDensity(hydraulicThermalReference);
+    }
+    public float getHydraulicThermalReference() {
+        if(!hasCurrentHydraulicThermalReference()) throw new IllegalStateException("Missing or stale hydraulic thermal reference");
+        return hydraulicThermalReference;
+    }
+    public double getHydraulicStomatalConversion() {
+        if(!hasCurrentHydraulicThermalReference()) throw new IllegalStateException("Missing or stale hydraulic stomatal conversion");
+        return hydraulicStomatalConversion;
+    }
+    /** Transient legacy/new-leaf state has no accepted hour; it must not fabricate provenance. */
+    public boolean hasAcceptedStomatalState() {
+        return acceptedStomatalStep==step && acceptedStomatalConversion>0.0
+            && acceptedStomatalConversion==stomatalMolarDensity(acceptedStomatalThermalReference)
+            && !Double.isNaN(acceptedStomatalConductanceMol) && !Double.isInfinite(acceptedStomatalConductanceMol)
+            && acceptedStomatalConductanceMol>=0.0 && gs==acceptedStomatalConductanceMol
+            && acceptedStomatalConductanceMPerS==acceptedStomatalConductanceMol/acceptedStomatalConversion;
+    }
+    /** Charts use accepted molar gs directly; never round-trip through a global/updated temperature. */
+    public double getAcceptedStomatalConductanceForOutput() {
+        return hasAcceptedStomatalState() ? acceptedStomatalConductanceMol : Double.NaN;
+    }
 	/** Potential transpiration rate per unit of area in mm s-1, calculated in calcEP. */
 	double EP;
 	/** Actual transpiration limited by soil water availability in mm/s. */
@@ -2145,20 +2826,20 @@ module PhotosynthateOrgan extends GrowingOrgan implements ILightInterceptable
 	/** Dark respiration, similar to leaf maintenance cost. */
 	double Rd;
 	/** Actual stomatal conductance. */
-	float RSWa;
+	double RSWa;
 	/** g0 for an individual leaf. */
-	float g0_leaf;
+	double g0_leaf;
 	/** Maximum stomatal conductance in the Tardieu Davies function. */
-	float eq1_alpha;
+	double eq1_alpha;
 	/** Percentage loss of conductivity for each individual leaf. */
-	float PLC_leaf;
+	double PLC_leaf;
 	/** Percentage loss of conductivity for each individual leaf in the previous step. */
-	float PLC_leaf_pre;
+	double PLC_leaf_pre;
 	
 	/** Actual stomatal conductance in mol m-2 s-1. */
 	@JsonPropertyDescription("Realized molar stomatal conductance.")
 	@Unit("mol/m2/s")
-	public float gs;
+	public double gs;
 	/** Leaf width. */
 	float width;
 	/** Wind speed. */
@@ -2166,13 +2847,13 @@ module PhotosynthateOrgan extends GrowingOrgan implements ILightInterceptable
 	/** Contains Alim and GSWpm. */
 	double[] AlimResult = new double[3];
 	/** Hydraulic conductance between xylem and evaporative sites in mg MPa-1 s-1. */
-	float Gxl;
+	double Gxl;
 	/** Effect of ABA on hydraulic conductance. */
-	float GxlABA;
+	double GxlABA;
 	/** Circadian-dependent fraction of hydraulic conductance. */
-	float Gxlcircad;
+	double Gxlcircad;
 	/** Transpiration-dependent fraction of hydraulic conductance. */
-	float Gxltranspi;
+	double Gxltranspi;
 	
 	/** intermediate variables, trival */
 	double leafHeight_pesudo = 1.0; 
@@ -2263,9 +2944,9 @@ module PhotosynthateOrgan extends GrowingOrgan implements ILightInterceptable
 	static double aM = 6.3;
 	static double bM = 53.5;
 	
-	/** Clamps for LMA avoid unrealistic values.
-	 *  - LMA_min = 45 g m⁻² (thin, shade leaves)
-	 *  - LMA_max = 80 g m⁻² (thick, sun leaves in grapevine)
+	/** Leaf LMA bounds (g DM m-2). Trait regressions also use these bounds.
+	 *  LMA_min and LMA_max are exclusively the calibrated shade/sun bounds of
+	 *  the light-acclimated morphological LMA relationship.
 	 */
 	static double LMA_min = 45;
 	static double LMA_max = 80;
@@ -2303,6 +2984,8 @@ module PhotosynthateOrgan extends GrowingOrgan implements ILightInterceptable
 		abs = 0;
 		absm2 = 0;
 		incPARm2 = 0;
+		incFarRedm2 = 0;
+		incRedm2 = 0;
 		absPAR = 0;
 		absRed = 0;
 		absFarRed = 0;
@@ -2313,8 +2996,10 @@ module PhotosynthateOrgan extends GrowingOrgan implements ILightInterceptable
 
 	LightInterceptionResult result = getPhotosynthateLightResult(this, area, effectiveLayerFactor);
 	incPARm2 = result.incPARm2;
+	incFarRedm2 = result.incFarRedm2;
+	incRedm2 = result.incRedm2;
 	absPAR = result.absPAR;
-	absRed = 0;
+	absRed = result.absRed;
 	absFarRed = result.absFarRed;
 	abs = result.abs;
 	absm2 = result.absm2;
@@ -2357,6 +3042,8 @@ module PhotosynthateOrgan extends GrowingOrgan implements ILightInterceptable
 
 	void calcPotentialPhotosynthesis()
 	{
+        invalidateHydraulicThermalReference();
+        hydraulicStomatalConductanceExact = Double.NaN;
 		if(Double.isNaN(gs)) {
 				 if (printFlag) { println("gs is na"); }
 					gs = g0_leaf;
@@ -2387,7 +3074,12 @@ module PhotosynthateOrgan extends GrowingOrgan implements ILightInterceptable
 				Alim = AlimResult[0];
 				GSWpm = Math.max(AlimResult[1], 1e-6);
 				Rd = AlimResult[2];
-				EP = Math.max(calcEP2(absm2,Tleaf,Ta,rh,windSpeed,leafHeight_pesudo,leafWidth_pesudo,GSWpm,ra), 1e-6);
+                float passTwoThermalReference=(float)Tleaf;
+				EP = Math.max(calcEP2(absm2,passTwoThermalReference,Ta,rh,windSpeed,leafHeight_pesudo,leafWidth_pesudo,GSWpm,ra), 1e-6);
+                hydraulicThermalReference=passTwoThermalReference;
+                hydraulicStomatalConversion=stomatalMolarDensity(passTwoThermalReference);
+                hydraulicThermalReferenceStep=step;
+                hydraulicThermalReferenceValid=!Float.isNaN(passTwoThermalReference) && !Float.isInfinite(passTwoThermalReference);
 				Tleaf = calcTleaf(absm2,Ta,windSpeed,leafHeight_pesudo,leafWidth_pesudo,EP);
 				waterFluxPotential =  EP * area * 1e6;  // from 1 mm s = 1kg/m2/s, from kg to mg, is 1e6
 				if(Double.isNaN(Tleaf)) Tleaf = Ta;
@@ -2400,14 +3092,12 @@ module PhotosynthateOrgan extends GrowingOrgan implements ILightInterceptable
      */
 	boolean shouldCalcAnet() 
 	{
+		if (isLeafGasExchangeTestScenario()) return true;
+		if (!isCurrentLightEligible() || !isLightInterceptionStepPrepared()) return false;
 		if (this instanceof Leaf && ((Leaf) this).usesMatureTwoPoolCarbon()) {
 			return isPhotoperiodLight() && this.area > 1e-4;
 		}
-		if(!isLeafGasExchangeTestScenario()) {
-			return(globalRadiation > LIGHT_THRESHOLD && this.area > 1e-4);
-		} else {
-			return true;
-		} 
+		return globalRadiation > LIGHT_THRESHOLD && this.area > 1e-4;
 		
 		
 	} 
@@ -2417,21 +3107,21 @@ module PhotosynthateOrgan extends GrowingOrgan implements ILightInterceptable
      * @param leafWaterFlux The rate of water flow through the leaf.
      * @return The leaf conductance.
      */
-	float calcLeafConductance(double leafWaterFlux) {
-	  //Hydraulic ConductancesupdateLeafStatusAtNight
-	  // conductances depending on transpiration
-	  Gxltranspi = max(min(Tautranspigxl* leafWaterFlux, Gxlmax) , Gxlmin);
-	  //ABA effect
-	  float ABA = plantBaseID <= 0 ? 1e-5 : getPlantBase().ABA;
-	  GxlABA =  TauABAgxl * Math.log(ABA / 20);
-	  // Conductances 
-	  Gxl =   max(min((Gxl0 +  Gxltranspi) * (1 + GxlABA ) , Gxlmax) , Gxlmin);
-	  
-	  //if (printFlag) { println(" Gxlcircad " + Gxlcircad + " Gxltranspi " + Gxltranspi + " GxlABA " + GxlABA); }
-	 // if (printFlag) { println("leaf conductance: " + Gxl + " Gxlmin " + Gxlmin + " Gxlmax " + Gxlmax ); }
-	  return(Gxl);
-	}
-	
+    /** Candidate ABA is an explicit input; trials never update live Gxl fields. */
+    private double evalLeafConductance(LeafWaterCandidate c, double flux, double aba) {
+        c.Gxltranspi = max(min(Tautranspigxl * flux, Gxlmax), Gxlmin);
+        c.GxlABA = TauABAgxl * Math.log(aba / 20);
+        c.Gxl = max(min((Gxl0 + c.Gxltranspi) * (1 + c.GxlABA), Gxlmax), Gxlmin);
+        c.conductanceEvaluated = true;
+        return c.Gxl;
+    }
+    double calcLeafConductance(double leafWaterFlux) {
+        LeafWaterCandidate c = new LeafWaterCandidate();
+        evalLeafConductance(c, leafWaterFlux, plantBaseID <= 0 ? 1e-5 : getPlantBase().ABA);
+        Gxltranspi=c.Gxltranspi; GxlABA=c.GxlABA; Gxl=c.Gxl;
+        return Gxl;
+    }
+
 	/**
      * Updates the wind speed at the leaf's height.
      */
@@ -2500,19 +3190,51 @@ private int index = 0;
 		return (Organ) first((* this (<--)+ Internode*));
 	}
 
-	public LeafWaterCandidate evalActualTranspirationCandidate(
-		double fWaterFluxCandidate,
-		double candidateXylemWaterPotential,
-		double candidateABA
-	) {
+    private boolean finiteLeafWaterValue(double x) {return !Double.isNaN(x) && !Double.isInfinite(x);}
+    private boolean usableLeafWaterState(LeafWaterCandidate c) {
+        return finiteLeafWaterValue(c.waterFlux) && c.waterFlux>=0
+            && finiteLeafWaterValue(c.waterPotential) && finiteLeafWaterValue(c.waterPotentialBoundary)
+            && finiteLeafWaterValue(c.meanPreviousWaterPotential) && finiteLeafWaterValue(c.Ka) && c.Ka>=0
+            && finiteLeafWaterValue(c.PLC_leaf) && c.PLC_leaf>=0 && c.PLC_leaf<=1
+            && finiteLeafWaterValue(c.gs) && c.gs>=0 && finiteLeafWaterValue(c.g0_leaf) && c.g0_leaf>=0
+            && finiteLeafWaterValue(c.eq1_alpha) && c.eq1_alpha>=0
+            && c.thermalReferenceStep==step && c.stomatalConversion>0.0
+            && c.stomatalConversion==stomatalMolarDensity(c.thermalReference)
+            && finiteLeafWaterValue(c.stomatalConductanceMPerS) && c.stomatalConductanceMPerS>=0.0
+            && c.stomatalConductanceMPerS==c.gs/c.stomatalConversion
+            && (!c.conductanceEvaluated || (c.Ka>0 && finiteLeafWaterValue(c.Gxl) && c.Gxl>0
+                && finiteLeafWaterValue(c.GxlABA) && finiteLeafWaterValue(c.Gxltranspi)));
+    }
+    public LeafWaterCandidate evalActualTranspirationCandidate(double f, double rootPsi, double aba) {
+        Organ parent=candidateParentOrgan();
+        return evalActualTranspirationCandidate(f,rootPsi,aba,parent==null ? inputWaterPotential : parent.waterPotential);
+    }
+    public LeafWaterCandidate evalActualTranspirationCandidate(double fWaterFluxCandidate,
+            double candidateXylemWaterPotential,double candidateABA,double candidateParentPotential) {
 		LeafWaterCandidate c = new LeafWaterCandidate();
 		c.fWaterFlux = fWaterFluxCandidate;
 		c.candidateXylemWaterPotential = candidateXylemWaterPotential;
 		c.candidateABA = candidateABA;
 		c.valid = false;
+        if (!finiteLeafWaterValue(fWaterFluxCandidate) || fWaterFluxCandidate<0 || fWaterFluxCandidate>1
+            || !finiteLeafWaterValue(candidateXylemWaterPotential) || !finiteLeafWaterValue(candidateABA)
+            || !finiteLeafWaterValue(candidateParentPotential) || !finiteLeafWaterValue(area) || area<0
+            || !finiteLeafWaterValue(absm2) || !finiteLeafWaterValue(Ta) || !finiteLeafWaterValue(rh)
+            || !finiteLeafWaterValue(windSpeed) || !finiteLeafWaterValue(ra) || ra<=0
+            || !finiteLeafWaterValue(GSWpm) || GSWpm<0) return c;
 
-		double localTleaf = Tleaf;
-		if (Double.isNaN(localTleaf)) localTleaf = Ta + 0.5;
+        double localTleaf;
+        if (isLeafHydraulicBypassTestScenario()) {
+            // Explicit imposed leaf-only tests retain their supplied thermal boundary.
+            localTleaf=Tleaf;if(Double.isNaN(localTleaf)) localTleaf=Ta+0.5;
+        } else {
+            if(!hasCurrentHydraulicThermalReference()) return c;
+            localTleaf=getHydraulicThermalReference();
+        }
+        if (!finiteLeafWaterValue(localTleaf) || !finiteLeafWaterValue(incPARm2)) return c;
+        c.thermalReference=(float)localTleaf;c.thermalReferenceStep=step;
+        c.stomatalConversion=stomatalMolarDensity(c.thermalReference);
+        if(!finiteLeafWaterValue(c.stomatalConversion) || c.stomatalConversion<=0.0) return c;
 
 		if (isLeafGasExchangeTestScenario()) {
 			double observedPsi = inputWaterPotential;
@@ -2523,7 +3245,7 @@ private int index = 0;
 			if (Double.isNaN(c.PLC_leaf)) c.PLC_leaf = PLC_leaf_pre;
 			c.Ka = Ka;
 			c.g0_leaf = g0 * (1 - c.PLC_leaf);
-			c.eq1_alpha = max(0, GSWpm * UNIT_CONVERSION_STOMATA - 1.6 * c.g0_leaf);
+			c.eq1_alpha = max(0, GSWpm * c.stomatalConversion - 1.6 * c.g0_leaf);
 			if (incPARm2 > LIGHT_THRESHOLD * fPAR) {
 				c.gs = 1.6 * c.g0_leaf + c.eq1_alpha * waterPotentialRes(c.waterPotential, eq1_a, eq1_b);
 				if (Double.isNaN(c.gs)) {
@@ -2533,55 +3255,28 @@ private int index = 0;
 			} else {
 				c.gs = 1.6 * c.g0_leaf;
 			}
+			c.stomatalConductanceMPerS=c.gs/c.stomatalConversion;
 			c.waterFlux = Math.max(1e6 * this.area * calcEP2(absm2, localTleaf, Ta, rh, windSpeed,
-						leafHeight_pesudo, leafWidth_pesudo, c.gs / UNIT_CONVERSION_STOMATA, ra),
+						leafHeight_pesudo, leafWidth_pesudo, c.stomatalConductanceMPerS, ra),
 						1e-10);
 			if (Double.isNaN(c.waterFlux)) c.waterFlux = waterFluxPotential;
-			c.valid = !(Double.isNaN(c.waterFlux) || Double.isInfinite(c.waterFlux));
+			c.valid = usableLeafWaterState(c);
 			return c;
 		}
 
-		Organ parentOrgan = candidateParentOrgan();
-		if (parentOrgan != null) {
-			c.waterPotentialBoundary = parentOrgan.waterPotential;
-		} else {
-			c.waterPotentialBoundary = inputWaterPotential;
-		}
+		c.waterPotentialBoundary=candidateParentPotential;
 
 		double actualWaterFlux = waterFluxPotential * fWaterFluxCandidate;
-		float[] localWaterPotentialPreArray = new float[waterPotential_preArray.length];
-		for (int j = 0; j < waterPotential_preArray.length; j++) {
-			localWaterPotentialPreArray[j] = waterPotential_preArray[j];
-		}
-		int localIndex = index;
-
-		for (int i = 1; i <= 2; i++) {
-			double meanWaterPotential = 0;
-			for (int j = 0; j < localWaterPotentialPreArray.length; j++) {
-				meanWaterPotential += localWaterPotentialPreArray[j];
-			}
-			meanWaterPotential /= localWaterPotentialPreArray.length;
-			c.meanPreviousWaterPotential = meanWaterPotential;
-
-			c.PLC_leaf = Math.min(0.99, Math.max(0.01, 1 / (1 + Math.exp(PLC_a * (meanWaterPotential - PLC_b)))));
-			if (Double.isNaN(c.PLC_leaf)) c.PLC_leaf = PLC_leaf_pre;
-
-			c.Ka = Math.max(this.calcLeafConductance(actualWaterFlux) * (1 - c.PLC_leaf), Gxlmin);
-
-			double upperPsi = candidateXylemWaterPotential;
-			if (Double.isNaN(upperPsi) || Double.isInfinite(upperPsi)) upperPsi = c.waterPotentialBoundary;
-			c.waterPotential = Math.min(upperPsi, Math.max(-4, c.waterPotentialBoundary - actualWaterFlux / c.Ka));
-			if (Double.isNaN(c.waterPotential)) c.waterPotential = waterPotential_pre;
-
-			localWaterPotentialPreArray[localIndex] = ((float) c.waterPotential + (float) meanWaterPotential) / 2;
-			localIndex = (localIndex + 1) % localWaterPotentialPreArray.length;
-		}
+		evalLeafHydraulicPasses(c, actualWaterFlux, candidateXylemWaterPotential, candidateABA);
 
 		if (incPARm2 > LIGHT_THRESHOLD * fPAR) {
 			c.g0_leaf = g0 * (1 - c.PLC_leaf);
-			c.eq1_alpha = max(0, GSWpm * UNIT_CONVERSION_STOMATA - 1.6 * c.g0_leaf);
+			c.eq1_alpha = max(0, GSWpm * c.stomatalConversion - 1.6 * c.g0_leaf);
 			PlantBase pb = candidatePlantBase();
-			boolean candidateWaterLogging = (pb != null && pb.waterLogging);
+			// The fixed waterlogged rule gs = g0 + f*(gsmax-g0) survives only for explicit
+			// imposed leaf-only bypass tests. Production waterlogged hours solve a
+			// canopy-common stomatal factor (prepare/eval/finalizeWaterlogged... below).
+			boolean candidateWaterLogging = (pb != null && pb.waterLogging && isLeafHydraulicBypassTestScenario());
 
 			if (!candidateWaterLogging) {
 				if (stomataWaterResFunction == WATER_POTENTIAL_ONLY) {
@@ -2605,17 +3300,128 @@ private int index = 0;
 			c.gs = 1.6 * c.g0_leaf;
 		}
 
+		c.stomatalConductanceMPerS=c.gs/c.stomatalConversion;
 		c.waterFlux = Math.max(1e6 * this.area * calcEP2(absm2, localTleaf, Ta, rh, windSpeed,
-					leafHeight_pesudo, leafWidth_pesudo, c.gs / UNIT_CONVERSION_STOMATA, ra),
+					leafHeight_pesudo, leafWidth_pesudo, c.stomatalConductanceMPerS, ra),
 					1e-10);
 		if (Double.isNaN(c.waterFlux)) c.waterFlux = waterFluxPotential;
-		c.valid = !(Double.isNaN(c.waterFlux) || Double.isInfinite(c.waterFlux)
-			|| Double.isNaN(c.waterPotential) || Double.isInfinite(c.waterPotential));
+		c.valid = usableLeafWaterState(c);
 		return c;
 	}
 
+	/** Existing two-pass PLC, leaf conductance and leaf water potential law at a given
+	 * leaf flow (mg water s-1). Writes only the candidate and a local history copy. */
+	private void evalLeafHydraulicPasses(LeafWaterCandidate c, double actualWaterFlux,
+			double candidateXylemWaterPotential, double candidateABA) {
+		double[] localWaterPotentialPreArray = new double[waterPotential_preArray.length];
+		for (int j = 0; j < waterPotential_preArray.length; j++) {
+			localWaterPotentialPreArray[j] = waterPotential_preArray[j];
+		}
+		int localIndex = index;
+
+		for (int i = 1; i <= 2; i++) {
+			double meanWaterPotential = 0;
+			for (int j = 0; j < localWaterPotentialPreArray.length; j++) {
+				meanWaterPotential += localWaterPotentialPreArray[j];
+			}
+			meanWaterPotential /= localWaterPotentialPreArray.length;
+			c.meanPreviousWaterPotential = meanWaterPotential;
+
+			c.PLC_leaf = Math.min(0.99, Math.max(0.01, 1 / (1 + Math.exp(PLC_a * (meanWaterPotential - PLC_b)))));
+			if (Double.isNaN(c.PLC_leaf)) c.PLC_leaf = PLC_leaf_pre;
+
+			c.Ka = Math.max(evalLeafConductance(c, actualWaterFlux, candidateABA) * (1 - c.PLC_leaf), Gxlmin);
+
+			double upperPsi = candidateXylemWaterPotential;
+			if (Double.isNaN(upperPsi) || Double.isInfinite(upperPsi)) upperPsi = c.waterPotentialBoundary;
+			c.waterPotential = Math.min(upperPsi, Math.max(-4, c.waterPotentialBoundary - actualWaterFlux / c.Ka));
+			if (Double.isNaN(c.waterPotential)) c.waterPotential = waterPotential_pre;
+
+			localWaterPotentialPreArray[localIndex] = (c.waterPotential + meanWaterPotential) / 2.0;
+			localIndex = (localIndex + 1) % localWaterPotentialPreArray.length;
+		}
+	}
+
+	/**
+	 * Waterlogged daytime trial, stage 1 of 3 (Feddes target L = alpha*P is unchanged).
+	 *
+	 * The stomatal opening factor phi (dimensionless, 0..1) is common to the canopy:
+	 * gs_i = 1.6*g0_leaf_i + phi*eq1_alpha_i, so phi=0 keeps basal conductance and phi=1
+	 * is the potential conductance. PLC, g0_leaf and eq1_alpha follow the existing two-pass
+	 * law at the proportional estimate flow fEstimate*P_i and stay fixed for every phi of
+	 * this hour (a declared lagged-state approximation, like the existing two passes).
+	 * Returns an invalid candidate for any unusable input or state; there is no fallback.
+	 */
+	public LeafWaterCandidate prepareWaterloggedTranspirationCandidate(double fEstimate,
+			double candidateXylemWaterPotential, double candidateABA, double candidateParentPotential) {
+		LeafWaterCandidate c = new LeafWaterCandidate();
+		c.fWaterFlux = fEstimate;
+		c.candidateXylemWaterPotential = candidateXylemWaterPotential;
+		c.candidateABA = candidateABA;
+		c.valid = false;
+		c.waterloggedStomatalFactor = Double.NaN;
+		if (isLeafHydraulicBypassTestScenario() || isLeafGasExchangeTestScenario()) return c;
+		if (!finiteLeafWaterValue(fEstimate) || fEstimate<0 || fEstimate>1
+			|| !finiteLeafWaterValue(candidateXylemWaterPotential) || !finiteLeafWaterValue(candidateABA)
+			|| !finiteLeafWaterValue(candidateParentPotential) || !finiteLeafWaterValue(area) || area<0
+			|| !finiteLeafWaterValue(absm2) || !finiteLeafWaterValue(Ta) || !finiteLeafWaterValue(rh)
+			|| !finiteLeafWaterValue(windSpeed) || !finiteLeafWaterValue(ra) || ra<=0
+			|| !finiteLeafWaterValue(GSWpm) || GSWpm<0 || !finiteLeafWaterValue(incPARm2)
+			|| !hasCurrentHydraulicThermalReference()) return c;
+		c.thermalReference = getHydraulicThermalReference();
+        c.thermalReferenceStep=step;c.stomatalConversion=getHydraulicStomatalConversion();
+		c.waterPotentialBoundary = candidateParentPotential;
+		evalLeafHydraulicPasses(c, waterFluxPotential * fEstimate, candidateXylemWaterPotential, candidateABA);
+		c.g0_leaf = g0 * (1 - c.PLC_leaf);
+		if (incPARm2 > LIGHT_THRESHOLD * fPAR) {
+			c.eq1_alpha = max(0, GSWpm * c.stomatalConversion - 1.6 * c.g0_leaf);
+		} else {
+			c.eq1_alpha = 0;
+		}
+		c.gs = 1.6 * c.g0_leaf;
+        c.stomatalConductanceMPerS=c.gs/c.stomatalConversion;
+		c.waterFlux = evalWaterloggedTranspiration(c, 0.0);
+		c.valid = usableLeafWaterState(c);
+		return c;
+	}
+
+	/** Waterlogged stage 2: native transpiration kernel (mg water s-1) at stomatal factor phi.
+	 * Conductance stays in double precision so E is continuous in phi; same 1e-10 floor. */
+	public double evalWaterloggedTranspiration(LeafWaterCandidate c, double phi) {
+		double gsWet = 1.6 * c.g0_leaf + phi * c.eq1_alpha; // mol m-2 s-1 representation of c.gs
+		return Math.max(1e6 * this.area * calcEP2Conductance(absm2, c.thermalReference, Ta, rh, windSpeed,
+			leafHeight_pesudo, leafWidth_pesudo, gsWet / c.stomatalConversion, ra), 1e-10);
+	}
+
+	/**
+	 * Waterlogged stage 3: fix the solved phi and this leaf's own transpiration leafFlow
+	 * (mg water s-1), then evaluate leaf conductance and the leaf water-potential drop with
+	 * that same flow from the parent potential of the actual-flow shoot fold. PLC is held
+	 * from stage 1. A nonfinite or clamped-to-NaN state is invalid rather than replaced.
+	 */
+	public void finalizeWaterloggedTranspirationCandidate(LeafWaterCandidate c, double phi,
+			double leafFlow, double candidateParentPotential) {
+		c.valid = false;
+		if (!finiteLeafWaterValue(phi) || phi<0 || phi>1 || !finiteLeafWaterValue(leafFlow) || leafFlow<0
+			|| !finiteLeafWaterValue(candidateParentPotential)) return;
+		c.waterloggedStomatalFactor = phi;
+		c.waterPotentialBoundary = candidateParentPotential;
+		c.Ka = Math.max(evalLeafConductance(c, leafFlow, c.candidateABA) * (1 - c.PLC_leaf), Gxlmin);
+		c.waterPotential = Math.min(c.candidateXylemWaterPotential,
+			Math.max(-4, c.waterPotentialBoundary - leafFlow / c.Ka));
+		c.gsExact = 1.6 * c.g0_leaf + phi * c.eq1_alpha;
+		c.gs = c.gsExact;
+        c.stomatalConductanceMPerS=c.gs/c.stomatalConversion;
+		c.waterFlux = leafFlow;
+		c.valid = usableLeafWaterState(c);
+	}
+
 	public void commitActualTranspirationCandidate(LeafWaterCandidate c) {
-		if (c == null) return;
+        if (c==null || !c.valid || !usableLeafWaterState(c))
+            throw new IllegalArgumentException("Unqualified leaf hydraulic candidate");
+        if(!isLeafHydraulicBypassTestScenario() && (!hasCurrentHydraulicThermalReference()
+            || c.thermalReference!=hydraulicThermalReference || c.stomatalConversion!=hydraulicStomatalConversion))
+            throw new IllegalArgumentException("Stale leaf hydraulic thermal/conversion candidate");
 
 		if(plantBaseID <= 0) {
 			PlantBase pb = first((* this (<--)+ PlantBase*));
@@ -2628,20 +3434,30 @@ private int index = 0;
 
 		this.waterPotential_b = c.waterPotentialBoundary;
 		this.waterPotential = c.waterPotential;
-		this.waterPotential_pre = (float) c.waterPotential;
+		this.waterPotential_pre = c.waterPotential;
 		this.PLC_leaf = c.PLC_leaf;
 		this.PLC_leaf_pre = c.PLC_leaf;
 		this.Ka = c.Ka;
 		this.g0_leaf = c.g0_leaf;
-		this.eq1_alpha = (float) c.eq1_alpha;
+		this.eq1_alpha = c.eq1_alpha;
 		this.gs = c.gs;
+        this.GSWa=c.stomatalConductanceMPerS;
+        this.acceptedStomatalConversion=c.stomatalConversion;
+        this.acceptedStomatalThermalReference=c.thermalReference;
+        this.acceptedStomatalStep=c.thermalReferenceStep;
+        this.acceptedStomatalConductanceMol=c.gs;
+        this.acceptedStomatalConductanceMPerS=c.stomatalConductanceMPerS;
+		this.hydraulicStomatalConductanceExact = c.gsExact;
 		this.waterFlux = c.waterFlux;
+        if (c.conductanceEvaluated) {
+            this.Gxl=c.Gxl; this.GxlABA=c.GxlABA; this.Gxltranspi=c.Gxltranspi;
+        }
 
 		if (isLeafGasExchangeTestScenario()) {
-			Arrays.fill(waterPotential_preArray, (float) c.waterPotential);
+			Arrays.fill(waterPotential_preArray, c.waterPotential);
 			index = 0;
 		} else {
-			waterPotential_preArray[index] = ((float) c.waterPotential + (float) c.meanPreviousWaterPotential) / 2;
+			waterPotential_preArray[index] = (c.waterPotential + c.meanPreviousWaterPotential) / 2.0;
 			index = (index + 1) % waterPotential_preArray.length;
 		}
 
@@ -2702,7 +3518,8 @@ private int index = 0;
 		Ea_min = Math.min(Ea, Ea_min); 
 		//leaf-air temperature difference (delta T) and leaf temperature 
 		//actual stomata resistance
-		GSWa = gs/UNIT_CONVERSION_STOMATA; //m/s
+		if(!hasAcceptedStomatalState()) throw new IllegalStateException("Missing or inconsistent accepted stomatal provenance");
+        GSWa = acceptedStomatalConductanceMPerS; // exact accepted m/s input; later Tleaf is not a new conversion
 		RSWa = 1/GSWa;  //s/m
 		// //new Tleaf under Ea
 		Tleaf = calcTleaf(absm2,Ta,windSpeed,leafHeight_pesudo,leafWidth_pesudo,Ea); 
@@ -2710,13 +3527,13 @@ private int index = 0;
 		// new net photosynthesis rate
 		AlimResult = calcAlim(incPARm2,leafNcontent,Tleaf,rh, g0_leaf,
 			getPhotosynthesisCarbonInhibition(),
-			getPhotosynthesisJmaxCarbonSensitivity(), this.organType);
+			getPhotosynthesisJmaxCarbonSensitivity(), this.organType, acceptedStomatalThermalReference);
 		
 		Alim = AlimResult[0];
 		GSWpm = Math.max(AlimResult[1], 1e-6);
 		Rd = AlimResult[2];
 		
-		float RSWpm = 1/GSWpm;
+		double RSWpm = 1.0/GSWpm;
 		
 		double ratio = RSWpm >= RSWa ? 1 :  
 						(1.6 * RSWpm + 1.3*0.93*rbh(windSpeed,leafWidth_pesudo) + rt(windSpeed, leafHeight_pesudo))/
@@ -2788,11 +3605,13 @@ private int index = 0;
 	 */
 	void updateLeafStatusAtNight() 
 	{
+        invalidateHydraulicThermalReference();
+        hydraulicStomatalConductanceExact = Double.NaN;
 		Alim = 0; AlimActual = 0; assimilatedCO2 =0; carbonAssimilation = 0;
 		Tleaf = Ta; absm2 = 0;
 		EP = NIGHT_TRANSPIRATION; 
 		Ka = 5;
-		if(hourOfDay == sunriseTime) Ea_min = 1e-6;
+		if (claimPhotoperiodDawn(this)) Ea_min = 1e-6;
 		Ea = Math.min(NIGHT_TRANSPIRATION * (1 - PLC_leaf), Ea_min); 
 		this.waterPotential_pre = waterPotential;
 		//if (printFlag) { println("  PLC_leaf " +  PLC_leaf); }
@@ -2840,7 +3659,6 @@ private int index = 0;
 	
 	void dailyUpdateLeafTraits() {
 		pushDailyPPFD();
-		if(step <= 2) assignLeafTraits(0, 10);
 		
 		if (day % 7 == 0 && hourOfDay == 1) {
 			PlantBase pb = getPlantBase();
@@ -2850,7 +3668,7 @@ private int index = 0;
 		}
 		
 		// --------- PRIETO / other dynamic modes ----------
-		if (day >= 5 && nitrogenMode != null && nitrogenMode.contains("dynamic")) {
+		if (nitrogenMode != null && nitrogenMode.contains("dynamic")) {
 			assignLeafTraits(tt, getPPFD10());
 		}
 
@@ -3008,30 +3826,114 @@ void assignLeafTraits(double thermalTime, double PPFD10) {
 }
 
 	
-	// fields
+	// Ten-day calibrated predictor; before ten valid days, use only available days.
 	static final int PPFD_BUF_LEN = 10;
 	double[] ppfdBuf = new double[PPFD_BUF_LEN];
 	int ppfdIdx = 0, ppfdCount = 0;
+	int ppfdInheritedCount = 0;
 	double dailyPPFDmol = 0.0;     // accumulate through the day (mol m^-2 d^-1)
+	boolean dailyPPFDHasValidObservation = false;
+	long ppfdLastAccumulationStep = Long.MIN_VALUE;
+	double ppfdLastStepContribution = 0.0;
 	
-	// each hour (or sub-hour): accumulate incident PAR
+	// Each valid light step contributes once; a later fallback replaces that step's value.
 	void accumulateHourlyPPFD(double PAR_umol_m2_s, double hours) {
-		dailyPPFDmol += (PAR_umol_m2_s * 3600.0 * hours) / 1.0e6;
+		if (Double.isNaN(PAR_umol_m2_s) || Double.isInfinite(PAR_umol_m2_s)
+				|| PAR_umol_m2_s < 0.0 || Double.isNaN(hours)
+				|| Double.isInfinite(hours) || hours <= 0.0) return;
+		double contribution = (PAR_umol_m2_s * 3600.0 * hours) / 1.0e6;
+		if (ppfdLastAccumulationStep == step) {
+			dailyPPFDmol -= ppfdLastStepContribution;
+		}
+		dailyPPFDmol += contribution;
+		ppfdLastAccumulationStep = step;
+		ppfdLastStepContribution = contribution;
+		dailyPPFDHasValidObservation = true;
 	}
 	
-	// end-of-day
-	void pushDailyPPFD() {
-		ppfdBuf[ppfdIdx] = dailyPPFDmol;
-		ppfdIdx = (ppfdIdx + 1) % PPFD_BUF_LEN;
-		if (ppfdCount < PPFD_BUF_LEN) ppfdCount++;
-		dailyPPFDmol = 0.0; // reset for next day
+	/** End-of-day push; missing light observations do not become zero-light days. */
+	boolean pushDailyPPFD() {
+		boolean pushed = dailyPPFDHasValidObservation;
+		if (pushed) {
+			boolean overwritesInherited = ppfdCount == PPFD_BUF_LEN
+				&& ppfdInheritedCount > 0;
+			ppfdBuf[ppfdIdx] = Math.max(0.0, dailyPPFDmol);
+			ppfdIdx = (ppfdIdx + 1) % PPFD_BUF_LEN;
+			if (ppfdCount < PPFD_BUF_LEN) ppfdCount++;
+			if (overwritesInherited) ppfdInheritedCount--;
+		}
+		dailyPPFDmol = 0.0;
+		dailyPPFDHasValidObservation = false;
+		ppfdLastAccumulationStep = Long.MIN_VALUE;
+		ppfdLastStepContribution = 0.0;
+		return pushed;
+	}
+
+	void clearPPFDHistory() {
+		for (int i = 0; i < PPFD_BUF_LEN; i++) ppfdBuf[i] = 0.0;
+		ppfdIdx = 0;
+		ppfdCount = 0;
+		ppfdInheritedCount = 0;
+		dailyPPFDmol = 0.0;
+		dailyPPFDHasValidObservation = false;
+		ppfdLastAccumulationStep = Long.MIN_VALUE;
+		ppfdLastStepContribution = 0.0;
+	}
+
+	/** Export valid observations from oldest to newest, independent of ring order. */
+	double[] orderedValidPPFDHistory() {
+		double[] ordered = new double[ppfdCount];
+		int oldest = (ppfdCount < PPFD_BUF_LEN) ? 0 : ppfdIdx;
+		for (int i = 0; i < ppfdCount; i++) {
+			ordered[i] = ppfdBuf[(oldest + i) % PPFD_BUF_LEN];
+		}
+		return ordered;
+	}
+
+	/** Copy only genuine source observations and preserve their chronology. */
+	void copyAvailablePPFDHistoryFrom(PhotosynthateOrgan source) {
+		clearPPFDHistory();
+		if (source == null) return;
+		double[] ordered = source.orderedValidPPFDHistory();
+		int start = Math.max(0, ordered.length - PPFD_BUF_LEN);
+		for (int i = start; i < ordered.length; i++) {
+			ppfdBuf[ppfdCount++] = ordered[i];
+		}
+		ppfdIdx = ppfdCount % PPFD_BUF_LEN;
+		ppfdInheritedCount = ppfdCount;
+	}
+
+	/** Configured neutral LMA prior, kept separate from observed PPFD count. */
+	double neutralReferenceLMA() {
+		double reference = initialConditions.LMA_middle;
+		if (Double.isNaN(reference) || Double.isInfinite(reference)
+				|| reference <= 0.0) reference = 0.5 * (LMA_min + LMA_max);
+		return Math.max(LMA_min, Math.min(LMA_max, reference));
+	}
+
+	double neutralReferencePPFD() {
+		if (Double.isNaN(aM) || Double.isInfinite(aM) || Math.abs(aM) < 1.0e-12)
+			return 10.0;
+		double prior = Math.exp((neutralReferenceLMA() - bM) / aM);
+		if (Double.isNaN(prior) || Double.isInfinite(prior) || prior <= 0.0)
+			return 10.0;
+		return prior;
 	}
 	
 	// getter used by assignLeafTraits
 	double getPPFD10() {
-		if (ppfdCount == 0) return 10.0; // safe default
-		double s = 0.0; for (int i = 0; i < ppfdCount; i++) s += ppfdBuf[i];
+		if (ppfdCount == 0) return neutralReferencePPFD();
+		double s = 0.0;
+		double[] ordered = orderedValidPPFDHistory();
+		for (int i = 0; i < ordered.length; i++) s += ordered[i];
 		return s / (double) ppfdCount;
+	}
+
+	String getPPFDHistorySource() {
+		if (ppfdCount == 0) return "fallback";
+		if (ppfdInheritedCount == ppfdCount) return "predecessor";
+		if (ppfdInheritedCount > 0) return "predecessor+own";
+		return "own";
 	}
 	
 	

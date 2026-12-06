@@ -314,9 +314,10 @@ public class InitiationStandard extends InitiationService {
 						float posY = y * rowDistance * nrRows;
 						float posX = x * plantDistance * nrPlants;
 					}
-					// The source field is already built under RH(rowOrientation) in the Axiom.
-					// Reapplying that rotation here rotates each copied field a second time.
-					[Translate(posX, posY, 0) CopyFieldBase]
+					// RH(rowOrientation) is a parent of the original FieldBase in the Axiom, not part
+					// of the instanced subtree, so each copy must be rotated (and offset) in the same
+					// row frame. Translate-only copies are misaligned for rowOrientation != 0.
+					[RH(rowOrientation) Translate(posX, posY, 0) CopyFieldBase]
 				)
 			)
 		)

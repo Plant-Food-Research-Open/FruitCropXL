@@ -270,7 +270,7 @@ public static double[][] normalizeStructuralVariationShootTable(double[][] input
 								 TANGENT_DIFFERENCE_COVARIANCES[direction], 
 								 NORMALIZED_LENGTH_COVARIANCES[direction], 
 								 CURVATURE_PROPORTION_COVARIANCES[direction]};
-		MultivariateNormalDistribution mnd = new MultivariateNormalDistribution(means, covariances);
+		MultivariateNormalDistribution mnd = new MultivariateNormalDistribution(structuralVariationRng, means, covariances); // seeded run stream
 		shootMNDs[direction] = mnd;
 	}
 }

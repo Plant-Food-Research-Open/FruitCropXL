@@ -875,6 +875,14 @@ private static void initializeResolvedBackend() {
 
 	if (isCpuLightMode()) {
 		if (lm == null) lm = new LightModel(rayCount, depth);
+		// Seed the CPU tracer from the run's RNG_SEED at every initialisation (lm is reused
+		// across runs in one JVM). A seed alone does not make multi-threaded tracing repeat:
+		// the ray split follows thread scheduling. Production keeps GroIMP's multi-threaded
+		// default; test and validation runners set FRUITCROPXL_LIGHT_THREADS=1 so identical
+		// runs give identical light.
+		lm.setSeed(RNG_SEED);
+		int lightThreads = resolveLightModelThreadCount();
+		if (lightThreads > 0) lm.setThreadCount(lightThreads);
 		lightInterceptionBackendVersion = "GroIMP LightModel";
 	} else if (isGpuLightMode()) {
 		if (FluxLM == null) {
@@ -977,9 +985,12 @@ public static void initializeLightInterceptionBackend() {
 
 
 private static void resetPhotosynthateLight(PhotosynthateOrgan target) {
+	if (claimPhotoperiodDawn(target)) target.Ea_min = 1e-6;
 	target.abs = 0;
 	target.absm2 = 0;
 	target.incPARm2 = 0;
+	target.incFarRedm2 = 0;
+	target.incRedm2 = 0;
 	target.absPAR = 0;
 	target.absRed = 0;
 	target.absFarRed = 0;
@@ -988,6 +999,7 @@ private static void resetPhotosynthateLight(PhotosynthateOrgan target) {
 	if (target instanceof Leaf) {
 		Leaf resetLeaf = (Leaf) target;
 		resetLeaf.hasValidLeafLightForPhotosynthesis = false;
+		resetLeaf.earlyLeafFallbackUsedThisStep = false;
 		resetLeaf.cumulativeLaiAbove = Double.NaN;
 	}
 }
@@ -1158,6 +1170,21 @@ private static boolean reducedModelNeedsStructuralFeatures() {
 }
 
 
+/** CPU light-model thread count from FRUITCROPXL_LIGHT_THREADS; 0 keeps GroIMP's own
+ * (multi-threaded) default. Test and validation runners export 1 for reproducible runs. */
+public static int resolveLightModelThreadCount() {
+	try {
+		String value = System.getenv("FRUITCROPXL_LIGHT_THREADS");
+		if (value != null && value.trim().length() > 0) {
+			int parsed = Integer.parseInt(value.trim());
+			if (parsed > 0) return parsed;
+		}
+	} catch (NumberFormatException e) {
+		// Compatibility fallback: an unusable value keeps GroIMP's default thread count.
+	}
+	return 0;
+}
+
 private static void prepareSelectedBackend() {
 	boolean forceLightRebuild = carbonDeficitLeafRemovalOccurred;
 	if (isGpuLightMode()) {
@@ -1184,9 +1211,14 @@ private static void updateRayLightSources() {[
 
 
 private static void populateAllLightTargets() {[
+	{ startRunPhase("light_result_transfer_assignment"); }
 	interceptableTarget:ILightInterceptable ::> { interceptableTarget.calcLight(); }
+	{ endRunPhase("light_result_transfer_assignment");
+	  if (associatePlantsToTiles || useLightSensors) startRunPhase("light_tile_sensor_aggregation");
+	  else skipRunPhase("light_tile_sensor_aggregation"); }
 	targetTile:Tile ::> { if (associatePlantsToTiles) targetTile.calcLight(); }
 	targetSensor:LightSensor ::> { if (useLightSensors) targetSensor.update(); }
+	{ if (associatePlantsToTiles || useLightSensors) endRunPhase("light_tile_sensor_aggregation"); }
 ]}
 
 
@@ -1207,11 +1239,38 @@ public static void validateCurrentLightInterceptionGraphCapabilities() {
 }
 
 
+/** Apply the owner-selected zero-factor imputation only after a successful eligible
+ * ray-tracing preparation, before light is assigned to leaves. Night/skipped/reduced
+ * backends retain the raw table values. Re-read the raw table on every call so a
+ * repeated step cannot reuse yesterday's imputation. Soil/far-red factors are untouched.
+ */
+public static void prepareActiveCanopyShadingFactors() {
+    if (!lightInterceptionStepPrepared || !isRayTracingLightMode()
+        || !calcLightInterception || !runLightModel || !isCurrentLightEligible()
+        || Double.isNaN(globalRadiation) || Double.isInfinite(globalRadiation)
+        || globalRadiation <= LIGHT_THRESHOLD || !useShadingFactor || SFT == null) return;
+    double[] resolved = SFT.resolveActiveCanopyFactors(year, dayOfYear, hourOfDay, true);
+    fLow = resolved[0]; fMid = resolved[1]; fUp = resolved[2];
+    if (resolved[3] >= 0 || resolved[4] >= 0 || resolved[5] >= 0) {
+        println("[shading-nearest-nonzero] step=" + step + " year=" + year
+            + " day=" + dayOfYear + " hour=" + hourOfDay
+            + " low=" + fLow + " mid=" + fMid + " up=" + fUp
+            + " donorHours=" + (int)resolved[3] + "," + (int)resolved[4] + "," + (int)resolved[5]
+            + " policy=same-day-earlier-tie imputed=true");
+    }
+}
+
 private static void executeLightInterceptionStep() {
+	startRunPhase("light_backend_setup");
 	validateCurrentLightInterceptionGraphCapabilities();
 	if (isRayTracingLightMode()) updateRayLightSources();
+	endRunPhase("light_backend_setup");
+	skipRunPhase(isRayTracingLightMode() ? "light_reduced_backend" : "light_ray_trace");
+	startRunPhase(isRayTracingLightMode() ? "light_ray_trace" : "light_reduced_backend");
 	prepareSelectedBackend();
+	endRunPhase(isRayTracingLightMode() ? "light_ray_trace" : "light_reduced_backend");
 	lightInterceptionStepPrepared = true;
+	prepareActiveCanopyShadingFactors();
 	populateAllLightTargets();
 }
 
@@ -1221,19 +1280,38 @@ private static void executeLightInterceptionStep() {
  * only after every supported target has been populated successfully.
  */
 public static void runLightInterceptionStep(boolean canopyAllowed) {
+	startRunPhase("light_reset");
 	lightInterceptionComputed = false;
 	lightInterceptionStepPrepared = false;
 	reducedLightPredictions.clear();
 	resetAllLightTargets();
+	endRunPhase("light_reset");
 	boolean meteoDirectLeaf = isMeteoDirectLeafLightMode();
-	if (!calcLightInterception || !runLightModel || (!canopyAllowed && !meteoDirectLeaf)) return;
-	if (!meteoDirectLeaf && globalRadiation <= LIGHT_THRESHOLD) return;
+	if (!calcLightInterception || !runLightModel || (!canopyAllowed && !meteoDirectLeaf)
+		|| !isCurrentLightEligible()
+		|| Double.isNaN(globalRadiation) || Double.isInfinite(globalRadiation)
+		|| globalRadiation < 0.0
+		|| (!meteoDirectLeaf && globalRadiation <= LIGHT_THRESHOLD)) {
+		String lightSkipReason = (!calcLightInterception || !runLightModel
+			|| (!canopyAllowed && !meteoDirectLeaf)) ? "disabled" : "no_light";
+		skipRunPhase("light_backend_setup", lightSkipReason);
+		skipRunPhase("light_backend_initialization", lightSkipReason);
+		skipRunPhase("light_ray_trace", lightSkipReason);
+		skipRunPhase("light_reduced_backend", lightSkipReason);
+		skipRunPhase("light_result_transfer_assignment", lightSkipReason);
+		skipRunPhase("light_tile_sensor_aggregation", lightSkipReason);
+		skipRunPhase("light_commit", lightSkipReason);
+		return;
+	}
 
+	startRunPhase("light_backend_initialization");
 	initializeLightInterceptionBackend();
+	endRunPhase("light_backend_initialization");
 	fallbackActivatedForCurrentInitialization = false;
 	try {
 		executeLightInterceptionStep();
 	} catch (RuntimeException primary) {
+		failRunPhase();
 		lightInterceptionStepPrepared = false;
 		lightInterceptionComputed = false;
 		reducedLightPredictions.clear();
@@ -1242,8 +1320,10 @@ public static void runLightInterceptionStep(boolean canopyAllowed) {
 		executeLightInterceptionStep();
 		lightInterceptionProvenanceRefreshPending = true;
 	}
+	startRunPhase("light_commit");
 	lightInterceptionComputed = true;
 	carbonDeficitLeafRemovalOccurred = false;
+	endRunPhase("light_commit");
 }
 
 
@@ -1291,11 +1371,155 @@ private static double nonNegativeFinite(double value) {
 }
 
 
-private static LightInterceptionResult reducedLeafResult(String responseVariable, double responseValue,
+/**
+ * Normalizes a PAR irradiance or ground-area PAR flux by above-canopy PAR.
+ * Environmental fPAR is the spectral fraction of global radiation that is
+ * PAR, so above-canopy PAR is fPAR * globalRadiation. This deliberately does
+ * not clamp valid ratios: plant ground-area PAR indices can exceed one.
+ */
+public static double normalizePARByAboveCanopy(double parQuantity,
+		double parSpectralFraction, double incomingGlobalRadiation) {
+	if (Double.isNaN(parQuantity) || Double.isInfinite(parQuantity) || parQuantity < 0
+		|| Double.isNaN(parSpectralFraction) || Double.isInfinite(parSpectralFraction)
+		|| parSpectralFraction <= 0
+		|| Double.isNaN(incomingGlobalRadiation) || Double.isInfinite(incomingGlobalRadiation)
+		|| incomingGlobalRadiation <= 0) return 0;
+	double aboveCanopyPAR = parSpectralFraction * incomingGlobalRadiation;
+	if (Double.isNaN(aboveCanopyPAR) || Double.isInfinite(aboveCanopyPAR)
+		|| aboveCanopyPAR <= 0) return 0;
+	return parQuantity / aboveCanopyPAR;
+}
+
+
+/**
+ * Derives incident far-red irradiance from absorbed far-red radiation using
+ * the current leaf optical properties. Returns zero for invalid source
+ * values, non-positive leaf area, or non-positive far-red absorptance.
+ */
+public static double incidentFarRedFromAbsorbed(double absorbedFarRed, double area) {
+	if (Double.isNaN(absorbedFarRed) || Double.isInfinite(absorbedFarRed)
+		|| absorbedFarRed < 0 || Double.isNaN(area) || Double.isInfinite(area)
+		|| area <= 0) return 0;
+	double absorptanceFarRed = 1 - reflectanceFarRed - transmittanceFarRed;
+	if (Double.isNaN(absorptanceFarRed) || Double.isInfinite(absorptanceFarRed)
+		|| absorptanceFarRed <= 0) return 0;
+	return nonNegativeFinite((absorbedFarRed / area) / absorptanceFarRed);
+}
+
+
+/**
+ * Above-canopy 700-750 nm far-red photon flux density inferred from PAR.
+ * The 0.19 coefficient is a provisional reference-sunlight source ratio, not
+ * an attenuation coefficient. Valid values are returned in umol m-2 s-1.
+ */
+public static double aboveCanopyFarRedPPF(double parSpectralFraction,
+		double incomingGlobalRadiation) {
+	if (Double.isNaN(parSpectralFraction) || Double.isInfinite(parSpectralFraction)
+		|| parSpectralFraction < 0 || parSpectralFraction > 1
+		|| Double.isNaN(incomingGlobalRadiation) || Double.isInfinite(incomingGlobalRadiation)
+		|| incomingGlobalRadiation <= 0) return 0;
+	return nonNegativeFinite(FAR_RED_TO_PAR_PPF * parSpectralFraction
+		* incomingGlobalRadiation);
+}
+
+
+/** Converts raw spectral channel 2 to absorbed 700-750 nm far-red radiation. */
+public static double absorbedFarRedFromRawChannels(double channel0, double channel1,
+		double channel2, double layerFactor, double parSpectralFraction) {
+	if (Double.isNaN(layerFactor) || Double.isInfinite(layerFactor) || layerFactor < 0
+		|| Double.isNaN(parSpectralFraction) || Double.isInfinite(parSpectralFraction)
+		|| parSpectralFraction < 0 || parSpectralFraction > 1) return 0;
+	return nonNegativeFinite(FAR_RED_TO_PAR_PPF * parSpectralFraction
+		* 3 * channel2 * layerFactor);
+}
+
+
+/**
+ * Converts raw spectral channel 2 to the legacy broadband non-PAR absorption
+ * proxy used by total shortwave radiation and leaf energy balance. This is not
+ * a spectrally resolved NIR measurement; it reuses the far-red-like optical
+ * transfer channel with the original (1 - fPAR) source scaling.
+ */
+public static double absorbedNIRProxyFromRawChannels(double channel0, double channel1,
+		double channel2, double layerFactor, double parSpectralFraction) {
+	if (Double.isNaN(layerFactor) || Double.isInfinite(layerFactor) || layerFactor < 0
+		|| Double.isNaN(parSpectralFraction) || Double.isInfinite(parSpectralFraction)
+		|| parSpectralFraction < 0 || parSpectralFraction > 1) return 0;
+	return nonNegativeFinite((1 - parSpectralFraction)
+		* 3 * channel2 * layerFactor);
+}
+
+
+/**
+ * Converts raw spectral channel 1 to absorbed 600-700 nm Red radiation.
+ * Red is provisionally represented as 36% of 400-700 nm PAR.
+ */
+public static double absorbedRedFromRawChannels(double channel0, double channel1,
+		double channel2, double layerFactor, double parSpectralFraction) {
+	if (Double.isNaN(layerFactor) || Double.isInfinite(layerFactor) || layerFactor < 0
+		|| Double.isNaN(parSpectralFraction) || Double.isInfinite(parSpectralFraction)
+		|| parSpectralFraction < 0) return 0;
+	return nonNegativeFinite(parSpectralFraction * RED_FRACTION_OF_PAR
+		* 3 * channel1 * layerFactor);
+}
+
+
+/** Reconstructs incident Red irradiance from absorbed Red and leaf optics. */
+public static double incidentRedFromAbsorbed(double absorbedRed, double area) {
+	if (Double.isNaN(absorbedRed) || Double.isInfinite(absorbedRed)
+		|| absorbedRed < 0 || Double.isNaN(area) || Double.isInfinite(area)
+		|| area <= 0) return 0;
+	double redAbsorptance = 1 - reflectanceRed - transmittanceRed;
+	if (Double.isNaN(redAbsorptance) || Double.isInfinite(redAbsorptance)
+		|| redAbsorptance <= 0) return 0;
+	return nonNegativeFinite(absorbedRed / area / redAbsorptance);
+}
+
+
+/** Normalizes incident Red by 0.36 * fPAR * globalRadiation without clamping. */
+public static double normalizeRedByAboveCanopy(double redQuantity,
+		double parSpectralFraction, double incomingGlobalRadiation) {
+	if (Double.isNaN(redQuantity) || Double.isInfinite(redQuantity) || redQuantity < 0
+		|| Double.isNaN(parSpectralFraction) || Double.isInfinite(parSpectralFraction)
+		|| parSpectralFraction <= 0
+		|| Double.isNaN(incomingGlobalRadiation) || Double.isInfinite(incomingGlobalRadiation)
+		|| incomingGlobalRadiation <= 0) return 0;
+	double aboveCanopyRed = incomingGlobalRadiation * parSpectralFraction * RED_FRACTION_OF_PAR;
+	if (Double.isNaN(aboveCanopyRed) || Double.isInfinite(aboveCanopyRed)
+		|| aboveCanopyRed <= 0) return 0;
+	return redQuantity / aboveCanopyRed;
+}
+
+
+/**
+ * Normalizes incident far-red irradiance by above-canopy far-red radiation.
+ * Above-canopy 700-750 nm far-red is provisionally 0.19 times PAR, or
+ * FAR_RED_TO_PAR_PPF * fPAR * globalRadiation. Valid ratios are not clamped
+ * because incident leaf-surface irradiance can exceed the horizontal
+ * above-canopy reference through orientation and scattering.
+ */
+public static double normalizeFarRedByAboveCanopy(double farRedQuantity,
+		double parSpectralFraction, double incomingGlobalRadiation) {
+	if (Double.isNaN(farRedQuantity) || Double.isInfinite(farRedQuantity) || farRedQuantity < 0
+		|| Double.isNaN(parSpectralFraction) || Double.isInfinite(parSpectralFraction)
+		|| parSpectralFraction < 0 || parSpectralFraction > 1
+		|| Double.isNaN(incomingGlobalRadiation) || Double.isInfinite(incomingGlobalRadiation)
+		|| incomingGlobalRadiation <= 0) return 0;
+	double aboveCanopyFarRed = aboveCanopyFarRedPPF(parSpectralFraction,
+		incomingGlobalRadiation);
+	if (Double.isNaN(aboveCanopyFarRed) || Double.isInfinite(aboveCanopyFarRed)
+		|| aboveCanopyFarRed <= 0) return 0;
+	return farRedQuantity / aboveCanopyFarRed;
+}
+
+
+public static LightInterceptionResult reducedLeafResult(String responseVariable, double responseValue,
 		double area, double optionalFarRed, boolean hasFarRed, double optionalTotal, boolean hasTotal) {
 	LightInterceptionResult result = LightInterceptionResult.zero();
 	if (area <= 0) return result;
-	double totalRadiation = directRadiation + diffuseRadiation;
+	// environment.rgg reconstructs directRadiation + diffuseRadiation from this
+	// value after forcing and light-treatment scaling. Use its canonical source.
+	double totalRadiation = globalRadiation;
 	if (isRelativeParResponse(responseVariable)) {
 		result.incPARm2 = nonNegativeFinite(responseValue * fPAR * totalRadiation);
 	} else if (isIncidentParResponse(responseVariable)) {
@@ -1306,11 +1530,15 @@ private static LightInterceptionResult reducedLeafResult(String responseVariable
 	double absorptancePAR = Math.max(0, 1 - reflectancePAR - transmittancePAR);
 	result.absPAR = result.incPARm2 * absorptancePAR * area;
 	result.absFarRed = hasFarRed ? nonNegativeFinite(optionalFarRed) : 0;
+	// Reduced PAR-only providers deliberately leave incident far-red at zero.
+	// Direct input can provide verified absorbed far-red, which is converted
+	// through the same configured optical contract as the ray-tracing backends.
+	result.incFarRedm2 = hasFarRed ? incidentFarRedFromAbsorbed(result.absFarRed, area) : 0;
 	result.abs = hasTotal ? nonNegativeFinite(optionalTotal) : result.absPAR + result.absFarRed;
 	result.absm2 = result.abs / area;
 	result.absPARm2 = result.absPAR / area;
 	if (totalRadiation > 0 && fPAR > 0) {
-		result.fpar = result.incPARm2 / (fPAR * totalRadiation);
+		result.fpar = normalizePARByAboveCanopy(result.incPARm2, fPAR, totalRadiation);
 		result.fabs = result.absm2 / totalRadiation;
 	}
 	return result;
@@ -1350,11 +1578,14 @@ private static LightInterceptionResult meteoDirectLeafResult(double area) {
 	result.absPARm2 = incidentPAR;
 	result.absPAR = incidentPAR * safeArea;
 	result.absFarRed = 0;
+	result.incFarRedm2 = 0;
 	result.absm2 = incidentPAR;
 	result.abs = incidentPAR * safeArea;
 	if (incidentPAR > 0) {
 		result.fpar = 1;
-		result.fabs = 1;
+		// This direct-input fixture supplies PAR only, but fabs retains its
+		// total-radiation reference rather than being relabelled as fpar.
+		result.fabs = result.absm2 / meteoRadiation;
 	}
 	return result;
 }
@@ -1554,22 +1785,40 @@ public static LightInterceptionResult getPhotosynthateLightResult(Object target,
 		double effectiveLayer = Double.isNaN(layerFactor) || Double.isInfinite(layerFactor) || layerFactor < 0 ? 1 : layerFactor;
 		double farRedCorrection = Double.isNaN(fabsFarRedCorrection) || Double.isInfinite(fabsFarRedCorrection)
 			|| fabsFarRedCorrection < 0 ? 1 : fabsFarRedCorrection;
-		double farRedLayer = Math.max(0, Math.min(1, effectiveLayer * farRedCorrection));
+		double channel2Layer = Math.max(0, Math.min(1, effectiveLayer * farRedCorrection));
 		double safeArea = Math.max(area, 1e-4);
 		double maxPerArea = 2 * globalRadiation;
 		double rawPar = nonNegativeFinite(fPAR * 3 * raw.channel0 * effectiveLayer);
-		double rawFarRed = nonNegativeFinite((1 - fPAR) * 3 * raw.channel2 * farRedLayer);
+		double rawRed = absorbedRedFromRawChannels(raw.channel0, raw.channel1,
+			raw.channel2, effectiveLayer, fPAR);
+		// Preserve the legacy energy-balance attenuation: fabsFarRedCorrection
+		// remains shared by both quantities derived from channel 2.
+		double rawNIRProxy = absorbedNIRProxyFromRawChannels(raw.channel0, raw.channel1,
+			raw.channel2, channel2Layer, fPAR);
+		double rawFarRed = absorbedFarRedFromRawChannels(raw.channel0, raw.channel1,
+			raw.channel2, channel2Layer, fPAR);
 		LightInterceptionResult result = LightInterceptionResult.zero();
 		result.absPARm2 = Math.max(0, Math.min(maxPerArea * fPAR, rawPar / safeArea));
-		double farRedM2 = Math.max(0, Math.min(maxPerArea * (1 - fPAR), rawFarRed / safeArea));
+		double nirProxyM2 = Math.max(0, Math.min(maxPerArea * (1 - fPAR),
+			rawNIRProxy / safeArea));
+		double farRedM2 = Math.max(0, Math.min(maxPerArea * fPAR * FAR_RED_TO_PAR_PPF,
+			rawFarRed / safeArea));
 		result.absPAR = result.absPARm2 * safeArea;
+		double absNIRProxy = nirProxyM2 * safeArea;
+		result.absRed = rawRed;
+		result.incRedm2 = incidentRedFromAbsorbed(result.absRed, safeArea);
 		result.absFarRed = farRedM2 * safeArea;
-		result.abs = result.absPAR + result.absFarRed;
+		result.incFarRedm2 = incidentFarRedFromAbsorbed(result.absFarRed, safeArea);
+		// Physical far-red is already within the broadband non-PAR proxy and is
+		// not added again to total shortwave absorption.
+		result.abs = result.absPAR + absNIRProxy;
 		result.absm2 = result.abs / safeArea;
 		result.incPARm2 = Math.max(0, Math.min(maxPerArea, calcIinc((float) result.absPARm2)));
-		double totalRadiation = directRadiation + diffuseRadiation;
+		// See reducedLeafResult: globalRadiation is the canonical above-canopy
+		// total after the environment module has distributed direct and diffuse light.
+		double totalRadiation = globalRadiation;
 		if (totalRadiation > 0 && fPAR > 0) {
-			result.fpar = result.incPARm2 / (fPAR * totalRadiation);
+			result.fpar = normalizePARByAboveCanopy(result.incPARm2, fPAR, totalRadiation);
 			result.fabs = result.absm2 / totalRadiation;
 		}
 		return result;
@@ -1611,10 +1860,15 @@ public static LightInterceptionResult getFruitLightResult(Object target, double 
 	if (Double.isNaN(areaScale) || Double.isInfinite(areaScale) || areaScale <= 0) areaScale = 1;
 	LightInterceptionResult result = LightInterceptionResult.zero();
 	result.absPAR = nonNegativeFinite(fPAR * 3 * raw.channel0 * areaScale);
-	result.absFarRed = nonNegativeFinite((1 - fPAR) * 3 * raw.channel2 * areaScale);
-	result.abs = isGpuLightMode()
-		? nonNegativeFinite(raw.integrated * areaScale)
-		: result.absPAR + result.absFarRed;
+	double absNIRProxy = absorbedNIRProxyFromRawChannels(raw.channel0, raw.channel1,
+		raw.channel2, areaScale, fPAR);
+	result.absFarRed = absorbedFarRedFromRawChannels(raw.channel0, raw.channel1,
+		raw.channel2, areaScale, fPAR);
+	result.incFarRedm2 = incidentFarRedFromAbsorbed(result.absFarRed, usedArea);
+	// CPU Spectrum3d.integrate() and GPU Measurement.integrate() both sum the
+	// three raw channels. That double-counts the Red subset and omits the model's
+	// source scaling, so both backends use the explicit broadband proxy total.
+	result.abs = result.absPAR + absNIRProxy;
 	result.absPARm2 = result.absPAR / usedArea;
 	result.absm2 = result.abs / usedArea;
 	// Preserve the existing fruit output meaning: absorbed PAR per effective fruit area.
@@ -1638,12 +1892,16 @@ public static LightInterceptionResult getTileLightResult(Object target, double a
 	if (Double.isNaN(fparSoilRatio) || Double.isInfinite(fparSoilRatio) || fparSoilRatio < 0) fparSoilRatio = 1;
 	LightInterceptionResult result = LightInterceptionResult.zero();
 	result.absPAR = nonNegativeFinite(fPAR * 3 * raw.channel0) * fparSoilRatio;
-	result.absFarRed = nonNegativeFinite((1 - fPAR) * 3 * raw.channel2) * fabsSoilRatio;
-	result.abs = result.absPAR + result.absFarRed;
+	double absNIRProxy = absorbedNIRProxyFromRawChannels(raw.channel0, raw.channel1,
+		raw.channel2, 1, fPAR) * fabsSoilRatio;
+	result.absFarRed = absorbedFarRedFromRawChannels(raw.channel0, raw.channel1,
+		raw.channel2, 1, fPAR) * fabsSoilRatio;
+	result.incFarRedm2 = incidentFarRedFromAbsorbed(result.absFarRed, area);
+	result.abs = result.absPAR + absNIRProxy;
 	result.absPARm2 = result.absPAR / area;
 	result.absm2 = result.abs / area;
 	if (globalRadiation > LIGHT_THRESHOLD) {
-		result.fpar = result.absPARm2 / globalRadiation;
+		result.fpar = normalizePARByAboveCanopy(result.absPARm2, fPAR, globalRadiation);
 		result.fabs = result.absm2 / globalRadiation;
 	}
 	return result;
