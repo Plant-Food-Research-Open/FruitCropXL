@@ -145,13 +145,13 @@ public class PlantLevelOutputData implements Serializable {
 
 	/** Leaf area and fruit number */
 	@JsonProperty(value = "leafArea", index = 20)
-	@JsonPropertyDescription("Total surface area of leaves on the plant, measured in square meters.")
+	@JsonPropertyDescription("Total surface area of the reportable leaves of this plant instance, measured in square meters, summed after development in the output phase from exactly the leaves counted in leafNumber.")
 	@Unit("m²")
 	@Tags("Leaf area and fruit number")
 	public double leafArea;
 
 	@JsonProperty(value = "leafNumber", index = 21)
-	@JsonPropertyDescription("Total number of leaves on the plant, representing the cumulative count of all leaves.")
+	@JsonPropertyDescription("Number of reportable leaves of this plant instance present after development in the output phase (the same leaves whose areas form leafArea).")
 	@Tags("Leaf area and fruit number")
 	public int leafNumber;
 
@@ -165,7 +165,7 @@ public class PlantLevelOutputData implements Serializable {
 	 * The actual height of the calculation changes with canopy height
 	 */
 	@JsonProperty(value = "AbsorbedTotRad", index = 23)
-	@JsonPropertyDescription("Total radiation absorbed by the plant, measured in micromoles per plant per second.")
+	@JsonPropertyDescription("Absorbed PAR plus the broadband non-PAR proxy, measured in model radiation-equivalent micromoles per plant per second.")
 	@Unit("umol/plant/s")
 	@Tags("Radiation absorption and distribution at 1/3, 2/3, and 3/3 of the canopy. The actual height of the calculation changes with canopy height")
 	public double AbsorbedTotRad;
@@ -177,31 +177,31 @@ public class PlantLevelOutputData implements Serializable {
 	public double AbsorbedPAR;
 
 	@JsonProperty(value = "fabsTotRad", index = 25)
-	@JsonPropertyDescription("Fraction of absorbed radiation of global radiation per square meter.")
+	@JsonPropertyDescription("Ground-area canopy absorbed PAR-plus-broadband-non-PAR-proxy index, normalized by incoming global radiation.")
 	@Tags("Radiation absorption and distribution at 1/3, 2/3, and 3/3 of the canopy. The actual height of the calculation changes with canopy height")
 	public double fabsTotRad;
 
 	@JsonProperty(value = "fabsPAR", index = 26)
-	@JsonPropertyDescription("Whole-canopy ground-area-normalised absorbed-PAR index." + //
-			"Values can exceed 1 because the reference is PAR incident on a horizontal ground area.")
+	@JsonPropertyDescription("Whole-canopy ground-area-normalised absorbed-PAR index, normalized by above-canopy incoming PAR " + //
+			"(environmental fPAR x globalRadiation). Values can exceed 1 because the reference is PAR incident on a horizontal ground area.")
 	@Tags("Radiation absorption and distribution at 1/3, 2/3, and 3/3 of the canopy. The actual height of the calculation changes with canopy height")
 	public double fabsPAR;
 
 	@JsonProperty(value = "fPARLow", index = 27)
 	@JsonPropertyDescription("Relative PAR irradiance in the lower canopy layer: mean incident PAR on leaf surfaces within the lower stratum, "
-			+ "normalized by above-canopy incident PAR. The lower stratum spans from trunk height to 1/3 of the canopy height.")
+			+ "normalized by above-canopy incident PAR (environmental fPAR x globalRadiation). The lower stratum spans from trunk height to 1/3 of the canopy height.")
 	@Tags("Radiation distribution: normalized mean leaf irradiance by canopy strata (lower/middle/upper); strata bounds scale with canopy height.")
 	public double fPARLow_1_3;
 
 	@JsonProperty(value = "fPARMid", index = 28)
 	@JsonPropertyDescription("Relative PAR irradiance in the middle canopy layer: mean incident PAR on leaf surfaces within the middle stratum, "
-			+ "normalized by above-canopy incident PAR. The middle stratum spans from 1/3 to 2/3 of the canopy height.")
+			+ "normalized by above-canopy incident PAR (environmental fPAR x globalRadiation). The middle stratum spans from 1/3 to 2/3 of the canopy height.")
 	@Tags("Radiation distribution: normalized mean leaf irradiance by canopy strata (lower/middle/upper); strata bounds scale with canopy height.")
 	public double fPARMid_2_3;
 
 	@JsonProperty(value = "fPARUp", index = 29)
 	@JsonPropertyDescription("Relative PAR irradiance in the upper canopy layer: mean incident PAR on leaf surfaces within the upper stratum, "
-			+ "normalized by above-canopy incident PAR. The upper stratum spans from 2/3 of the canopy height to the top of the canopy.")
+			+ "normalized by above-canopy incident PAR (environmental fPAR x globalRadiation). The upper stratum spans from 2/3 of the canopy height to the top of the canopy.")
 	@Tags("Radiation distribution: normalized mean leaf irradiance by canopy strata (lower/middle/upper); strata bounds scale with canopy height.")
 	public double fPARUp_3_3;
 
@@ -458,7 +458,7 @@ public class PlantLevelOutputData implements Serializable {
 	public double maintenanceDM;
 
 	@JsonProperty(value = "maintenanceLeaf", index = 73)
-	@JsonPropertyDescription("Cost associated with maintaining leaves, typically energy or substrates used, measured in mg/hour.")
+	@JsonPropertyDescription("Phloem carbon allocated to leaf maintenance (mg C per hourly step); excludes locally funded respiration and is not a separate debit to subtract from net assimilation. See carbon-balance diagnostics for external respiratory loss.")
 	@Unit("mgC")
 	@Tags("Maintenance cost")
 	public double maintenanceLeaf;
@@ -958,5 +958,71 @@ public class PlantLevelOutputData implements Serializable {
 	@Unit("mg C h-1")
 	@Tags("Reserve turnover diagnostics")
 	public double netReserveChange;
+
+	@JsonProperty(value = "fPAR_global", index = 160)
+	@JsonPropertyDescription("Fraction of above-canopy global radiation represented as PAR by the current environmental radiation calculation. "
+			+ "This spectral PAR fraction converts globalRadiation to above-canopy PAR and is distinct from canopy fabsPAR and layer-level relative PAR irradiance.")
+	@Unit("-")
+	@Tags("Environmental radiation spectrum")
+	public double fPAR_global;
+
+	@JsonProperty(value = "fFarRed_1", index = 161)
+	@JsonPropertyDescription("Relative far-red irradiance in user-defined canopy zone 1: mean incident far-red radiation on leaf surfaces within "
+			+ "output_height[0]–output_height[1], normalized by above-canopy 700-750 nm far-red radiation (0.19 x fPAR_global x globalRadiation).")
+	@Unit("-")
+	@Tags("Radiation distribution: normalized mean leaf far-red irradiance in user-defined height bands (output_height).")
+	public double fFarRed_1;
+
+	@JsonProperty(value = "fFarRed_2", index = 162)
+	@JsonPropertyDescription("Relative far-red irradiance in user-defined canopy zone 2: mean incident far-red radiation on leaf surfaces within "
+			+ "output_height[1]–output_height[2], normalized by above-canopy 700-750 nm far-red radiation (0.19 x fPAR_global x globalRadiation).")
+	@Unit("-")
+	@Tags("Radiation distribution: normalized mean leaf far-red irradiance in user-defined height bands (output_height).")
+	public double fFarRed_2;
+
+	@JsonProperty(value = "fFarRed_3", index = 163)
+	@JsonPropertyDescription("Relative far-red irradiance in user-defined canopy zone 3: mean incident far-red radiation on leaf surfaces within "
+			+ "output_height[2]–output_height[3], normalized by above-canopy 700-750 nm far-red radiation (0.19 x fPAR_global x globalRadiation).")
+	@Unit("-")
+	@Tags("Radiation distribution: normalized mean leaf far-red irradiance in user-defined height bands (output_height).")
+	public double fFarRed_3;
+
+	@JsonProperty(value = "fFarRed_4", index = 164)
+	@JsonPropertyDescription("Relative far-red irradiance in user-defined canopy zone 4: mean incident far-red radiation on leaf surfaces with z >= output_height[3], "
+			+ "normalized by above-canopy 700-750 nm far-red radiation (0.19 x fPAR_global x globalRadiation).")
+	@Unit("-")
+	@Tags("Radiation distribution: normalized mean leaf far-red irradiance in user-defined height bands (output_height).")
+	public double fFarRed_4;
+
+	@JsonProperty(value = "fRed_1", index = 165)
+	@JsonPropertyDescription("Relative 600-700 nm Red irradiance in user-defined canopy zone 1: mean incident Red radiation on leaf surfaces within output_height[0]–output_height[1], normalized by above-canopy Red radiation (0.36 x fPAR_global x globalRadiation). Red is provisionally represented as 36% of PAR.")
+	@Unit("-")
+	@Tags("Radiation distribution: normalized mean leaf Red irradiance in user-defined height bands (output_height).")
+	public double fRed_1;
+
+	@JsonProperty(value = "fRed_2", index = 166)
+	@JsonPropertyDescription("Relative 600-700 nm Red irradiance in user-defined canopy zone 2: mean incident Red radiation on leaf surfaces within output_height[1]–output_height[2], normalized by above-canopy Red radiation (0.36 x fPAR_global x globalRadiation). Red is provisionally represented as 36% of PAR.")
+	@Unit("-")
+	@Tags("Radiation distribution: normalized mean leaf Red irradiance in user-defined height bands (output_height).")
+	public double fRed_2;
+
+	@JsonProperty(value = "fRed_3", index = 167)
+	@JsonPropertyDescription("Relative 600-700 nm Red irradiance in user-defined canopy zone 3: mean incident Red radiation on leaf surfaces within output_height[2]–output_height[3], normalized by above-canopy Red radiation (0.36 x fPAR_global x globalRadiation). Red is provisionally represented as 36% of PAR.")
+	@Unit("-")
+	@Tags("Radiation distribution: normalized mean leaf Red irradiance in user-defined height bands (output_height).")
+	public double fRed_3;
+
+	@JsonProperty(value = "fRed_4", index = 168)
+	@JsonPropertyDescription("Relative 600-700 nm Red irradiance in user-defined canopy zone 4: mean incident Red radiation on leaf surfaces with z >= output_height[3], normalized by above-canopy Red radiation (0.36 x fPAR_global x globalRadiation). Red is provisionally represented as 36% of PAR.")
+	@Unit("-")
+	@Tags("Radiation distribution: normalized mean leaf Red irradiance in user-defined height bands (output_height).")
+	public double fRed_4;
+
+	@JsonProperty(value = "photosynthesisContributorCount", index = 169)
+	@JsonPropertyDescription("Number of photosynthetic organs used for meanPAnet and meanAnet at the assimilation phase, "
+			+ "before the post-development leaf count is reported. A value of -1 means no assimilation sample has been taken.")
+	@Unit("-")
+	@Tags("Photosynthesis and water flux")
+	public int photosynthesisContributorCount;
 
 }

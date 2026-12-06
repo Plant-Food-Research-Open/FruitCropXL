@@ -69,13 +69,12 @@ double carbonAssimilation;
  */
 double accumulatedRadiation;
 
-/**
- * Fraction of global radiation absorbed by the canopy.
- */
+/** Fraction of absorbed total radiation per ground area / global radiation. */
 public static double fabs;
 
 /**
- * Fraction of PAR absorbed by the canopy.
+ * Ground-area canopy absorbed-PAR index / above-canopy PAR
+ * (environmental fPAR * globalRadiation). It can exceed one.
  */
 public static double fpar;
 
@@ -172,7 +171,9 @@ public static boolean shouldUseLAILeafPhotosynthesisFallback() {
 	double threshold = leafPhotosynthesisFallbackLAI;
 	if (Double.isNaN(threshold) || Double.isInfinite(threshold) || threshold < 0.0) threshold = 1.0e-4;
 	if (lai > threshold) return false;
-	if (globalRadiation <= LIGHT_THRESHOLD) return false;
+	if (!calcLightInterception || !runLightModel || !isCurrentLightEligible()) return false;
+	if (Double.isNaN(globalRadiation) || Double.isInfinite(globalRadiation)
+		|| globalRadiation <= LIGHT_THRESHOLD) return false;
 	return true;
 }
 /**
@@ -305,7 +306,8 @@ module Tile
     double absPARm2;
 
     /**
-     * The fraction of hourly PAR intensity absorbed.
+     * Tile absorbed PAR per tile area / above-canopy PAR
+     * (environmental fPAR * globalRadiation).
      */
     double fpar;
     
@@ -363,7 +365,9 @@ module Tile
 /**
  * Calculates light absorption for the soil tile.
  *
- * This method computes the light absorption properties of a soil tile, including the total absorbed radiation (abs), absorbed radiation per unit area (absm2), and the fraction of hourly PAR intensity absorbed (fabs).
+ * This method computes total absorbed radiation (abs), absorbed radiation per
+ * unit area (absm2), PAR absorbed per tile area / above-canopy PAR (fpar),
+ * and total absorbed radiation / global radiation (fabs).
  *
  * If the area of the tile is greater than 0, the light absorption calculations are performed based on the use of the FluxLightModel. Otherwise, the values are set to 0.
  */

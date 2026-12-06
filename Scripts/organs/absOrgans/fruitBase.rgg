@@ -301,6 +301,27 @@ int FRUIT_BEGIN; /**< This is for dynamic growth, initiating from flower or apex
 	public long addFruitDebugTemplateFruitId = -1;
 	public boolean addFruitDebugTemplateUsed = false;
 
+	/*
+	 * Apple Flower -> Fruit initialization lifecycle. Defaults keep saved,
+	 * architecture-read and planner-added fruits active (no pending state).
+	 */
+	/** True: biological fruit exists but its physiological service is inactive (no demand, no backend step). */
+	public boolean fruitServicePending = false;
+	/** True once a transferred or prescribed initialization state has been applied. */
+	public boolean fruitServiceInitialized = false;
+	/** Source of the current initial state: legacyInput, flower, input. */
+	public String fruitInitSource = "legacyInput";
+	/** Graph ID of the originating Apple flower (0 if not converted from a flower). */
+	public long sourceFlowerId = 0L;
+	/** Orchard DAFB at biological conversion (d). */
+	public double fruitConversionOrchardDAFB = Double.NaN;
+	/** Orchard DAFB at physiological service activation (d). */
+	public double fruitServiceActivationOrchardDAFB = Double.NaN;
+	/** Service clock (fruit ageD) at activation (d). */
+	public double fruitServiceActivationAgeD = Double.NaN;
+	/** Simulation step at service activation (-1 if not activated by a lifecycle event). */
+	public int fruitServiceActivationStep = -1;
+
 	boolean shouldDrop; /**< Flag indicating whether the fruit should drop. */
 int phenologyStage; /**< Current phenological stage of the fruit. */
 int berryNum = 1; /**< Number of berries. */
@@ -339,6 +360,34 @@ public double waterUptake_phloem; /**< Phloem water flux (g H2O/h). */
 public double waterUptake_vascular_xylem; /**< Xylem water flux from the pedicel (g H2O/h). */
 public double waterUptake_vascular_phloem; /**< Phloem water flux from the pedicel (g H2O/h). */
 public double transpirationMass; /**< Transpiration of the fruit (g H2O/h). */
+
+	// Accepted fruit-water exchange for the lagged hydraulic coupling. The
+	// waterUptake_* fields above are overwritten by carbon-allocation trials and by
+	// output synchronisation, so they are never read as history. A record is
+	// published only at an accepted fruit update, and is transient: after a restart or
+	// a graph reload the fruit simply bootstraps.
+	/** Model step of the last accepted fruit update that published a water exchange. */
+	transient int acceptedWaterExchangeStep = Integer.MIN_VALUE;
+	/** Signed net inflow from the plant over that update, g H2O h-1 for the whole represented
+	 * fruit object: (xylem + phloem uptake) x multiplicity. Positive = withdrawn from the plant. */
+	transient double acceptedWaterExchangeGPerH = Double.NaN;
+
+	/** Publish this fruit's accepted xylem and phloem uptake (g H2O h-1 per fruit, signed). An
+	 * unusable value publishes nothing, so the record goes stale rather than becoming zero. */
+	void publishAcceptedWaterExchange(double xylemGPerH, double phloemGPerH, double multiplicity) {
+		double value = (xylemGPerH + phloemGPerH) * multiplicity;
+		if (Double.isNaN(value) || Double.isInfinite(value) || !(multiplicity > 0.0)) return;
+		acceptedWaterExchangeGPerH = value;
+		acceptedWaterExchangeStep = step;
+	}
+
+	/** Accepted exchange of the immediately preceding step in mg H2O s-1 (the hydraulic solver
+	 * unit); NaN when this fruit has no valid record for that step (new, skipped, failed, reloaded). */
+	double laggedWaterExchangeMgPerS(int currentStep) {
+		if (acceptedWaterExchangeStep != currentStep - 1) return Double.NaN;
+		return acceptedWaterExchangeGPerH * 1000.0 / 3600.0;
+	}
+
 public double waterMass; /**< Water mass (mg), converted for comparison with other organs. */
 public double deltaWater; /**< Change in water content within the fruit, typically reflecting water uptake or loss. */
 public double respirationWater; /**< Water lost through respiration processes of the fruit. */
@@ -348,9 +397,9 @@ public double ro; /**< Surface conductance for water vapor, indicating how easil
 public double fruitIncidentPAR;
 /** Fruit absorbed PAR in umol / s (mirrors PhotosynthateOrgan.absPAR). */
 public double fruitAbsorbedPAR;
-/** Fruit absorbed total radiation in model radiation unit / s (mirrors PhotosynthateOrgan.abs). */
+/** Fruit absorbed PAR plus broadband non-PAR proxy in model radiation unit / s. */
 public double fruitAbsorbedRadiation;
-/** Fruit absorbed total radiation per unit area in model radiation unit / m2 / s (mirrors PhotosynthateOrgan.absm2). */
+/** Fruit absorbed total radiation-equivalent quantity per unit area in model radiation unit / m2 / s. */
 public double fruitAbsorbedRadiation_m2;
 /** Effective fruit area used for light interception (m2). Can represent bunch-level proxy area in complex berry mode. */
 public double fruitLightArea_m2;
@@ -591,6 +640,48 @@ float coefRo; /**< Coefficient related to the function describing water vapor co
 			}
 		}
 		
+		/**
+		 * Configured initial.conditions fruit state (FRUIT_DRY_WEIGHT/FRUIT_FRESH_WEIGHT, mg)
+		 * used by legacy seeding and the fromInputAtDAFB prescribed state boundary.
+		 */
+		public FruitInitState buildConfiguredInitState() {
+			FruitInitState s = new FruitInitState();
+			s.valid = true;
+			s.dryWeight_mg = FRUIT_DRY_WEIGHT;
+			s.freshWeight_mg = FRUIT_FRESH_WEIGHT;
+			s.waterMass_mg = Math.max(0.0, FRUIT_FRESH_WEIGHT - FRUIT_DRY_WEIGHT);
+			return s;
+		}
+
+		/**
+		 * Apply a transferred (flower) or prescribed (observed) state at a fruit
+		 * initialization boundary. Services override this when their backend or
+		 * carbon convention must be synchronized with the new state.
+		 */
+		public void applyFruitInitializationState(FruitInitState s) {
+			applyInitState(s);
+		}
+
+		/** Service carbon convention for a dry mass (mg C); VirtualFruit/SimpleFruit use glucose carbon. */
+		public double serviceCarbonForDryMass(double dryMass_mg) {
+			return dryMass_mg * CARBON_FRACTION_GLUCOSE;
+		}
+
+		/**
+		 * Set the fruit service clock (d), mirroring the initiate_pb convention:
+		 * ageHour/ageMin from ageD, thermal age and GDD from the current day temperatures.
+		 */
+		public void setServiceClockDays(double serviceAgeD) {
+			double d = (isFiniteValue(serviceAgeD) && serviceAgeD >= 0.0) ? serviceAgeD : 0.0;
+			ageD = d;
+			ageHour = (int) Math.round(d * 24.0);
+			ageMin = 60 * ageHour;
+			double thermalDayUnit = OPT_TEMP == 0 ? 0.5 : (Tmax + Tmin) / 2 / OPT_TEMP;
+			double degreeDayUnit = Math.min(1, ((Tmax + Tmin) / 2 - baseT));
+			age = ageTd = ageD * thermalDayUnit;
+			ageGdd = ageD * degreeDayUnit;
+		}
+
 		public static ParametersFactory copyParametersFactory(ParametersFactory original) {
 		ParametersFactory newFactory = new ParametersFactory();
 		

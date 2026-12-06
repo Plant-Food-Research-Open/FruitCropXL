@@ -162,6 +162,192 @@ public class AppleFlowerTimingDiagnosticOutputData implements Serializable {
 	@Unit("d")
 	@Tags("Development state")
 	public double fruitingDaysAfterBloom;
+
+	@JsonProperty(value = "orchardDAFB", index = 29)
+	@JsonPropertyDescription("Orchard days after full bloom at this row (fruitInitialization full-bloom reference).")
+	@Unit("d")
+	@Tags("Timing")
+	public double orchardDAFB;
+
+	@JsonProperty(value = "growthClock", index = 30)
+	@JsonPropertyDescription("Flower potential-growth clock (thermal time since source bud burst for mixed buds).")
+	@Unit("thermal d")
+	@Tags("Timing")
+	public double growthClock;
+
+	@JsonProperty(value = "growthClockOffset", index = 31)
+	@JsonPropertyDescription("Offset from local flower age to the growth clock.")
+	@Unit("thermal d")
+	@Tags("Timing")
+	public double growthClockOffset;
+
+	@JsonProperty(value = "growthTm", index = 32)
+	@JsonPropertyDescription("Beta-curve time of maximum potential growth rate on the growth clock.")
+	@Unit("thermal d")
+	@Tags("Development state")
+	public double growthTm;
+
+	@JsonProperty(value = "growthTe", index = 33)
+	@JsonPropertyDescription("Beta-curve end of potential growth on the growth clock.")
+	@Unit("thermal d")
+	@Tags("Development state")
+	public double growthTe;
+
+	@JsonProperty(value = "potentialTerminalBiomass", index = 34)
+	@JsonPropertyDescription("Sampled potential terminal flower/fruitlet dry mass reached at growthTe.")
+	@Unit("mg")
+	@Tags("Carbon")
+	public double potentialTerminalBiomass;
+
+	@JsonProperty(value = "potentialBiomass", index = 35)
+	@JsonPropertyDescription("Temperature-only potential flower/fruitlet dry mass at this row.")
+	@Unit("mg")
+	@Tags("Carbon")
+	public double potentialBiomass;
+
+	@JsonProperty(value = "biomass", index = 36)
+	@JsonPropertyDescription("Realised flower/fruitlet dry mass at this row.")
+	@Unit("mg")
+	@Tags("Carbon")
+	public double biomass;
+
+	@JsonProperty(value = "carbonStructure", index = 37)
+	@JsonPropertyDescription("Flower structural carbon.")
+	@Unit("mg C")
+	@Tags("Carbon")
+	public double carbonStructure;
+
+	@JsonProperty(value = "carbonNonStructure", index = 38)
+	@JsonPropertyDescription("Flower non-structural carbon.")
+	@Unit("mg C")
+	@Tags("Carbon")
+	public double carbonNonStructure;
+
+	@JsonProperty(value = "potentialGrowthDM", index = 39)
+	@JsonPropertyDescription("Last hourly temperature-only potential dry-matter increment.")
+	@Unit("mg h-1")
+	@Tags("Carbon")
+	public double potentialGrowthDM;
+
+	@JsonProperty(value = "potentialCarbonDemand", index = 40)
+	@JsonPropertyDescription("Last hourly potential growth carbon demand (water-limited, gross of construction cost).")
+	@Unit("mg C h-1")
+	@Tags("Carbon")
+	public double potentialCarbonDemand;
+
+	@JsonProperty(value = "acceptedPhloemGrowthC", index = 41)
+	@JsonPropertyDescription("Last hourly accepted phloem growth carbon.")
+	@Unit("mg C h-1")
+	@Tags("Carbon")
+	public double acceptedPhloemGrowthC;
+
+	@JsonProperty(value = "selfAssimC", index = 42)
+	@JsonPropertyDescription("Last hourly self-assimilated growth carbon.")
+	@Unit("mg C h-1")
+	@Tags("Carbon")
+	public double selfAssimC;
+
+	@JsonProperty(value = "growthRespC", index = 43)
+	@JsonPropertyDescription("Last hourly construction respiration.")
+	@Unit("mg C h-1")
+	@Tags("Carbon")
+	public double growthRespC;
+
+	@JsonProperty(value = "maintRespC", index = 44)
+	@JsonPropertyDescription("Last hourly maintenance respiration.")
+	@Unit("mg C h-1")
+	@Tags("Carbon")
+	public double maintRespC;
+
+	@JsonProperty(value = "cumAcceptedPhloemC", index = 45)
+	@JsonPropertyDescription("Cumulative accepted phloem growth carbon since initiation (water/carbon-limited modes).")
+	@Unit("mg C")
+	@Tags("Carbon")
+	public double cumAcceptedPhloemC;
+
+	@JsonProperty(value = "cumSelfAssimC", index = 46)
+	@JsonPropertyDescription("Cumulative self-assimilated growth carbon since initiation.")
+	@Unit("mg C")
+	@Tags("Carbon")
+	public double cumSelfAssimC;
+
+	@JsonProperty(value = "cumGrowthRespC", index = 47)
+	@JsonPropertyDescription("Cumulative construction respiration since initiation.")
+	@Unit("mg C")
+	@Tags("Carbon")
+	public double cumGrowthRespC;
+
+	@JsonProperty(value = "cumMaintRespC", index = 48)
+	@JsonPropertyDescription("Cumulative maintenance respiration since initiation.")
+	@Unit("mg C")
+	@Tags("Carbon")
+	public double cumMaintRespC;
+
+	@JsonProperty(value = "cumMaintSuppliedC", index = 49)
+	@JsonPropertyDescription("Cumulative phloem carbon to NSC (maintenance and reserve supply net of loading).")
+	@Unit("mg C")
+	@Tags("Carbon")
+	public double cumMaintSuppliedC;
+
+	@JsonProperty(value = "carbonClosureResidual", index = 50)
+	@JsonPropertyDescription("Flower carbon minus initial carbon and cumulative fluxes (water/carbon-limited modes).")
+	@Unit("mg C")
+	@Tags("Carbon")
+	public double carbonClosureResidual;
+
+	@JsonProperty(value = "convertedToFruit", index = 51)
+	@JsonPropertyDescription("Whether the Flower-to-Fruit rewrite has been scheduled.")
+	@Tags("Development state")
+	public boolean convertedToFruit;
+
+	@JsonProperty(value = "dropped", index = 52)
+	@JsonPropertyDescription("Whether the flower was dropped by carbon-limited drop.")
+	@Tags("Development state")
+	public boolean dropped;
+
+	@JsonProperty(value = "fruitingTimeMode", index = 53)
+	@JsonPropertyDescription("Flower-to-Fruit clock: calendarDays (fruitingDaysAfterBloom) or thermalDays (fruitingThermalDaysAfterBloom).")
+	@Tags("Development state")
+	public String fruitingTimeMode;
+
+	@JsonProperty(value = "ageTdAtFlowering", index = 54)
+	@JsonPropertyDescription("Flower Wang-Engel thermal age (ageTd) at this flower's own bloom.")
+	@Unit("thermal d")
+	@Tags("Timing")
+	public double ageTdAtFlowering;
+
+	@JsonProperty(value = "thermalDaysAfterBloom", index = 55)
+	@JsonPropertyDescription("Wang-Engel thermal time since this flower's own bloom.")
+	@Unit("thermal d")
+	@Tags("Timing")
+	public double thermalDaysAfterBloom;
+
+	@JsonProperty(value = "fruitingThermalDaysAfterBloom", index = 56)
+	@JsonPropertyDescription("Configured flower-local thermal threshold for conversion (thermalDays mode; NaN otherwise).")
+	@Unit("thermal d")
+	@Tags("Development state")
+	public double fruitingThermalDaysAfterBloom;
+
+	@JsonProperty(value = "orchardThermalAfterFullBloom", index = 57)
+	@JsonPropertyDescription("Orchard Wang-Engel thermal time accumulated since orchard full bloom 00:00; NaN when the run starts after full bloom.")
+	@Unit("thermal d")
+	@Tags("Timing")
+	public double orchardThermalAfterFullBloom;
+
+	@JsonProperty(value = "initialStockSource", index = 58)
+	@JsonPropertyDescription("Source of the flower's creation stock on appearance rows (external_initial_bud_stock: material of the unmodelled bud); empty on other record types.")
+	@Tags("Carbon")
+	public String initialStockSource;
+
+	@JsonProperty(value = "initialBudStockTransferDM_mg", index = 59)
+	@JsonPropertyDescription("External initial bud-stock dry mass recognized once at this flower's creation (Flower.initialBiomass); per event, not a rate; 0 on non-appearance rows.")
+	@Unit("mg DM")
+	@Tags("Carbon")
+	public double initialBudStockTransferDM_mg;
+
+	@JsonProperty(value = "initialBudStockTransferC_mg", index = 60)
+	@JsonPropertyDescription("External initial bud-stock carbon recognized once at this flower's creation (Flower.initialCarbonTotal); per event, not a rate, already counted once in the flower closure; 0 on non-appearance rows.")
+	@Unit("mg C")
+	@Tags("Carbon")
+	public double initialBudStockTransferC_mg;
 }
-
-

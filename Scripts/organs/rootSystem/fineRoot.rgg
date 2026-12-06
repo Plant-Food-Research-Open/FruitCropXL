@@ -771,7 +771,7 @@ global double TURNOVER_MULT_MIN = 0.5d;
 	void calcLoading(double sugarConcentration_phloem)
 	{
 		loading =  fNSC > MINIMUM_NSC ? reserveHydrolysis() * 
-				   sourceLoading(sugarConcentration_phloem, sourceLoading_b, sourceLoading_cp) : 1e-6;
+				   sourceLoading(sugarConcentration_phloem, sourceLoading_b, sourceLoading_cp) : 0.0;
 	    //if (printFlag) { println("this is loading from internode " + "node " + nodeNumber + " rank "+ this.rank + " loading " + loading); }
 	} 
 	/**
@@ -904,6 +904,16 @@ global double TURNOVER_MULT_MIN = 0.5d;
 	 *
 	 * @return The calculated length per volume.
 	 */
+	/** Relative uptake weight of one soil layer for the next flux split:
+	 * alpha x (Grmax + 1/Rsp) x (soil potential - shared collar reference), MPa terms.
+	 * The reference is clamped just below the layer's soil potential, so a layer drier
+	 * than the collar keeps only a 1e-8 MPa gradient. */
+	static double rootLayerUptakeWeight(double alpha, double grmax, double rsp,
+			double soilPotential, double referencePotential) {
+		double reference = referencePotential >= soilPotential ? soilPotential - 1e-8 : referencePotential;
+		return alpha * (grmax + 1 / rsp) * (soilPotential - reference);
+	}
+
 	double calcWaterUptake() {
 		/** 
 		 * Adds a water potential gradient constraint using the local water potential.
@@ -922,18 +932,28 @@ global double TURNOVER_MULT_MIN = 0.5d;
 					? rb.weightedMeanWaterPotential
 					: localWaterPotential - 1e-8;
 			}
-			if(waterPotential_pre >= localWaterPotential) {waterPotential_pre = localWaterPotential - 1e-8;}
+			// Gradient reference: the plant's last committed root (collar) xylem potential,
+			// shared by every layer. All layers feed the same collar, so wetter soil gets a
+			// larger share. Each root's own previous potential was used before; a layer that
+			// carried no flux then sat at its soil potential with a 1e-8 gradient and was
+			// locked out of the next hour's split whatever its wetness. MPa.
+			double referencePotential = waterPotential_pre;
+			RootBase referenceBase = getRootBase();
+			if (referenceBase != null && !isBad(referenceBase.weightedMeanWaterPotential)) {
+				referencePotential = referenceBase.weightedMeanWaterPotential;
+			}
+			if (referencePotential >= localWaterPotential) referencePotential = localWaterPotential - 1e-8;
 			double safeRsp = positiveOr(Rsp, RSR_max);
 			double safeGrmax = positiveOr(Grmax, Math.max(Grmin, 1e-12));
 			// Check if local water potential creates a feedback loop
 			if (localWaterPotential > soil.h2) {
 				RootBase rb = getRootBase();
 				alpha = (rb != null) ? rb.calcAlpha(localWaterPotential, soil.h1, soil.h2, soil.h3, soil.h4) : 0.0;
-				waterUptake = alpha * (safeGrmax + 1 / safeRsp) * (localWaterPotential - waterPotential_pre);
+				waterUptake = rootLayerUptakeWeight(alpha, safeGrmax, safeRsp, localWaterPotential, referencePotential);
 			} else {
 				//I am updating the water potential of individual grids now, so can use root waterPotential_pre to do the calculation.
 				//double constrainedPotential = Math.max(getRootBase().meanWaterPotential - water_potential_gradient * totalSoilDepth / 2, this.waterPotential);
-				waterUptake = (safeGrmax + 1 / safeRsp) * (localWaterPotential - waterPotential_pre);
+				waterUptake = rootLayerUptakeWeight(1.0, safeGrmax, safeRsp, localWaterPotential, referencePotential);
 			
 			}
 
@@ -948,8 +968,8 @@ global double TURNOVER_MULT_MIN = 0.5d;
 					+ " grid=" + ID
 					+ " layer=" + layer
 					+ " soilPsi=" + localWaterPotential
-					+ " waterPotential_pre=" + waterPotential_pre
-					+ " deltaPsi=" + (localWaterPotential - waterPotential_pre)
+					+ " referencePotential=" + referencePotential
+					+ " deltaPsi=" + (localWaterPotential - referencePotential)
 					+ " Grmax=" + safeGrmax
 					+ " Rsp=" + safeRsp
 					+ " biomass=" + biomass
@@ -1069,7 +1089,7 @@ global double TURNOVER_MULT_MIN = 0.5d;
 		  if (d >= ampli.length) d = ampli.length - 1;
 		  double safeAmp = Math.max(0.0, finiteOr(ampli[d], 0.0));
 		  double safeRootProp = Math.max(positiveOr(fiRootProportion, 1e-6), 1e-6);
-		  Grcircad = (cos((hourOfDay - sunriseTime) * PI / 12) * safeAmp) * Taucircadgr * safeRootProp;
+		  Grcircad = (cos(hoursSinceContinuousSunrise() * PI / 12) * safeAmp) * Taucircadgr * safeRootProp;
 		  if (isBad(Grcircad)) Grcircad = 0.0;
 		  // conductances depending on transpiration
 		  //this already scaled with water flux so no need to scale with biomass again

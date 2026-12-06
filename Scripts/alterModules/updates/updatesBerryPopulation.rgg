@@ -31,15 +31,8 @@ public class UpdatesBerryPopulation extends UpdatesService {
         
         
         {
-            /* updateEnvironment();
-            updateSolarPosition(year, month, dayOfMonth, hourOfDay, 
-                                        latitude, longitude, elevation,airPressure, Ta);
-            if(hourOfDay == 0) {
-                day++;
-                if(inputEnvironmentCondition == false) dayOfYear++; 
-                }
-            tt = tt + deltaAgeGdd(Ta, baseT, DT);;
-        println(day +" days, "+ hourOfDay + " hour,"  + Math.round(tt * 100.0)/100.0 +" degree days, " + step + " step " + "daytime " + daytime); */
+            // Keep the shared calendar aligned with the hourly climate row.
+            updateEnvironment();
         }
         
         

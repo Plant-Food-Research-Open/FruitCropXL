@@ -21,6 +21,7 @@ import static carbonTransport.*;
 import static flowerBase.*;
 import static fruitBase.*;
 import static budBase.*;
+import static developApple.*;
 import static rootSystem.*;
 import static fineRoot.*;
 import static structuralRoot.*;
@@ -33,7 +34,9 @@ public class UpdatesApple extends UpdatesService {
 	private static final long serialVersionUID = -8507274390088267280L;
 
     public void updates() {
+		verifyPendingFruitRemovalDiagnostics();
     	[
+		{ startRunPhase("environment_soil"); }
         {
             BudService bud = new BudCreator(species).createBud(); 
 			ApexService apex = bud.createApex();
@@ -49,15 +52,18 @@ public class UpdatesApple extends UpdatesService {
 			updateEnvironment();
 			updateSolarPosition(year, month, dayOfMonth, hourOfDay, 
 										latitude, longitude, elevation,airPressure, Ta);
+			// Raw end-label midnight closes a model day; management keeps its label clock.
 			if(hourOfDay == 0) {
 				day++;
-				if(inputEnvironmentCondition == false) dayOfYear++; 
+				// updateEnvironment owns synthetic date rollover; do not increment it twice.
 				}
 			double dGdd = 0.0;
 			if (Ta > baseT) {
 				dGdd = (Ta - baseT) * DT;   // degree-days increment
 			}	
 			tt = tt + dGdd;
+			// Orchard thermal time since full bloom (thermalAfterFullBloom fruit activation and diagnostics).
+			accumulateOrchardThermalAfterFullBloom();
 		/* 	 println(" Year " + year + " dayOfYear " + dayOfYear + " hourOfDay " + hourOfDay + "\n" 
 				+ " step " + step + " daytime " + daytime + " degree days, " + Math.round(tt * 100.0)/100.0); */
 		}
@@ -73,6 +79,7 @@ public class UpdatesApple extends UpdatesService {
 			//if (printFlag) { println("waterPotential of layer" + s.layer + ": " + s.waterPotential); }
 			//if (printFlag) { println("waterContent of layer" + s.layer + ": " + s.waterContent); }
 		}	
+		{ endRunPhase("environment_soil"); startRunPhase("initial_organ_geometry"); }
 		 
 		
 	 /**
@@ -95,7 +102,10 @@ public class UpdatesApple extends UpdatesService {
 				}
 		}
 		
-		g:GrowingOrgan, (Double.isNaN(g.biomass)) ==>> ;
+		g:GrowingOrgan, (Double.isNaN(g.biomass)) ==>>
+		{
+			g.unregisterVegetativeInternodeOwner();
+		};
             
         /**
          * Calculates the age for each organ in the model.
@@ -111,12 +121,15 @@ public class UpdatesApple extends UpdatesService {
 			l.earlyLeafFallbackUsedThisStep = false;
 			l.hasValidLeafLightForPhotosynthesis();
 		}
+		{ endRunPhase("initial_organ_geometry"); }
 		
             
 	        /** Compute, populate and commit light interception through the shared backend service. */
 	            {
 	                runLightInterceptionStep(FieldBase.shouldCalcLight());
+				startRunPhase("light_provenance_refresh");
 	                refreshLightInterceptionSnapshotProvenanceIfNeeded();
+				endRunPhase("light_provenance_refresh");
 	            }
 
 	         
@@ -125,8 +138,12 @@ public class UpdatesApple extends UpdatesService {
 	         * Calculates potential photosynthesis and transpiration for all visible organs that meet certain conditions.
          */
            {
+			if (calcPotential_PT || isLeafHydraulicBypassTestScenario())
+				startRunPhase("potential_leaf_gas_exchange");
+			else skipRunPhase("potential_leaf_gas_exchange");
           	//tic();
 			[ 
+                thermalReset:Leaf ::> {thermalReset.invalidateHydraulicThermalReference();}
 				l:Leaf, (l.shouldCalcAnet() && lightInterceptionComputed && calcPotential_PT == true) ::> 
 				{     
 					l.calcPotentialPhotosynthesis();
@@ -146,6 +163,8 @@ public class UpdatesApple extends UpdatesService {
 					l.calcActualPhotosynthesisAndTranspiration();
                  }
 			]
+			if (calcPotential_PT || isLeafHydraulicBypassTestScenario())
+				endRunPhase("potential_leaf_gas_exchange");
 			//println("Anet: "+toc());
          } 
 
@@ -154,12 +173,15 @@ public class UpdatesApple extends UpdatesService {
         /**
          * Update the plant base, specifically focusing on carbon assimilation.
          */
+			{ if (calcPotential_PT) startRunPhase("plant_potential_assimilation");
+			  else skipRunPhase("plant_potential_assimilation"); }
             pb:PlantBase, (calcPotential_PT == true) ::> 
             {
                 pb.calcAge();
                 pb.updateCarbonAssimilation();
                 
             } 
+			{ if (calcPotential_PT) endRunPhase("plant_potential_assimilation"); }
             
             
         /**
@@ -169,6 +191,7 @@ public class UpdatesApple extends UpdatesService {
         {
         	//tic();
             if(calcPotential_PT == true && calcActual_PT == true) {
+			startRunPhase("hydraulic_water_flux");
             [
                 s:Soil ::>
                 {
@@ -189,6 +212,7 @@ public class UpdatesApple extends UpdatesService {
                         pb.calcActualWaterFlux();
                     } 
                 }
+				{ endRunPhase("hydraulic_water_flux"); startRunPhase("realised_leaf_gas_exchange"); }
                 
                 l:Leaf ::> 
                 {   
@@ -206,17 +230,25 @@ public class UpdatesApple extends UpdatesService {
                     }
                 }
                 //{solveTasksSafely();}
+			{ endRunPhase("realised_leaf_gas_exchange"); startRunPhase("plant_actual_assimilation"); }
              pb:PlantBase ::>
             {
                 pb.updateCarbonAssimilation();
             }
+			{ endRunPhase("plant_actual_assimilation"); startRunPhase("leaf_carbon_preparation"); }
             lprep:Leaf ::>
             {
                 lprep.prepareLeafCarbonStep();
             }
             ]
+			endRunPhase("leaf_carbon_preparation");
 
-            }
+            } else {
+			skipRunPhase("hydraulic_water_flux");
+			skipRunPhase("realised_leaf_gas_exchange");
+			skipRunPhase("plant_actual_assimilation");
+			skipRunPhase("leaf_carbon_preparation");
+			}
           // println("water potential: "+toc());
            
         }
@@ -228,6 +260,9 @@ public class UpdatesApple extends UpdatesService {
         	//tic();
             if(calcPotential_PT == true && calcActual_PT == true && 
               calcCarbonAllocation == true && !organGrowthMethod.equals("TempLimited")) {
+			startRunPhase(("singleLeaf".equals(special_scenario) && singleLeafCarbonTest
+				&& imposePhloemSugar) ? "carbon_imposed_boundary"
+				: (useCTRAM ? "carbon_ctram" : "carbon_common_pool"));
             [       
             
             //calculate the carbon partitioning and solving the phloem carbon concentration 
@@ -241,15 +276,22 @@ public class UpdatesApple extends UpdatesService {
 				}
 				else if(useCTRAM == true)
                 {
+                    PassivePhytomerCarbon.prepare(pb);
                     pb.updateCarbonTransport();
                 }
-                else pb.calcPhloemSugarConcentration();
+                else {
+					PassivePhytomerCarbon.prepare(pb);
+					pb.calcPhloemSugarConcentration();
+				}
                 if(calcNUptake) {
                 	pb.getRootBase().updateNitrogenUptake();
                 }
             }
             //{println("phloem cc: "+toc());}
             ]
+			endRunPhase(("singleLeaf".equals(special_scenario) && singleLeafCarbonTest
+				&& imposePhloemSugar) ? "carbon_imposed_boundary"
+				: (useCTRAM ? "carbon_ctram" : "carbon_common_pool"));
             
             //update the nitrogen uptake
             /* r:FineRoot ::>
@@ -258,11 +300,13 @@ public class UpdatesApple extends UpdatesService {
             }  */
             
        
-        }
+        } else skipRunPhase("carbon_allocation");
         }
             
        //update the status of all growing organ, e.g. biomass, carbon concentration
+       { CarbonHourIntegrity.requireAllAccepted(); CarbonHourIntegrity.beforeGrowth(); }
        //Please only call the update function once during one step, else organ state variables will be over updated.
+       { startRunPhase("organ_carbon_growth"); }
         {
         [
         g:GrowingOrgan ::> 
@@ -272,6 +316,17 @@ public class UpdatesApple extends UpdatesService {
         }
         ]
             //solveTasksSafely();
+        }
+
+        {
+            // Lagged fruit-water coupling: measure applied versus realised fruit water after
+            // the accepted fruit updates; the same updates publish next hour's history.
+            [
+            pbw:PlantBase ::>
+            {
+                pbw.measureFruitWaterCoupling();
+            }
+            ]
         }
 
         {
@@ -288,9 +343,11 @@ public class UpdatesApple extends UpdatesService {
         {
             if (enableCarbonDeficitLeafRemoval && hourOfDay == leafCarbonDeficitRemovalHour) {
             [
-            Petiole (-->)+ l:Leaf, (l.shouldRemoveForCarbonDeficit()) ==>>
-            {
-                l.carbonDeficitRemoved = 1;
+			p:Petiole (-->)+ l:Leaf, (l.shouldRemoveForCarbonDeficit()) ==>>
+			{
+				p.unregisterVegetativeInternodeOwner();
+				l.unregisterVegetativeInternodeOwner();
+				l.carbonDeficitRemoved = 1;
                 carbonDeficitLeafRemovalOccurred = true;
             };
             ]
@@ -303,6 +360,7 @@ public class UpdatesApple extends UpdatesService {
                 pb.getRootBase().updateFineRootTurnoverAndExudation();
             }
         }
+		{ endRunPhase("organ_carbon_growth"); startRunPhase("plant_field_aggregation"); }
             
         /**
          * Accumulates organ assimilates, 
@@ -330,6 +388,7 @@ public class UpdatesApple extends UpdatesService {
                 fb.updateAbsorbedRadiation();
                 fb.updateBiomass();
             }
+		{ endRunPhase("plant_field_aggregation"); startRunPhase("late_organ_phenology"); }
         
         /**
          * Changes the angle between petiole and leaf
@@ -460,6 +519,10 @@ public class UpdatesApple extends UpdatesService {
 			println("harvest happening");
 		}
 		//double check to ensure fruit is removed safety
+		b:FruitService, (daysSinceWinterSolstice >= harvestDAWS) ::>
+		{
+			b.unregisterReproductiveInternodeOwner();
+		}
 		b:FruitService, (daysSinceWinterSolstice >= harvestDAWS) ==>> ;
 		
 		
@@ -502,7 +565,68 @@ public class UpdatesApple extends UpdatesService {
             { 
                 if(hourOfDay == 24) hourOfDay = 0; 
 	            }
+			{ endRunPhase("late_organ_phenology"); }
                         
-        ]
-    }
+		]
+	}
+
+	static void verifyPendingFruitRemovalDiagnostics() {
+		if (!outputAppleDevelopmentDiagnostics) return;
+		java.util.List records = Organ.takeRemovalDiagnostics("FruitService");
+		int removedCount = 0;
+		for (int i = 0; i < records.size(); i++) {
+			Object[] record = (Object[]) records.get(i);
+			Organ oldFruit = (Organ) record[0];
+			long oldId = ((Long) record[2]).longValue();
+			long storedNodeId = ((Long) record[3]).longValue();
+			long parentId = ((Long) record[4]).longValue();
+			int scheduledStep = ((Integer) record[8]).intValue();
+			Object resolved = graph().getNodeForId(oldId);
+			boolean queryVisible = false;
+			for (FruitService liveFruit : (* FruitService *)) {
+				if (liveFruit == oldFruit || liveFruit.getId() == oldId) queryVisible = true;
+			}
+			Object ownerObject = graph().getNodeForId(parentId);
+			boolean registryContainsOldId = (ownerObject instanceof Internode)
+				&& ((Internode) ownerObject).hasChildFruitId(oldId);
+			if (oldFruit.getId() != -2L) {
+				println("[organ-lifetime][pending-removal] type=FruitService"
+					+ " oldId=" + oldId
+					+ " scheduledStep=" + scheduledStep
+					+ " currentStep=" + step
+					+ " queryVisible=" + queryVisible
+					+ " idResolved=" + (resolved != null)
+					+ " registryContainsOldId=" + registryContainsOldId);
+				if (registryContainsOldId || step - scheduledStep > 12) {
+					throw new IllegalStateException("queued Fruit removal did not remain bounded for oldId=" + oldId);
+				}
+				Organ.returnRemovalDiagnostic(record);
+				continue;
+			}
+			println("[organ-lifetime][after-removal] type=FruitService"
+				+ " oldId=" + oldId
+				+ " oldReferenceId=" + oldFruit.getId()
+				+ " storedNodeID=" + storedNodeId
+				+ " queryVisible=" + queryVisible
+				+ " idResolved=" + (resolved != null)
+				+ " registryContainsOldId=" + registryContainsOldId
+				+ " queryCount=" + count((* FruitService *)));
+			if (oldId <= 0L || storedNodeId != oldId
+					|| resolved != null || queryVisible || registryContainsOldId) {
+				throw new IllegalStateException("Fruit removal lifetime invariant failed for oldId=" + oldId);
+			}
+			removedCount++;
+		}
+		if (removedCount > 0) {
+			System.gc();
+			Runtime runtime = Runtime.getRuntime();
+			long usedHeapBytes = runtime.totalMemory() - runtime.freeMemory();
+			println("[organ-lifetime][heap] phase=afterFruitRemoval"
+				+ " step=" + step
+				+ " usedHeapBytes=" + usedHeapBytes
+				+ " liveFlowerCount=" + count((* Flower *))
+				+ " liveFruitCount=" + count((* FruitService *))
+				+ " pendingObjectReferences=" + Organ.getRemovalDiagnosticCount("FruitService"));
+		}
+	}
 }

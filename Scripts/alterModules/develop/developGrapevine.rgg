@@ -20,10 +20,175 @@ import static fruitBase.*;
 import static budBase.*;
 import static budGrapevine.*;
 import static fieldBase.*;
+import static developApple.*;
+
+/**
+ * One-develop-pass ownership handoff for fresh grapevine production nodes.
+ * Object identity is used only until the existing derive calls assign graph IDs.
+ */
+public class DynamicGrapevineOwnership {
+	private static transient java.util.IdentityHashMap pendingOwners = new java.util.IdentityHashMap();
+	private static transient java.util.IdentityHashMap pendingApexTips = new java.util.IdentityHashMap();
+	private static transient java.util.IdentityHashMap pendingOrigins = new java.util.IdentityHashMap();
+
+	public static void beginDevelopPass() {
+		pendingOwners.clear();
+		pendingApexTips.clear();
+		pendingOrigins.clear();
+	}
+
+	private static Internode requireCurrentApexOwner(ApexService apex) {
+		if (apex == null) throw new IllegalStateException("null dynamic grapevine Apex");
+		Internode owner = apex.resolveLiveApexInternodeOwner();
+		if (owner == null || owner.getId() <= 0L || owner.plantNumber != apex.plantNumber) {
+			throw new IllegalStateException("missing live dynamic grapevine Apex owner: apexId="
+				+ apex.getId());
+		}
+		PlantBase plantBase = owner.getPlantBase();
+		if (owner.plantBaseID <= 0L || plantBase == null
+				|| plantBase.plantNumber != apex.plantNumber) {
+			throw new IllegalStateException("invalid dynamic grapevine Apex PlantBase: apexId="
+				+ apex.getId() + " ownerId=" + owner.getId()
+				+ " plantBaseID=" + owner.plantBaseID);
+		}
+		return owner;
+	}
+
+	/** The new segment keeps the previous tip as its hydraulic parent. */
+	public static void captureInternode(Internode child, ApexService apex) {
+		Internode previousTip = requireCurrentApexOwner(apex);
+		if (child == null) throw new IllegalStateException("null dynamic grapevine Internode");
+		child.plantBaseID = previousTip.plantBaseID;
+		child.storeParentId(previousTip);
+		pendingOwners.put(child, previousTip);
+		pendingApexTips.put(apex, child);
+		pendingOrigins.put(child, apex);
+	}
+
+	/** Capture a fresh Petiole, Leaf, Bud, or Fruit whose owner is the new segment. */
+	public static void captureChild(Organ child, Internode newTip, ApexService apex) {
+		Internode previousTip = requireCurrentApexOwner(apex);
+		if (child == null || newTip == null) {
+			throw new IllegalStateException("missing dynamic grapevine child or owner: apexId="
+				+ apex.getId());
+		}
+		child.plantBaseID = previousTip.plantBaseID;
+		pendingOwners.put(child, newTip);
+		pendingOrigins.put(child, apex);
+	}
+
+	private static int countRegistration(Organ child, Internode owner) {
+		int count = 0;
+		if (child instanceof Internode) {
+			for (int i = 0; i < owner.getChildInternodeCount(); i++)
+				if (owner.getChildInternodeIdAt(i) == child.getId()) count++;
+		} else if (child instanceof Petiole) {
+			for (int i = 0; i < owner.getChildPetioleCount(); i++)
+				if (owner.getChildPetioleIdAt(i) == child.getId()) count++;
+		} else if (child instanceof Leaf) {
+			for (int i = 0; i < owner.getChildLeafCount(); i++)
+				if (owner.getChildLeafIdAt(i) == child.getId()) count++;
+		} else if (child instanceof FruitService) {
+			for (int i = 0; i < owner.getChildFruitCount(); i++)
+				if (owner.getChildFruitIdAt(i) == child.getId()) count++;
+		}
+		return count;
+	}
+
+	/** Commit IDs and advisory reverse entries after the existing production flush. */
+	public static void finalizeAfterGraphFlush() {
+		for (Object entryObject : pendingOwners.entrySet()) {
+			java.util.Map.Entry entry = (java.util.Map.Entry) entryObject;
+			Organ child = (Organ) entry.getKey();
+			Internode owner = (Internode) entry.getValue();
+			if (child == null || owner == null || child.getId() <= 0L || owner.getId() <= 0L) {
+				throw new IllegalStateException("dynamic grapevine owner ID unavailable after derive");
+			}
+			PlantBase plantBase = owner.getPlantBase();
+			if (owner.plantBaseID <= 0L || plantBase == null
+					|| child.plantNumber != owner.plantNumber
+					|| plantBase.plantNumber != owner.plantNumber) {
+				throw new IllegalStateException("dynamic grapevine owner PlantBase mismatch: childId="
+					+ child.getId() + " ownerId=" + owner.getId());
+			}
+			if (child.parentID > 0L && child.parentID != owner.getId()) {
+				throw new IllegalStateException("conflicting dynamic grapevine owner: childId="
+					+ child.getId() + " parentID=" + child.parentID
+					+ " expectedOwnerID=" + owner.getId());
+			}
+
+			child.plantBaseID = owner.plantBaseID;
+			if (child instanceof FruitService) {
+				child.storeReproductiveInternodeOwner(owner, owner.plantBaseID);
+			} else {
+				child.storeParentId(owner);
+				if (child instanceof Internode) owner.addChildInternodeId(child.getId());
+				else if (child instanceof Petiole) owner.addChildPetioleId(child.getId());
+				else if (child instanceof Leaf) owner.addChildLeafId(child.getId());
+			}
+
+			int registrations = countRegistration(child, owner);
+			if ((child instanceof Internode || child instanceof Petiole
+					|| child instanceof Leaf || child instanceof FruitService)
+					&& registrations != 1) {
+				throw new IllegalStateException("dynamic grapevine reverse registration mismatch: childId="
+					+ child.getId() + " ownerId=" + owner.getId()
+					+ " registrations=" + registrations);
+			}
+			if (outputAppleDevelopmentDiagnostics) {
+				ApexService origin = (ApexService) pendingOrigins.get(child);
+				String kind = (child instanceof Internode) ? "Internode"
+					: (child instanceof Petiole) ? "Petiole"
+					: (child instanceof Leaf) ? "Leaf"
+					: (child instanceof BudService) ? "Bud"
+					: (child instanceof FruitService) ? "Fruit" : "Organ";
+				println("[grapevine-ownership][committed] step=" + step
+					+ " kind=" + kind + " childId=" + child.getId()
+					+ " parentID=" + child.parentID + " ownerId=" + owner.getId()
+					+ " plantBaseID=" + child.plantBaseID
+					+ " plantNumber=" + child.plantNumber
+					+ " ownerPlantNumber=" + owner.plantNumber
+					+ " plantBasePlantNumber=" + plantBase.plantNumber
+					+ " apexId=" + ((origin != null) ? origin.getId() : 0L));
+			}
+		}
+
+		for (Object entryObject : pendingApexTips.entrySet()) {
+			java.util.Map.Entry entry = (java.util.Map.Entry) entryObject;
+			ApexService apex = (ApexService) entry.getKey();
+			Internode tip = (Internode) entry.getValue();
+			if (apex == null || tip == null || tip.getId() <= 0L) {
+				throw new IllegalStateException("dynamic grapevine Apex tip unavailable after derive");
+			}
+			apex.advanceApexInternodeOwner(tip);
+		}
+		pendingOwners.clear();
+		pendingApexTips.clear();
+		pendingOrigins.clear();
+	}
+}
 
 public class DevelopGrapevine extends DevelopService {
+	/** Raw grapevine emergence state: no Apple profiles or Apple internode allometry. */
+	public static PassivePhytomerCarbon.Birth prepareCarbonBirth(ApexGrapevine apex, PassivePhytomerCarbon.Stock stock) {
+		PassivePhytomerCarbon.requireFundingPolicy();
+		Internode internode = new Internode(); internode.initiate_apex(apex);
+		Petiole petiole = new Petiole(); petiole.initiate_apex(apex);
+		int facets = leafShape.polyleaf[0].length;
+		GrowingOrgan[] organs = new GrowingOrgan[facets + 2];
+		organs[0] = internode; organs[1] = petiole;
+		java.util.ArrayList leaves = new java.util.ArrayList();
+		for (int facet = 0; facet < facets; facet++) {
+			Leaf leaf = new Leaf(); leaf.initiate_apex(apex);
+			organs[facet + 2] = leaf; leaves.add(leaf);
+		}
+		PassivePhytomerCarbon.Birth result = new PassivePhytomerCarbon.Birth(apex, stock, organs);
+		result.internode = internode; result.petiole = petiole; result.leaves = leaves;
+		return result;
+	}
 	public void develop() {
 			boolean newShootAppeared = false;
+		DynamicGrapevineOwnership.beginDevelopPass();
 		[	
 	/**
 		 * Rule for bud burst.
@@ -73,6 +238,8 @@ public class DevelopGrapevine extends DevelopService {
 		// produce vegetative phtyomer
 		a:ApexService, (useStaticArc == false && a.shouldProducePhytomer() == true) ==>
 			{
+				Internode preparedInternode = DevelopApple.birthInternode(a);
+				Petiole preparedPetiole = DevelopApple.birthPetiole(a);
 				ShootBase sb1 = first((* sb2:ShootBase, (sb2.isBaseOf(a)) *));
 				BudCreator budCreator = new BudCreator(species);
 				BudService bud = budCreator.createBud();
@@ -84,12 +251,12 @@ public class DevelopGrapevine extends DevelopService {
 			if(trainingSystem == 2 && (a.cordonNumber == 1 || a.cordonNumber == 2)) (RV(2)) //downwards
 			if(trainingSystem == 4 || trainingSystem == 5) (RV(0)) //go with a defined direction
 			else (RV(-1)) //upwards 	
-			RH(phyllotaxis) i:Internode jt:Joint
-			if(a.shouldProduceBunch() == true) ([RH(180) be:main.FRUIT_CREATOR.createFruit() {be.initiate_apex(a);}])
+			RH(phyllotaxis) i:preparedInternode jt:Joint
+			if(a.shouldProduceBunch() == true) ([RH(180) be:DevelopApple.birthBunch(a) {be.initiate_apex(a); DynamicGrapevineOwnership.captureChild(be, i, a);}])
 			//[ b:bud l:Leaf]
 			[bd1:bud 				{
-					i.initiate_apex(a); jt.initiate(i); jt.setTropism(a);
-					bd1.initiate(i,0); 
+					if (!passivePhytomerBirth) i.initiate_apex(a); DynamicGrapevineOwnership.captureInternode(i, a); jt.initiate(i); jt.setTropism(a);
+					bd1.initiate(i,0); DynamicGrapevineOwnership.captureChild(bd1, i, a);
 				}
 			]
 			
@@ -97,20 +264,23 @@ public class DevelopGrapevine extends DevelopService {
 			{ float petDecl = JMidrib.samplePetioleDeclDeg();
 			  float rollDeg = JMidrib.sampleLeafRollDeg();
 			}
-		RU(-petDecl) AdjustLU pt:Petiole
+		RU(-petDecl) AdjustLU pt:preparedPetiole
 		//AdjustLU make the rotated local x-axis (the turtle's left axis) is horizontal
-		{pt.initiate_apex(a);}
+		{if (!passivePhytomerBirth) pt.initiate_apex(a); DynamicGrapevineOwnership.captureChild(pt, i, a);}
 		RH(180)
 		//can add petio to leaf blade angle here
 		RH(rollDeg)
 		jm:JMidrib(JMidrib.calcLeafDeclination(pt.rank, pt.order, 0.1))
 		
 		for (int m = 0; m < leafShape.polyleaf[0].length; m++) (
-			[lf:Leaf]
+			{ Leaf preparedLeaf = DevelopApple.birthLeaf(a, m); }
+			[lf:preparedLeaf]
 			{
 				println("new leaf");
-				lf.initiate_apex(a);
+				if (!passivePhytomerBirth) lf.initiate_apex(a); else {lf.calcLeafRH(); lf.TT_birth=lf.getPlantBase().ageGdd;}
+				DynamicGrapevineOwnership.captureChild(lf, i, a);
 				lf.fid = m;
+				lf.initializePPFDHistoryFromPrecedingLeaf();
 				lf.area = leafShape.calcLeafPolygonArea(lf.length, lf.width, lf.fid);
 				jm.initiateWithAngles(lf, petDecl, rollDeg);
 				//if (printFlag) { println(" leaf legnth: " + lf.length + " leaf width: " + lf.width + " leaf area: " + lf.area); }
@@ -120,6 +290,7 @@ public class DevelopGrapevine extends DevelopService {
  		
 		a 
 		{
+			PassivePhytomerCarbon.commit(a);
 			a.increment();
 			//if (printFlag) { println("New Phytomer"); }
 			derive();
@@ -131,7 +302,7 @@ public class DevelopGrapevine extends DevelopService {
 		
 		// Terminate apex
 		a:ApexService, (useStaticArc == false && a.shouldTerminate() == true) ==> 
-			{println("Apex " + a.rank + "is terminated");};
+			{PassivePhytomerCarbon.retire(a,false);println("Apex " + a.rank + "is terminated");};
 		
 		// shed flower/fruit
 		//b:FruitService, (b.shouldFall()) ==> cut;
@@ -154,5 +325,7 @@ public class DevelopGrapevine extends DevelopService {
 	
 		// ignore
 		temp ==> temp;
-	]}
+		]
+		DynamicGrapevineOwnership.finalizeAfterGraphFlush();
+	}
 }

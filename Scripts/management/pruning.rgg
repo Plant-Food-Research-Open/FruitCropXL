@@ -26,6 +26,7 @@ public static void prune() {
 			throw new RuntimeException(String.format("Pruing not supported for training system %d", trainingSystem));	
 		}
 		resetCordonParameters();
+		unregisterOldShootReverseRegistries();
 		removeOldShoots();
 		initNewShoots();
 		hasBeenPruned = true;	
@@ -58,7 +59,8 @@ private static void setupCordonSegments() {
 		if (oldCordonSegmentNum > newCordonSegmentNum) {
 			// Remove cordons where there are more than the necessary number of segments
 			[
-				c:Cordon, (c.nodeNumber > newCordonSegmentNum && c.cordonNumber == cordonNum) ==> 
+				c:Cordon, (c.nodeNumber > newCordonSegmentNum && c.cordonNumber == cordonNum) ==>
+				{c.unregisterVegetativeInternodeOwner();}
 				;
 			]
 		}
@@ -85,7 +87,7 @@ private static void resetCordonParameters() [
 			cor.waterContent = itn.waterContent;
 			cor.freshWeight = itn.freshWeight;
 			cor.area = itn.area;
-	
+
 			cor.carbon_total = itn.carbon_total;
 			cor.carbon_structure = itn.carbon_structure;
 			cor.carbon_nonStructure = itn.carbon_nonStructure;
@@ -144,6 +146,19 @@ private static void resetCordonParameters() [
 		}
 	}
 ]
+
+// Remove advisory reverse IDs while every owner and child is still resolvable.
+private static void unregisterOldShootReverseRegistries() {
+	for (Leaf leafNode : (* Cordon +> (-->)* qLeaf:Leaf *)) {
+		leafNode.unregisterVegetativeInternodeOwner();
+	}
+	for (Petiole petioleNode : (* Cordon +> (-->)* qPetiole:Petiole *)) {
+		petioleNode.unregisterVegetativeInternodeOwner();
+	}
+	for (Internode internodeNode : (* Cordon +> (-->)* qInternode:Internode *)) {
+		internodeNode.unregisterVegetativeInternodeOwner();
+	}
+}
 
 // Remove all graph nodes which branch off from a cordon (i.e. all shoot nodes)
 private static void removeOldShoots() [
@@ -215,4 +230,3 @@ private static void initNewShoots() [
 
 
 
-	

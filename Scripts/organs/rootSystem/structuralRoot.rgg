@@ -551,7 +551,11 @@ module StructuralRoot extends GrowingOrgan {
 	}
 	
 	void calcKa() {
-		Ka = Kmax * 1/(1 + Math.pow(this.waterPotential/phi_stem, cx1));
+		// The vulnerability curve describes tension: at non-negative xylem pressure
+		// (saturated soil, root pressure) there is no embolism, so Ka = Kmax. The cap
+		// avoids pow(negative, non-integer cx1) = NaN instead of relying on the guard.
+		double tension = Math.min(0.0, this.waterPotential); // MPa; psi >= 0 -> PLC = 0
+		Ka = Kmax * 1/(1 + Math.pow(tension/phi_stem, cx1));
 		if (Double.isNaN(Ka) || Double.isInfinite(Ka) || Ka <= 0.0) {
 			Ka = Kmax;
 		}

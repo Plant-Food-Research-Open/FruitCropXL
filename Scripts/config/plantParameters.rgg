@@ -42,10 +42,10 @@ global double MIN_TEMP = 3.68;
 /** Optimal temperature for growth. */
 global double OPT_TEMP = 25.0;
 
-/** Time between the creation of two phytomers (optimal growing days). */
+/** Thermal interval between initiation of successive neoformed phytomer primordia. */
 global double plastochron = 0.62;
 
-/** Time between the appearance of two leaves(optimal growing days). */
+/** Thermal interval between appearance of successive visible leaves/phytomers. */
 global double phyllochron = 0.62;
 
 /** Days between the appearance of two leaves (calendar day). */
@@ -330,6 +330,10 @@ global float shootGrowthDelay_mean = 11;
 
 /** Number of vegetative phytomers using fast early appearance cadence (-). */
 global int earlyVegetativeLeafCount = 6;
+/** Number of bourse phytomer primordia already initiated before spring growth (-). */
+global int boursePreformedPhytomerCount = 0;
+/** True only when the bourse preformation key is present in the active parameter file. */
+global boolean boursePreformedPhytomerCountConfigured = false;
 
 // Apple mixed-bud (floral spur + bourse) profile/potential controls
 /** Mixed-bud rosette leaf count minimum (-). */
@@ -350,11 +354,14 @@ global int mixedBudBourseAttachRankMax = 6;
 global String leafSizeMode = "potentialFromActual";
 /** Multiplier to convert profile actual length/width to potential geometry (-). */
 global double potentialLengthMultiplier = 2.0;
-/** Rosette (RO) organ-size profile CSV under Model_input/. */
+/**
+ * Deprecated serialized-project compatibility symbol; profile filenames are no longer
+ * loaded from plant parameters and are owned by model.options.scenario_required_files.
+ */
 global String rosetteProfileFile = "Exp2017_Bairam_Angers_France_apple_RO_organ_size_profile.csv";
-/** Bourse shoot (BS) organ-size profile CSV under Model_input/. */
+/** Deprecated serialized-project compatibility symbol; not loaded from plant parameters. */
 global String bourseProfileFile = "Exp2017_Bairam_Angers_France_apple_BS_organ_size_profile.csv";
-/** Vegetative shoot (VS) organ-size profile CSV under Model_input/. */
+/** Deprecated serialized-project compatibility symbol; not loaded from plant parameters. */
 global String vegShootProfileFile = "Exp2017_Bairam_Angers_France_apple_VS_organ_size_profile.csv";
 /** Legacy rosette appearance cadence factor retained for backward-compatible parameter files. */
 global double rosettePhyllochronFactor = 0.5;
@@ -365,6 +372,10 @@ global double rosettePhyllochronFactor = 0.5;
 global double mixedBudBloomDelayPhyllochrons = 5.0;
 /** Apple mixed-bud bloom threshold counted as thermal time since bud burst / apex creation. */
 global double mixedBudFloweringTDFromBudBurst = 20.0;
+/** Apple Flower-to-Fruit clock (flower-general.fruitingTimeMode, validated at load): calendarDays | thermalDays. */
+global String flowerFruitingTimeMode = "calendarDays";
+/** flower-general.fruitingThermalDaysAfterBloom (Wang-Engel thermal d after the flower's own bloom); NaN unless thermalDays. */
+global double flowerFruitingThermalDaysAfterBloom = Double.NaN;
 
 // Lateral delay: SAME for all laterals of this apex, sampled once at apex creation
    /**minimum number of gaps between two branches*/
@@ -435,6 +446,51 @@ private class LoadPlantParametersCommand implements LoadCommand {
 
 
 
+/**
+ * Read and validate the optional Apple Flower-to-Fruit clock (flower-general) once per load.
+ * Absent keys keep calendarDays (fruitingDaysAfterBloom); thermalDays needs a positive
+ * fruitingThermalDaysAfterBloom (Wang-Engel thermal d after the flower's own bloom).
+ * Calendar days are never reinterpreted as thermal days.
+ */
+private static void loadFlowerFruitingTimeMode(CategoryStore config) {
+	flowerFruitingTimeMode = "calendarDays";
+	flowerFruitingThermalDaysAfterBloom = Double.NaN;
+	String mode = null;
+	double threshold = Double.NaN;
+	try {
+		config.setCategoryContext("flower-general");
+		mode = config.getString("fruitingTimeMode");
+	} catch (Exception e) {
+		// Compatibility fallback: legacy parameter files convert at flower-local calendar days.
+		mode = null;
+	}
+	try {
+		threshold = config.getDouble("fruitingThermalDaysAfterBloom");
+	} catch (Exception e) {
+		// Compatibility fallback: an absent threshold is only allowed in calendarDays mode.
+		threshold = Double.NaN;
+	}
+	if (mode != null && mode.trim().length() > 0 && !"null".equalsIgnoreCase(mode.trim())) {
+		mode = mode.trim();
+		if (!"calendarDays".equals(mode) && !"thermalDays".equals(mode)) {
+			throw new IllegalArgumentException("Unknown flower-general.fruitingTimeMode '" + mode
+				+ "'. Accepted values: calendarDays, thermalDays");
+		}
+		flowerFruitingTimeMode = mode;
+	}
+	if ("thermalDays".equals(flowerFruitingTimeMode)) {
+		if (Double.isNaN(threshold) || Double.isInfinite(threshold) || threshold <= 0.0) {
+			throw new IllegalArgumentException("flower-general.fruitingTimeMode=thermalDays requires a positive"
+				+ " fruitingThermalDaysAfterBloom (Wang-Engel thermal d after the flower's own bloom); got " + threshold);
+		}
+		flowerFruitingThermalDaysAfterBloom = threshold;
+	}
+	println("[Config] flower fruitingTimeMode=" + flowerFruitingTimeMode
+		+ ("thermalDays".equals(flowerFruitingTimeMode)
+			? " fruitingThermalDaysAfterBloom=" + flowerFruitingThermalDaysAfterBloom + " thermal d (Wang-Engel, flower-local)"
+			: " (flower-local calendar fruitingDaysAfterBloom)"));
+}
+
 //replace = NANANA.*  to remove all na and the duplicate names after it
 private static void loadProperties(String file_name) {
 
@@ -446,7 +502,7 @@ private static void loadProperties(String file_name) {
 	variety = config.getString("variety", "Fuji");
 	phyllotaxis = config.getDouble("phyllotaxis", 137.5);
 	plastochron = config.getDouble("plastochron", 0.62);
-	phyllochron = config.getDouble("phyllochron", 0.62); //currently we only concern about the appeared leaves
+	phyllochron = config.getDouble("phyllochron", 0.62);
 	phyllochronDay = (int) Math.floor(phyllochron/thermaltimeUnit);
 	baseT = config.getDouble("baseT", 10);
 	REFTMP = config.getDouble("REFTMP", 25);
@@ -501,6 +557,25 @@ private static void loadProperties(String file_name) {
 				// Compatibility fallback for legacy plant parameter files that predate fast-leaf timing.
 				earlyVegetativeLeafCount = 6;
 			}
+		boursePreformedPhytomerCountConfigured = false;
+		boursePreformedPhytomerCount = 0;
+		try {
+			// Compatibility: a blank generator cell is JSON null; treat it like a missing key (legacy scheduler)
+			// instead of unboxing null, which aborted the rest of plant-bud-property.
+			Double configuredPreformedCountValue = config.getDouble("boursePreformedPhytomerCount");
+			if (configuredPreformedCountValue != null) {
+				double configuredPreformedCount = configuredPreformedCountValue.doubleValue();
+				if (Double.isNaN(configuredPreformedCount) || Double.isInfinite(configuredPreformedCount)) {
+					throw new IllegalArgumentException("boursePreformedPhytomerCount must be finite");
+				}
+				boursePreformedPhytomerCount = (int) configuredPreformedCount;
+				boursePreformedPhytomerCountConfigured = true;
+			}
+		} catch (io.github.fruitcropxl.config.util.exceptions.KeyNotFoundException e) {
+			// Legacy files retain the historical age-offset/plastochron appearance scheduler.
+			boursePreformedPhytomerCount = 0;
+			boursePreformedPhytomerCountConfigured = false;
+		}
 		try {
 			mixedBudRosetteLeafMin = (int) config.getDouble("mixedBudRosetteLeafMin", Double.valueOf(mixedBudRosetteLeafMin).doubleValue());
 		} catch (Throwable t) {
@@ -547,21 +622,6 @@ private static void loadProperties(String file_name) {
 			potentialLengthMultiplier = config.getDouble("potentialLengthMultiplier", Double.valueOf(potentialLengthMultiplier).doubleValue());
 		} catch (Throwable t) {
 			potentialLengthMultiplier = 2.0;
-		}
-		try {
-			rosetteProfileFile = config.getString("rosetteProfileFile", rosetteProfileFile);
-		} catch (Throwable t) {
-			rosetteProfileFile = "Exp2017_Bairam_Angers_France_apple_RO_organ_size_profile.csv";
-		}
-		try {
-			bourseProfileFile = config.getString("bourseProfileFile", bourseProfileFile);
-		} catch (Throwable t) {
-			bourseProfileFile = "Exp2017_Bairam_Angers_France_apple_BS_organ_size_profile.csv";
-		}
-		try {
-			vegShootProfileFile = config.getString("vegShootProfileFile", vegShootProfileFile);
-		} catch (Throwable t) {
-			vegShootProfileFile = "Exp2017_Bairam_Angers_France_apple_VS_organ_size_profile.csv";
 		}
 		try {
 			rosettePhyllochronFactor = config.getDouble("rosettePhyllochronFactor", Double.valueOf(rosettePhyllochronFactor).doubleValue());
@@ -629,17 +689,8 @@ private static void loadProperties(String file_name) {
 			mixedBudBloomDelayPhyllochrons = mixedBudFloweringTDFromBudBurst;
 		}
 		if (potentialLengthMultiplier < 1.0) potentialLengthMultiplier = 1.0;
-		if (rosetteProfileFile == null || rosetteProfileFile.length() == 0) {
-			rosetteProfileFile = "Exp2017_Bairam_Angers_France_apple_RO_organ_size_profile.csv";
-		}
-		if (bourseProfileFile == null || bourseProfileFile.length() == 0) {
-			bourseProfileFile = "Exp2017_Bairam_Angers_France_apple_BS_organ_size_profile.csv";
-		}
-		if (vegShootProfileFile == null || vegShootProfileFile.length() == 0) {
-			vegShootProfileFile = "Exp2017_Bairam_Angers_France_apple_VS_organ_size_profile.csv";
-		}
-		
 		if (earlyVegetativeLeafCount < 0) earlyVegetativeLeafCount = 0;
+		if (boursePreformedPhytomerCount < 0) boursePreformedPhytomerCount = 0;
 		if (rosettePhyllochronFactor <= 0.0) rosettePhyllochronFactor = 0.5;
 		
 
@@ -650,6 +701,9 @@ private static void loadProperties(String file_name) {
 		t.printStackTrace();
 		println("[Config] WARN: Failed to load one or more parameters. Using current in-memory defaults where applicable.");
 	}
+
+	// Outside the plant-bud-property block so a missing key there cannot skip (or a Throwable catch swallow) this validation.
+	loadFlowerFruitingTimeMode(config);
 
 
 	/** general plant carbon parameters */

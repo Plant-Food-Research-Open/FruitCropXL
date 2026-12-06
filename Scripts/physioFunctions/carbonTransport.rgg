@@ -11,6 +11,7 @@ import static budBase.*;
 import static plantBase.*;
 import static modelOptions.*;
 import static initialConditions.*;
+import static developApple.*;
 import static plantParameters.*;
 import static rootSystem.*;
 import static flowerBase.*;
@@ -56,9 +57,9 @@ import java.util.TreeMap;
  *   <li>{@code updateCarbonPotential(pb, context)} — UNFOLD potentials from PlantBase to its children.</li>
  *   <li>{@code updateFlow(pb, context)} — update organ fluxes j = a + b·cpt and the solve residual.</li>
  *   <li>{@code updateResistence(pb)} — refresh phloem resistance and related transport params.</li>
- *   <li>Repeat 1–5 until the existing mixed flux and PlantBase boundary
- *       criteria pass, or the exact iteration limit is reached. Whole-plant
- *       and simple-root closure remain explicit diagnostics.</li>
+ *   <li>Accept only complete exact network equations and actual source
+ *       affordability after a shared safeguarded step; retry once if needed.
+ *       Whole-plant stock closure is audited separately across physiology.</li>
  *   <li>{@code updateCarbonStatus(pb)} — compute per-organ sugar, loading/leakage/unloading and Mcf.</li>
  * </ol></p>
  *
@@ -131,7 +132,7 @@ import java.util.TreeMap;
  *
  * Because this derivative becomes numerically sensitive near {@code Phi = 0},
  * the implementation applies lower bounds to {@code cp} and sugar concentration
- * using {@code CT_CP_MIN} and {@code CT_SUGAR_MIN}.
+ * using {@code effectiveCtDerivativeFloor()} and {@code CT_SUGAR_MIN}.
  *
  * <h3>Sink unloading response in sugar space</h3>
  *
@@ -281,7 +282,7 @@ import java.util.TreeMap;
  * <p>The revision relies on the following guards:
  *
  * <ul>
- *   <li>{@code CT_CP_MIN}: lower bound for carbon potential before conversion,</li>
+ *   <li>{@code effectiveCtDerivativeFloor()}: lower bound for carbon potential before conversion,</li>
  *   <li>{@code CT_SUGAR_MIN}: lower bound for sugar concentration in derivative calculations,</li>
  *   <li>{@code CT_DERIV_MAX}: upper bound for source/sink derivatives with respect to {@code Phi}.</li>
  * </ul>
@@ -321,7 +322,19 @@ global int error_count = 0;
 
 /** Per-call mutable state for one plant's carbon-transport solve. */
 class CarbonTransportSolveContext {
+  // Trial outcome fields are never an accepted physiological-hour marker.
+  boolean rawProposalOnly = false;
+  int backtrackCount = 0;
+  int totalIterationCount = 0;
+  String rejectionReason = "not_solved";
+  double exactLoadingMg = 0.0, exactUnloadingMg = 0.0, exactLeakageMg = 0.0;
+  double exactRelayMg = 0.0, exactRemainderMg = 0.0, exactScaleMg = 0.0, exactMarginMg = 0.0;
+  double exactRemainderToleranceMg = 0.0, exactLocalResidualMg = 0.0;
+  double exactLocalToleranceMg = 0.0;
+  boolean actualBalancePassed = false;
+  CarbonTransportNetwork network = null;
   double convergenceError = 0.0;
+  double apexRelayResidualMg = 0.0, apexExactFluxScaleMg=0.0;
   double relativeFluxError = 0.0;
   double oldFluxMagnitude = 0.0;
   double newFluxMagnitude = 0.0;
@@ -354,6 +367,11 @@ class CarbonTransportSolveContext {
   int invalidUnfoldTrialCount = 0;
   int totalInvalidUnfoldTrialCount = 0;
   boolean retryUsed = false;
+  boolean recoveryUsed = false;
+  String attemptName() {
+    if (recoveryUsed) return "recovery";
+    return retryUsed ? "retry" : "normal";
+  }
   boolean retryConverged = false;
   boolean solverFallbackUsed = false;
   boolean bootstrapFallbackUsed = false;
@@ -409,6 +427,7 @@ class CarbonTransportSolveContext {
   double sumFruitExactUnloading = 0.0;
   double sumFruitExactActive = 0.0;
   double sumFruitExactMassFlow = 0.0;
+  double sumFruitExactPassive = 0.0;
   double sumFruitStoredUnloading = 0.0;
   double fruitLinearizationResidual = 0.0;
   double fruitLinearizationRelativeResidual = 0.0;
@@ -428,7 +447,7 @@ class CarbonTransportSolveContext {
  * This keeps the CT9 ownership and one-transform rules while making the hot path
  * linear in the number of organs and transport edges.</p>
  */
-private class CarbonTransportTopology {
+class CarbonTransportTopology {
   ArrayList growingOrgans = new ArrayList();
   TreeMap internodesById = new TreeMap();
   TreeMap petiolesById = new TreeMap();
@@ -685,7 +704,7 @@ private static void collectCarbonPetioleLeafRelations(
   }
 ]
 
-private static CarbonTransportTopology buildCarbonTransportTopology(
+static CarbonTransportTopology buildCarbonTransportTopology(
     PlantBase pb, GrowingOrgan[] collectedOrgans) {
   CarbonTransportTopology topology = new CarbonTransportTopology();
   TreeMap allById = new TreeMap();
@@ -859,7 +878,7 @@ class CarbonTransportOrganState {
   double structurePriPt, structureSecPt, maintenancePt, reservePt, loadingPt;
   double structure, structurePri, structureSec, maintenance, reserve;
   float loading, leakage;
-  double unloading, carbonFlux, munchCounterFlow, biomassSupply, biomassDemand;
+  double unloading, carbonFlux, munchCounterFlow, biomassSupply, biomassDemand, apexRelay;
 
   CarbonTransportOrganState(GrowingOrgan target) {
     organ = target;
@@ -882,7 +901,7 @@ class CarbonTransportOrganState {
     reserve = target.reserveDM;
     loading = target.loading;
     leakage = target.leakage;
-    unloading = target.unloading;
+    unloading = target.unloading; apexRelay=PassivePhytomerCarbon.previousRelay(target);
     carbonFlux = target.Cflux;
     munchCounterFlow = target.Mcf;
     biomassSupply = target.biomassSupply;
@@ -910,7 +929,8 @@ class CarbonTransportOrganState {
     organ.reserveDM = reserve;
     organ.loading = loading;
     organ.leakage = leakage;
-    organ.unloading = unloading;
+    organ.unloading = unloading-apexRelay;
+    PassivePhytomerCarbon.clearPreviousRelay(organ);
     organ.Cflux = carbonFlux;
     organ.Mcf = munchCounterFlow;
     organ.biomassSupply = biomassSupply;
@@ -964,6 +984,13 @@ static final double CT_CP_MIN = 1e-10;
 static final double CT_SUGAR_MIN = 1e-9;
 static final double CT_DERIV_MAX = 1e9;
 static final double CT_PHI_FLOOR = 1e-8;
+/** Positive computational domain, shared by both feature modes. The native
+ * leafless fixture needs Phi=6.3e-17; the former 1e-16 bound excluded that root.
+ * 1e-60 keeps sqrt and converted sugar within normal float range without a biological
+ * minimum concentration. Exact source affordability still gates every solve.
+ */
+static double effectiveCtPhiFloor() { return 1e-60; }
+static double effectiveCtDerivativeFloor() { return 1e-60; }
 // g C h-1 per unit Phi; guards only numerically degenerate folded boundaries.
 static final double CT_PB_B_ABS_MIN = 1e-12;
 // Numerical solver controls; these do not alter biological source/sink functions.
@@ -976,6 +1003,7 @@ static final double CT_DAMPING_MAX = 1.0;
 static final int CT_MAX_ITERATIONS = 30;
 static final double CT_RETRY_DAMPING_INITIAL = 0.1;
 static final int CT_RETRY_MAX_ITERATIONS = 60;
+static final int CT_RECOVERY_MAX_ITERATIONS = 30;
 
 // defines pertinent to test case 
 // constant source and sink
@@ -1006,7 +1034,7 @@ global double MolalVolumeSucrose = 0.6301;      // [g-1 cm3]
  * @return unloading activity in sugar domain (unitless multiplier before PT scaling)
  */
 static double SinkUnloading_fromSugar(double cp, double kmSugar) {
-    double cpEff = Math.max(CT_CP_MIN, cp);
+    double cpEff = Math.max(effectiveCtDerivativeFloor(), cp);
     double sugar = sugarFromCp(cpEff);
     if (Double.isNaN(sugar) || sugar < 0.0) {
         sugar = 0.0;
@@ -1026,11 +1054,9 @@ static double SinkUnloading_fromSugar(double cp, double kmSugar) {
  * @return dS/dPhi with numerical guards near Phi=0
  */
 static double dSinkUnloading_fromSugar_dcp(double cp, double kmSugar) {
-    double cpEff = Math.max(CT_CP_MIN, cp);
+    double cpEff = Math.max(effectiveCtDerivativeFloor(), cp);
     double sugar = sugarFromCp(cpEff);
-    if (Double.isNaN(sugar) || sugar < CT_SUGAR_MIN) {
-        sugar = CT_SUGAR_MIN;
-    }
+    if (!isFiniteCarbonValue(sugar) || sugar <= 0.0) return 0.0;
     double km = kmSugar;
     if (Double.isNaN(km) || km <= 0.0) {
         km = CT_SUGAR_MIN;
@@ -1040,9 +1066,6 @@ static double dSinkUnloading_fromSugar_dcp(double cp, double kmSugar) {
     double out = dS_dSugar * dSugar_dCp;
     if (Double.isNaN(out) || out < 0.0) {
         out = 0.0;
-    }
-    if (out > CT_DERIV_MAX) {
-        out = CT_DERIV_MAX;
     }
     return out + 1e-20;
 }
@@ -1058,7 +1081,7 @@ static double dSinkUnloading_fromSugar_dcp(double cp, double kmSugar) {
  * @return loading activity (negative, before PT scaling)
  */
 static double SourceLoading_fromSugar(double cp, double bSugar, double c0Sugar) {
-    double cpEff = Math.max(CT_CP_MIN, cp);
+    double cpEff = Math.max(effectiveCtDerivativeFloor(), cp);
     double sugar = sugarFromCp(cpEff);
     if (Double.isNaN(sugar) || sugar < 0.0) {
         sugar = 0.0;
@@ -1079,11 +1102,9 @@ static double SourceLoading_fromSugar(double cp, double bSugar, double c0Sugar) 
  * @return dLoading/dPhi, clamped for numerical stability
  */
 static double dSourceLoading_fromSugar_dcp(double cp, double bSugar, double c0Sugar) {
-    double cpEff = Math.max(CT_CP_MIN, cp);
+    double cpEff = Math.max(effectiveCtDerivativeFloor(), cp);
     double sugar = sugarFromCp(cpEff);
-    if (Double.isNaN(sugar) || sugar < CT_SUGAR_MIN) {
-        sugar = CT_SUGAR_MIN;
-    }
+    if (!isFiniteCarbonValue(sugar) || sugar <= 0.0) return 0.0;
     double expArg = bSugar * (sugar - c0Sugar);
     if (expArg > 700.0) expArg = 700.0;
     if (expArg < -700.0) expArg = -700.0;
@@ -1093,9 +1114,6 @@ static double dSourceLoading_fromSugar_dcp(double cp, double bSugar, double c0Su
     double out = dg_dSugar * dSugar_dCp;
     if (Double.isNaN(out)) {
         out = 0.0;
-    }
-    if (Math.abs(out) > CT_DERIV_MAX) {
-        out = Math.signum(out) * CT_DERIV_MAX;
     }
     return out;
 }
@@ -1184,7 +1202,13 @@ static double PhloemResistanceRatio_mixture(double cab, double FRACTION_SORBITOL
  */
 static double sugarFromCp(double cp) {
   double c = Math.sqrt(Math.max(0.0, 2.0 * cp));     // c = √(2cp), guard cp≥0
-  return convertPhloemCtoSugar((double) c);
+  // Trial sugar (g sugar cm^-3) must retain the double Phi coordinate. The
+  // legacy float-only converter makes a staircase that has no smooth Newton
+  // derivative at float boundaries. Keep its species law and legacy API.
+  double sorbitolFraction = "apple".equals(species) ? 0.75 : 0.0;
+  FRACTION_SORBITOL = (float)sorbitolFraction;
+  return c * ((1.0 - sorbitolFraction) / CARBON_FRACTION_SUCROSE
+      + sorbitolFraction / CARBON_FRACTION_SORBITOL);
 }
 
 /** Fail before CSV emission when selected PlantBase sugar and Phi disagree. */
@@ -1279,103 +1303,19 @@ static double kmSugarToCp(double km_sugar) {
  * uses to assemble branch fluxes and update potentials.</p>
  */
 static void lineariseOrgan(GrowingOrgan o) {
-  if (o == null) return;
-
-  // Basic guards
-  if (Double.isNaN(o.cpb) || o.cpb < 0.0) o.cpb = 1e-5;
-  if (Double.isNaN(o.cpt) || o.cpt < 0.0) o.cpt = 1e-5;
-  // Current state (Φ-domain uses cp = c^2/2)
-  double cp = o.cpt;                           // carbon potential Φ at organ
-  double sugar = sugarFromCp(cp);              // current sugar (used by organ to update PT)
-  
-  
-  o.updateCarbonAllocation(sugar);
-  // --- Source (loading) linearisation: sugar-domain response, a + b * cp.
-  double loadA = 0.0, loadB = 0.0;
-  if (o.loading_PT > 0.0) {
-    double cp_eff = (cp > CT_CP_MIN) ? cp : CT_CP_MIN;
-    double g0 = SourceLoading_fromSugar(cp_eff, sourceLoading_b, sourceLoading_cp);
-    double dg = dSourceLoading_fromSugar_dcp(cp_eff, sourceLoading_b, sourceLoading_cp);
-    loadA = o.loading_PT * (g0 - cp_eff * dg);
-    loadB = o.loading_PT * dg;
-  }
-
-  double kPRI = o.km_pri;
-  double kSEC = o.km_sec;
-  double kRES = o.km_res;
-  double kMNT = KM_MTNCE;
-  double fPRI = SinkUnloading_fromSugar(cp, kPRI);
-  double fSEC = SinkUnloading_fromSugar(cp, kSEC);
-  double fRES = SinkUnloading_fromSugar(cp, kRES);
-  double fMNT = SinkUnloading_fromSugar(cp, kMNT);
-  double dPRI = dSinkUnloading_fromSugar_dcp(cp, kPRI);
-  double dSEC = dSinkUnloading_fromSugar_dcp(cp, kSEC);
-  double dRES = dSinkUnloading_fromSugar_dcp(cp, kRES);
-  double dMNT = dSinkUnloading_fromSugar_dcp(cp, kMNT);
-  if (o.shouldUsePreT1PotentialGrowth()) {
-    // Primary potential growth is intentionally carbon-unlimited before T1.
-    fPRI = 1.0;
-    dPRI = 0.0;
-  }
-  double sA_pri = o.structureDM_PRI_PT * (fPRI - cp * dPRI);
-  double sA_sec = o.structureDM_SEC_PT * (fSEC - cp * dSEC);
-  double sA_res = o.reserveDM_PT       * (fRES - cp * dRES);
-  double sA_mnt = o.maintenanceDM_PT   * (fMNT - cp * dMNT);
-  double sB_pri = o.structureDM_PRI_PT * dPRI;
-  double sB_sec = o.structureDM_SEC_PT * dSEC;
-  double sB_res = o.reserveDM_PT       * dRES;
-  double sB_mnt = o.maintenanceDM_PT   * dMNT;
-
-  // --- Exudation guarded via polymorphic getter (only FineRoot returns >0) ---
-	double sA_exu = 0.0, sB_exu = 0.0;
-	double exuPT  = o.getExudationPT();   // mg C per step; 0 for non-root organs
-	if (exuPT > 0.0 && !Double.isNaN(exuPT)) {
-    double fEXU = SinkUnloading_fromSugar(cp, o.km_res);
-    double dEXU = dSinkUnloading_fromSugar_dcp(cp, o.km_res);
-		sA_exu = exuPT * (fEXU - cp * dEXU);
-		sB_exu = exuPT * dEXU;
-	}
-
-	/*
-	 * Signed direct transport is not a Michaelis-Menten sink. Fruit overrides
-	 * supply its exact value and analytical dM/dPhi at this Taylor point.
-	 */
-	double massFlowPhi = (cp > CT_CP_MIN) ? cp : CT_CP_MIN;
-	double massFlowSugar = sugarFromCp(massFlowPhi);
-	double massFlow0 = o.getDirectMassFlowCarbon(massFlowSugar);
-	double massFlowB = o.getDirectMassFlowDerivativePhi(
-		massFlowPhi, massFlowSugar);
-	if (Double.isNaN(massFlow0) || Double.isInfinite(massFlow0)) massFlow0 = 0.0;
-	if (Double.isNaN(massFlowB) || Double.isInfinite(massFlowB)) massFlowB = 0.0;
-	double massFlowA = massFlow0 - massFlowPhi * massFlowB;
-
-	// sums
-	double sinkA = (sA_pri + sA_sec + sA_res + sA_mnt + sA_exu
-		+ massFlowA);
-	double sinkB = (sB_pri + sB_sec + sB_res + sB_mnt + sB_exu
-		+ massFlowB);
-
-  // Combine sources + sinks, convert units once here
-  o.sink_source_a = mgTogram * (sinkA + loadA);
-  o.sink_source_b = mgTogram * (sinkB + loadB);
-
-  if (debug_CT && (o instanceof Trunk || o instanceof Cordon || o instanceof StructuralRoot || o instanceof FruitService)) {
-    println(o.getClass().getSimpleName()
-      + " loadPT=" + o.loading_PT
-      + " priPT="  + o.structureDM_PRI_PT
-      + " secPT="  + o.structureDM_SEC_PT
-      + " resPT="  + o.reserveDM_PT
-      + " mntPT="  + o.maintenanceDM_PT
-      + " cp="     + cp
-      + " | loadA=" + loadA + " loadB=" + loadB
-      + " | priA="  + sA_pri + " priB=" + sB_pri
-      + " | secA="  + sA_sec + " secB=" + sB_sec
-      + " | resA="  + sA_res + " resB=" + sB_res
-      + " | mntA="  + sA_mnt + " mntB=" + sB_mnt
-	  + " | massFlowA=" + massFlowA + " massFlowB=" + massFlowB
-      + " | A=" + (sinkA + loadA)
-      + " | B=" + (sinkB + loadB));
-  }
+  if (!isValidPhi(o.cpt)) throw new IllegalStateException("Invalid exact exchange point");
+  double phi = o.cpt;
+  double sugar = sugarFromCp(phi);
+  ActualCarbonExchange exchange = o.actualCarbonExchange(sugar);
+  double derivative = o.actualNetDerivativePhi(phi, sugar);
+  // Derivative evaluation may change disposable allocation fields; restore the point.
+  exchange = o.actualCarbonExchange(sugar);
+  if (!isFiniteCarbonValue(derivative) || !isFiniteCarbonValue(exchange.netSink))
+    throw new IllegalStateException("Nonfinite actual organ exchange: " + o.getClass().getSimpleName());
+  o.sink_source_b = mgTogram * derivative;
+  o.sink_source_a = mgTogram * (exchange.netSink
+      + CarbonHourIntegrity.numericalMargin(o)) - o.sink_source_b * phi;
+  PassivePhytomerCarbon.recordRelayTaylor(o,phi);
 }
 
 
@@ -1407,6 +1347,10 @@ static void linearise(PlantBase pb, CarbonTransportSolveContext ctx,
   ctx.fruitA = ctx.fruitB = ctx.fruitJ = 0.0;
   ctx.flowerA = ctx.flowerB = ctx.flowerJ = 0.0;
 
+  for(Object value : topology.growingOrgans) {
+    GrowingOrgan leafPoint=(GrowingOrgan)value;
+    if(leafPoint instanceof Leaf) leafPoint.actualCarbonExchange(sugarFromCp(leafPoint.cpt));
+  }
   for (int organIndex = 0; organIndex < topology.growingOrgans.size(); organIndex++) {
     GrowingOrgan organ = (GrowingOrgan) topology.growingOrgans.get(organIndex);
     lineariseOrgan(organ);
@@ -2203,17 +2147,17 @@ static boolean isFiniteCarbonValue(double v) {
 }
 
 static boolean isValidPhi(double phi) {
-    return isFiniteCarbonValue(phi) && phi >= CT_PHI_FLOOR;
+    return isFiniteCarbonValue(phi) && phi >= effectiveCtPhiFloor();
 }
 
 static double safePhi(double value) {
-    return isValidPhi(value) ? value : CT_PHI_FLOOR;
+    return isValidPhi(value) ? value : effectiveCtPhiFloor();
 }
 
 static double validPlantBasePhiOrFloor(double phi) {
-    if (!isValidPhi(phi)) return CT_PHI_FLOOR;
+    if (!isValidPhi(phi)) return effectiveCtPhiFloor();
     double sugar = sugarFromCp(phi);
-    return (isFiniteCarbonValue(sugar) && sugar >= 0.0) ? phi : CT_PHI_FLOOR;
+    return (isFiniteCarbonValue(sugar) && sugar >= 0.0) ? phi : effectiveCtPhiFloor();
 }
 
 /** Read the explicit accepted-hour marker with legacy saved-graph fallback. */
@@ -2239,7 +2183,7 @@ static void setAcceptedHourlyCarbonTransportState(PlantBase pb,
 
 /** Existing CT initialization seed, with only the existing numerical floor as fallback. */
 static double carbonTransportInitializationPhi() {
-    return isValidPhi(SOURCEcp) ? SOURCEcp : CT_PHI_FLOOR;
+    return isValidPhi(SOURCEcp) ? SOURCEcp : effectiveCtPhiFloor();
 }
 
 /**
@@ -2283,6 +2227,137 @@ static void prepareInitialCarbonTransportSnapshotState(PlantBase pb) {
     pb.updateCTRs(Math.sqrt(2.0 * pb.cpt));
 }
 
+/** Legacy isolated diagnostic initializer, retained for its no-stock-movement
+ * regression. The production hourly solver uses the cached native tree path;
+ * it never calls this dense initializer. Preparation occurs once per instance.
+ */
+class ApexTreeSeed {
+    PlantBase plant;
+    ArrayList organs;
+    int[] parent;
+    int n;
+    public ApexTreeSeed(PlantBase pb,ArrayList collected) {
+        plant=pb;organs=collected;n=organs.size()+1;parent=new int[n];
+        java.util.HashMap indices=new java.util.HashMap();
+        indices.put(Long.valueOf(pb.getId()),Integer.valueOf(0));
+        for(int k=1;k<n;k++) indices.put(Long.valueOf(((GrowingOrgan)organs.get(k-1)).getId()),Integer.valueOf(k));
+        for(int k=1;k<n;k++) {
+            GrowingOrgan organ=(GrowingOrgan)organs.get(k-1);
+            Integer owner=(Integer)indices.get(Long.valueOf(organ.parentID));
+            if(owner==null && organ instanceof Internode && organ.parentID<=0L) owner=Integer.valueOf(0);
+            if(owner==null) throw new IllegalStateException("Unresolved initial transport owner: "+organ.getClass().getSimpleName()+" parent="+organ.parentID);
+            parent[k]=owner.intValue();
+            organ.prepareActualCarbonExchange(sugarFromCp(validPlantBasePhiOrFloor(organ.cpt)));
+        }
+    }
+    double[] residual(double[] logPhi) {
+        double[] phi=new double[n],f=new double[n];
+        for(int k=0;k<n;k++) phi[k]=Math.exp(Math.max(Math.log(effectiveCtPhiFloor()),Math.min(0.0,logPhi[k])));
+        plant.cpb=plant.cpt=phi[0];plant.sugarConcentration_phloem=sugarFromCp(phi[0]);
+        for(int k=1;k<n;k++) {
+            GrowingOrgan organ=(GrowingOrgan)organs.get(k-1);
+            organ.cpt=phi[k];organ.cpb=phi[parent[k]];
+            organ.actualCarbonExchange(sugarFromCp(phi[k]));
+        }
+        updateResistence(plant);plant.updateCTRs(Math.sqrt(2.0*phi[0]));
+        boolean[] zero=new boolean[n],done=new boolean[n];
+        for(int k=1;k<n;k++) {
+            GrowingOrgan organ=(GrowingOrgan)organs.get(k-1);
+            f[k]+=organ.unloading+organ.leakage-organ.loading+CarbonHourIntegrity.numericalMargin(organ);
+            if(!isFiniteCarbonValue(organ.r) || organ.r<0.0) {java.util.Arrays.fill(f,1e20);return f;}
+            if(organ.r==0.0) {zero[k]=true;continue;}
+            double flow=(phi[parent[k]]-phi[k]-organ.xp)/organ.r/mgTogram;
+            f[k]-=flow;f[parent[k]]+=flow;
+        }
+        // Co-located terminals have equal potential, and their local demand
+        // belongs in the owner's Kirchhoff equation, not a division by zero.
+        for(int pass=0;pass<n;pass++) for(int k=1;k<n;k++) if(zero[k] && !done[k]) {
+            boolean childPending=false;
+            for(int child=1;child<n;child++) if(zero[child] && !done[child] && parent[child]==k) childPending=true;
+            if(!childPending) {
+                f[parent[k]]+=f[k];f[k]=10.0*(logPhi[k]-logPhi[parent[k]]);done[k]=true;
+            }
+        }
+        return f;
+    }
+    double norm(double[] f) {
+        double result=0.0;
+        for(int k=0;k<f.length;k++) result+=f[k]*f[k];
+        return result;
+    }
+    boolean solve() {
+        double best=Double.POSITIVE_INFINITY;double[] bestPoint=null;
+        double[] starts={0.001,0.05,0.2};
+        for(int attempt=0;attempt<starts.length;attempt++) {
+            double carbon=convertSugarToPhloemC(starts[attempt]);
+            double[] point=new double[n];java.util.Arrays.fill(point,Math.log(Math.max(effectiveCtPhiFloor(),0.5*carbon*carbon)));
+            for(int iter=0;iter<80;iter++) {
+                double[] f=residual(point);double error=norm(f);
+                if(error<best) {best=error;bestPoint=(double[])point.clone();}
+                if(error<1e-12) {residual(point);if(outputCarbonTransportDiagnostics) println("[apex-tree-seed] step="+step+" residualNorm_mgC="+Math.sqrt(error)+" sugar="+plant.sugarConcentration_phloem);return true;}
+                double[][] jacobian=new double[n][n];
+                for(int column=0;column<n;column++) {
+                    double[] shifted=(double[])point.clone();shifted[column]+=1e-3;
+                    double[] value=residual(shifted);
+                    for(int row=0;row<n;row++) jacobian[row][column]=(value[row]-f[row])/1e-3;
+                }
+                double[] rhs=new double[n];for(int k=0;k<n;k++) rhs[k]=-f[k];
+                double[] delta;
+                try {
+                    delta=new org.apache.commons.math3.linear.QRDecomposition(
+                        new org.apache.commons.math3.linear.Array2DRowRealMatrix(jacobian,false),1e-12)
+                        .getSolver().solve(new org.apache.commons.math3.linear.ArrayRealVector(rhs,false)).toArray();
+                } catch(RuntimeException singular) {break;}
+                double maxStep=0.0;for(int k=0;k<n;k++) maxStep=Math.max(maxStep,Math.abs(delta[k]));
+                double scale=maxStep>2.0 ? 2.0/maxStep : 1.0;
+                boolean improved=false;
+                for(int line=0;line<12;line++) {
+                    double[] candidate=(double[])point.clone();
+                    for(int k=0;k<n;k++) candidate[k]+=scale*delta[k];
+                    if(norm(residual(candidate))<error) {point=candidate;improved=true;break;}
+                    scale*=0.5;
+                }
+                if(!improved) break;
+            }
+        }
+        if(bestPoint!=null) residual(bestPoint);
+        if(outputCarbonTransportDiagnostics) println("[apex-tree-seed] step="+step+" residualNorm_mgC="+Math.sqrt(best));
+        return best<1e-6;
+    }
+}
+
+static boolean seedLeaflessApexTransport(PlantBase pb,CarbonTransportTopology topology) {
+    if(!passivePhytomerBirth || count((* initialTransportLeaf:Leaf,(initialTransportLeaf.plantNumber==pb.plantNumber) *))>0
+        || count((* initialTransportFruit:FruitService,(initialTransportFruit.plantNumber==pb.plantNumber) *))>0) return false;
+    try {return new ApexTreeSeed(pb,topology.growingOrgans).solve();}
+    catch(RuntimeException unavailable) {
+        if(outputCarbonTransportDiagnostics) println("[apex-tree-seed-unavailable] "+unavailable.getMessage());
+        return false;
+    }
+}
+
+/** New organs inherit a trial potential from their real owner, never carbon. */
+static void initializeNewTransportPotential(GrowingOrgan organ,double ownerPhi) {
+    if (organ.lastFoldStep>=0 && isValidPhi(organ.cpt)) return;
+    organ.cpb=organ.cpt=validPlantBasePhiOrFloor(ownerPhi);
+}
+static void initializeNewTransportNodes(PlantBase pb,CarbonTransportTopology topology) {
+    for (Object key : topology.shootPreOrder) {
+        Internode organ=(Internode)topology.internodesById.get(key);
+        Long ownerKey=(Long)topology.parentByInternode.get(key);
+        Internode owner=ownerKey==null ? null : (Internode)topology.internodesById.get(ownerKey);
+        initializeNewTransportPotential(organ,owner==null ? pb.cpt : owner.cpt);
+    }
+    for (Object value : topology.growingOrgans) {
+        GrowingOrgan organ=(GrowingOrgan)value;
+        if (organ instanceof Internode) continue;
+        Object owner=organ instanceof Leaf ? topology.leafTransportOwner.get(Long.valueOf(organ.getId()))
+            : graph().getNodeForId(organ.parentID);
+        initializeNewTransportPotential(organ,owner instanceof GrowingOrgan ? ((GrowingOrgan)owner).cpt : pb.cpt);
+    }
+    updateResistenceCached(topology);
+}
+
 static double retainPlantBasePhi(PlantBase pb, double fallbackPhi, int reason) {
     pb.ctPlantBaseFallbackUsed = 1;
     pb.ctPlantBaseFallbackReason = reason;
@@ -2297,9 +2372,9 @@ static double clampCtDampingFactor(double alpha) {
 
 static double underRelaxPlantBasePhi(double previousPhi, double rawPhi, double alpha) {
     double previous = validPlantBasePhiOrFloor(previousPhi);
-    double raw = validPlantBasePhiOrFloor(rawPhi);
-    double accepted = previous + clampCtDampingFactor(alpha) * (raw - previous);
-    return validPlantBasePhiOrFloor(accepted);
+    if (!isFiniteCarbonValue(rawPhi)) return previous;
+    double accepted = previous + Math.max(0.0, Math.min(1.0, alpha)) * (rawPhi - previous);
+    return isValidPhi(accepted) ? accepted : previous;
 }
 
 static void markInvalidUnfoldTrial(CarbonTransportSolveContext ctx) {
@@ -2338,11 +2413,14 @@ static boolean claimCarbonUnfoldOwner(GrowingOrgan organ, long ownerId,
  */
 static double underRelaxOrganPhi(double previousPhi, double trialPhi,
         double alpha, CarbonTransportSolveContext ctx) {
-    double previous = isValidPhi(previousPhi) ? previousPhi : CT_PHI_FLOOR;
-    if (!isValidPhi(trialPhi)) {
+    double previous = isValidPhi(previousPhi) ? previousPhi : effectiveCtPhiFloor();
+    if (ctx != null && ctx.rawProposalOnly && isFiniteCarbonValue(trialPhi)) return trialPhi;
+    if (!isFiniteCarbonValue(trialPhi)) {
         markInvalidUnfoldTrial(ctx);
         return previous;
     }
+    /* A finite raw Newton trial may cross Phi=0. Damping safeguards the
+     * accepted iterate; rejecting the raw direction first defeats retry. */
     double accepted = previous
         + clampCtDampingFactor(alpha) * (trialPhi - previous);
     if (!isValidPhi(accepted)) {
@@ -2350,6 +2428,55 @@ static double underRelaxOrganPhi(double previousPhi, double trialPhi,
         return previous;
     }
     return accepted;
+}
+
+static boolean shouldPrintCompactCtDiagnostics() {
+    return debugCarbonTransportIterations
+        && (debugCarbonTransportStep < 0 || debugCarbonTransportStep == step);
+}
+
+/** Report the first invalid raw unfold trial in a compact, opt-in record. */
+static double underRelaxOrganPhiWithDiagnostics(GrowingOrgan organ,
+        double previousPhi, double trialPhi, double alpha,
+        CarbonTransportSolveContext ctx) {
+    if (ctx != null && ctx.rawProposalOnly)
+        return underRelaxOrganPhi(previousPhi, trialPhi, alpha, ctx);
+    double previous = isValidPhi(previousPhi) ? previousPhi : effectiveCtPhiFloor();
+    double acceptedTrial = previous
+        + clampCtDampingFactor(alpha) * (trialPhi - previous);
+    boolean invalidAcceptedTrial = !isFiniteCarbonValue(trialPhi)
+        || !isValidPhi(acceptedTrial);
+    if (shouldPrintCompactCtDiagnostics() && invalidAcceptedTrial
+        && ctx != null && ctx.invalidUnfoldTrialCount == 0 && organ != null) {
+        double branchATerm = -organ.branch_flux_a * organ.r;
+        double xpTerm = -organ.xp;
+        double phiFactorTerm = trialPhi - branchATerm - xpTerm;
+        println("[CTINVALID] step=" + step
+            + " attempt=" + ctx.attemptName()
+            + " iter=" + ctx.iterationCount
+            + " id=" + organ.getId()
+            + " class=" + organ.getClass().getSimpleName()
+            + " plant=" + organ.plantNumber
+            + " parentID=" + organ.parentID
+            + " rank=" + organ.rank
+            + " order=" + organ.order
+            + " ownerID=" + organ.lastWriterId
+            + " cpb=" + organ.cpb
+            + " previousCpt=" + previousPhi
+            + " rawPhi=" + trialPhi
+            + " acceptedCpt=" + previousPhi
+            + " phiFactorTerm=" + phiFactorTerm
+            + " branchATerm=" + branchATerm
+            + " xpTerm=" + xpTerm
+            + " j=" + organ.j
+            + " sinkA=" + organ.sink_source_a
+            + " sinkB=" + organ.sink_source_b
+            + " branchA=" + organ.branch_flux_a
+            + " branchB=" + organ.branch_flux_b
+            + " r=" + organ.r
+            + " xp=" + organ.xp);
+    }
+    return underRelaxOrganPhi(previousPhi, trialPhi, alpha, ctx);
 }
 
 /** Unfold one validated simple StructuralRoot and its same-layer FineRoot. */
@@ -2362,10 +2489,9 @@ static boolean unfoldSimpleRootSegment(StructuralRoot rootNode,
         return false;
     }
     rootNode.cpb = upstreamPhi;
-    double rootTrialPhi = rootNode.cpb
-        * (1.0 - rootNode.branch_flux_b * rootNode.r)
-        - rootNode.branch_flux_a * rootNode.r - rootNode.xp;
-    rootNode.cpt = underRelaxOrganPhi(
+    double rootTrialPhi = rootNode.rawCarbonPotentialFromParent(rootNode.ctRawTrialPhi);
+    rootNode.ctRawTrialPhi = rootTrialPhi;
+    rootNode.cpt = underRelaxOrganPhiWithDiagnostics(rootNode,
         rootNode.cpt, rootTrialPhi, ctx.dampingFactor, ctx);
     ctx.simpleStructuralRootUnfolded++;
 
@@ -2375,11 +2501,9 @@ static boolean unfoldSimpleRootSegment(StructuralRoot rootNode,
         return false;
     }
     fineRootNode.cpb = rootNode.cpt;
-    double fineTrialPhi = fineRootNode.cpb
-        * (1.0 - fineRootNode.branch_flux_b * fineRootNode.r)
-        - fineRootNode.branch_flux_a * fineRootNode.r
-        - fineRootNode.xp;
-    fineRootNode.cpt = underRelaxOrganPhi(
+    double fineTrialPhi = fineRootNode.rawCarbonPotentialFromParent(rootNode.ctRawTrialPhi);
+    fineRootNode.ctRawTrialPhi = fineTrialPhi;
+    fineRootNode.cpt = underRelaxOrganPhiWithDiagnostics(fineRootNode,
         fineRootNode.cpt, fineTrialPhi,
         ctx.dampingFactor, ctx);
     ctx.simpleFineRootUnfolded++;
@@ -2401,6 +2525,8 @@ static void unfoldSimpleRootLayers(PlantBase pb,
     double upstreamPhi = (previousRoot == null) ? pb.cpt : previousRoot.cpt;
     long upstreamOwnerId = (previousRoot == null)
         ? pb.getId() : previousRoot.getId();
+    rootNode.ctRawTrialPhi = (previousRoot == null)
+        ? ctx.rawPlantBasePhi : previousRoot.ctRawTrialPhi;
     if (!ctx.simpleRootUnfoldValid
         || !unfoldSimpleRootSegment(rootNode, fineNode,
             upstreamPhi, upstreamOwnerId, ctx)) {
@@ -2435,6 +2561,7 @@ static double adaptCtDampingFactor(double alpha, double previousMerit, double cu
 
 static void resetCarbonTransportPassState(CarbonTransportSolveContext ctx) {
     ctx.convergenceError = 0.0;
+    ctx.apexRelayResidualMg = 0.0;ctx.apexExactFluxScaleMg=0.0;
     ctx.relativeFluxError = 0.0;
     ctx.oldFluxMagnitude = 0.0;
     ctx.newFluxMagnitude = 0.0;
@@ -2471,6 +2598,10 @@ static boolean ctSolveConverged(double absoluteFluxError, double fluxScale,
 /** Exact active fruit unloading at one Phi without updating fruit state (mg C h-1). */
 static double exactFruitActiveUnloadingMg(FruitService fruit, double phi) {
     if (fruit == null) return 0.0;
+    if(fruit instanceof virtualFruit.VirtualFruit && ((virtualFruit.VirtualFruit)fruit).hasNativeCarbonContract()) {
+      JFruit2CarbonAudit.Audit audit=((virtualFruit.VirtualFruit)fruit).candidateCarbonAuditAtSugar(sugarFromCp(phi));
+      return audit==null ? 0.0 : audit.activeImportMgC/audit.durationHours;
+    }
     double activity = fruit.shouldUsePreT1PotentialGrowth()
         ? 1.0 : SinkUnloading_fromSugar(phi, fruit.km_pri);
     double exactActive = fruit.structureDM_PRI_PT * activity;
@@ -2480,20 +2611,34 @@ static double exactFruitActiveUnloadingMg(FruitService fruit, double phi) {
 /** Exact signed direct fruit mass flow at one Phi without committing references (mg C h-1). */
 static double exactFruitMassFlowMg(FruitService fruit, double phi) {
     if (fruit == null) return 0.0;
+    if(fruit instanceof virtualFruit.VirtualFruit && ((virtualFruit.VirtualFruit)fruit).hasNativeCarbonContract()) {
+      JFruit2CarbonAudit.Audit audit=((virtualFruit.VirtualFruit)fruit).candidateCarbonAuditAtSugar(sugarFromCp(phi));
+      return audit==null ? 0.0 : audit.directMassFlowMgC/audit.durationHours;
+    }
     double exactMass = fruit.getDirectMassFlowCarbon(sugarFromCp(phi));
     return isFiniteCarbonValue(exactMass) ? exactMass : 0.0;
 }
 
-/** Exact intended CTRAM fruit import: active unloading plus signed mass flow (mg C h-1). */
+/** Native passive import is separate from active transport and direct mass flow. */
+static double exactFruitPassiveUnloadingMg(FruitService fruit,double phi) {
+    if(fruit instanceof virtualFruit.VirtualFruit && ((virtualFruit.VirtualFruit)fruit).hasNativeCarbonContract()) {
+      JFruit2CarbonAudit.Audit audit=((virtualFruit.VirtualFruit)fruit).candidateCarbonAuditAtSugar(sugarFromCp(phi));
+      return audit==null ? 0.0 : audit.passiveImportMgC/audit.durationHours;
+    }
+    return 0.0;
+}
+/** Exact total fruit import, including native passive transport (mg C h-1). */
 static double exactFruitUnloadingMg(FruitService fruit, double phi) {
     return exactFruitActiveUnloadingMg(fruit, phi)
-        + exactFruitMassFlowMg(fruit, phi);
+        + exactFruitMassFlowMg(fruit, phi) + exactFruitPassiveUnloadingMg(fruit,phi);
 }
 
 /** Exact derivative of intended fruit import at one Phi (mg C h-1 per Phi). */
 static double exactFruitUnloadingDerivativePhiMg(
         FruitService fruit, double phi) {
     if (fruit == null) return 0.0;
+    if(fruit instanceof virtualFruit.VirtualFruit && ((virtualFruit.VirtualFruit)fruit).hasNativeCarbonContract())
+      return fruit.actualNetDerivativePhi(phi,sugarFromCp(phi));
     double activeDerivative = fruit.shouldUsePreT1PotentialGrowth()
         ? 0.0
         : fruit.structureDM_PRI_PT
@@ -2521,14 +2666,9 @@ static double solvePlantBasePhi(double branchA, double branchB,
 
     // Divide only after both folded coefficients and the denominator are accepted.
     double candidate = -branchA / branchB;
-    if (!isValidPhi(candidate)) {
+    // A finite signed proposal is a direction, not an accepted potential.
+    if (!isFiniteCarbonValue(candidate))
         return retainPlantBasePhi(pb, fallbackPhi, 3);
-    }
-
-    double sugar = sugarFromCp(candidate);
-    if (!isFiniteCarbonValue(sugar) || sugar < 0.0) {
-        return retainPlantBasePhi(pb, fallbackPhi, 4);
-    }
     return candidate;
 }
 
@@ -2554,6 +2694,12 @@ static void applyGuardedPlantBaseCarbonBoundary(
     double previousPhi = pb.cpt;
     double rawPhi = solvePlantBasePhi(
         pb.branch_flux_a, pb.branch_flux_b, previousPhi, pb);
+    if (ctx.rawProposalOnly) {
+      // Do not convert a signed raw Phi to sugar. It is never committed.
+      pb.cpb = pb.cpt = rawPhi;
+      ctx.rawPlantBasePhi = rawPhi;
+      return;
+    }
     double acceptedPhi = underRelaxPlantBasePhi(
         previousPhi, rawPhi, ctx.dampingFactor);
     installPlantBaseCarbonBoundary(pb, acceptedPhi);
@@ -2621,9 +2767,7 @@ static void updateCarbonPotential(PlantBase pb, CarbonTransportSolveContext ctx)
     if (isBasal && claimCarbonUnfoldOwner(
         basalRoot, pb.getId(), ctx)) {
       basalRoot.cpb = pb.cpt;
-      double basalTrialPhi = basalRoot.cpb
-          * (1.0 - basalRoot.branch_flux_b * basalRoot.r)
-          - basalRoot.branch_flux_a * basalRoot.r - basalRoot.xp;
+      double basalTrialPhi = basalRoot.rawCarbonPotentialFromParent(basalRoot.cpb);
       basalRoot.cpt = underRelaxOrganPhi(
           basalRoot.cpt, basalTrialPhi, ctx.dampingFactor, ctx);
       rootStack.add(basalRoot);
@@ -2641,9 +2785,7 @@ static void updateCarbonPotential(PlantBase pb, CarbonTransportSolveContext ctx)
       if (childParentId == rootParent.getId()
           && claimCarbonUnfoldOwner(rootChild, rootParent.getId(), ctx)) {
         rootChild.cpb = rootParent.cpt;
-        double childTrialPhi = rootChild.cpb
-            * (1.0 - rootChild.branch_flux_b * rootChild.r)
-            - rootChild.branch_flux_a * rootChild.r - rootChild.xp;
+        double childTrialPhi = rootChild.rawCarbonPotentialFromParent(rootChild.cpb);
         rootChild.cpt = underRelaxOrganPhi(
             rootChild.cpt, childTrialPhi, ctx.dampingFactor, ctx);
       rootStack.add(rootChild);
@@ -2659,9 +2801,7 @@ static void updateCarbonPotential(PlantBase pb, CarbonTransportSolveContext ctx)
   if (basalShoot != null && claimCarbonUnfoldOwner(
       basalShoot, pb.getId(), ctx)) {
     basalShoot.cpb = pb.cpt;
-    double shootTrialPhi = basalShoot.cpb
-        * (1.0 - basalShoot.branch_flux_b * basalShoot.r)
-        - basalShoot.branch_flux_a * basalShoot.r - basalShoot.xp;
+    double shootTrialPhi = basalShoot.rawCarbonPotentialFromParent(basalShoot.cpb);
     basalShoot.cpt = underRelaxOrganPhi(
         basalShoot.cpt, shootTrialPhi, ctx.dampingFactor, ctx);
   }
@@ -2681,10 +2821,7 @@ fineRootTerminal:FineRoot, (
         && claimCarbonUnfoldOwner(
             fineRootTerminal, rootOwner.getId(), ctx)) {
       fineRootTerminal.cpb = rootOwner.cpt;
-      double fineTrialPhi = fineRootTerminal.cpb
-          * (1.0 - fineRootTerminal.branch_flux_b * fineRootTerminal.r)
-          - fineRootTerminal.branch_flux_a * fineRootTerminal.r
-          - fineRootTerminal.xp;
+      double fineTrialPhi = fineRootTerminal.rawCarbonPotentialFromParent(fineRootTerminal.cpb);
       fineRootTerminal.cpt = underRelaxOrganPhi(
           fineRootTerminal.cpt, fineTrialPhi,
           ctx.dampingFactor, ctx);
@@ -2731,8 +2868,7 @@ fineRootTerminal:FineRoot, (
           ) *)) {
             if (claimCarbonUnfoldOwner(ch, parent.getId(), ctx)) {
               ch.cpb = parent.cpt;
-              double childShootTrialPhi = ch.cpb * (1.0 - ch.branch_flux_b * ch.r)
-                  - ch.branch_flux_a * ch.r - ch.xp;
+              double childShootTrialPhi = ch.rawCarbonPotentialFromParent(ch.cpb);
               ch.cpt = underRelaxOrganPhi(
                   ch.cpt, childShootTrialPhi, ctx.dampingFactor, ctx);
               if (debug_CT) println("  -> child int id=" + ch.getId() + " cpb=" + ch.cpb + " cpt=" + ch.cpt);
@@ -2745,8 +2881,7 @@ fineRootTerminal:FineRoot, (
           ) *)) {
             if (claimCarbonUnfoldOwner(p, parent.getId(), ctx)) {
               p.cpb = parent.cpt;
-              double petioleTrialPhi = p.cpb * (1.0 - p.branch_flux_b * p.r)
-                  - p.branch_flux_a * p.r - p.xp;
+              double petioleTrialPhi = p.rawCarbonPotentialFromParent(p.cpb);
               p.cpt = underRelaxOrganPhi(
                   p.cpt, petioleTrialPhi, ctx.dampingFactor, ctx);
               if (debug_CT) println("  -> child petiole id=" + p.getId() + " cpb=" + p.cpb + " cpt=" + p.cpt);
@@ -2772,8 +2907,7 @@ fineRootTerminal:FineRoot, (
           ) *)) {
             if (claimCarbonUnfoldOwner(fl, parent.getId(), ctx)) {
               fl.cpb = parent.cpt;
-              double flowerTrialPhi = fl.cpb * (1.0 - fl.branch_flux_b * fl.r)
-                  - fl.branch_flux_a * fl.r - fl.xp;
+              double flowerTrialPhi = fl.rawCarbonPotentialFromParent(fl.cpb);
               fl.cpt = underRelaxOrganPhi(
                   fl.cpt, flowerTrialPhi, ctx.dampingFactor, ctx);
               if (debug_CT) println("  -> child flower id=" + fl.getId() + " cpb=" + fl.cpb + " cpt=" + fl.cpt);
@@ -2906,10 +3040,12 @@ static void updateCarbonPotentialCached(PlantBase pb,
     }
     if (claimCarbonUnfoldOwner(axisNode, ownerId, ctx)) {
       axisNode.cpb = upstreamPhi;
-      double axisTrialPhi = axisNode.cpb
-          * (1.0 - axisNode.branch_flux_b * axisNode.r)
-          - axisNode.branch_flux_a * axisNode.r - axisNode.xp;
-      axisNode.cpt = underRelaxOrganPhi(
+      axisNode.ctRawTrialPhi = (parentKey == null)
+          ? ctx.rawPlantBasePhi
+          : ((Internode) topology.internodesById.get(parentKey)).ctRawTrialPhi;
+      double axisTrialPhi = axisNode.rawCarbonPotentialFromParent(axisNode.ctRawTrialPhi);
+      axisNode.ctRawTrialPhi = axisTrialPhi;
+      axisNode.cpt = underRelaxOrganPhiWithDiagnostics(axisNode,
           axisNode.cpt, axisTrialPhi, ctx.dampingFactor, ctx);
     }
 
@@ -2921,10 +3057,9 @@ static void updateCarbonPotentialCached(PlantBase pb,
       if (claimCarbonUnfoldOwner(
           petioleNode, axisNode.getId(), ctx)) {
         petioleNode.cpb = axisNode.cpt;
-        double petioleTrialPhi = petioleNode.cpb
-            * (1.0 - petioleNode.branch_flux_b * petioleNode.r)
-            - petioleNode.branch_flux_a * petioleNode.r - petioleNode.xp;
-        petioleNode.cpt = underRelaxOrganPhi(
+        double petioleTrialPhi = petioleNode.rawCarbonPotentialFromParent(axisNode.ctRawTrialPhi);
+        petioleNode.ctRawTrialPhi = petioleTrialPhi;
+        petioleNode.cpt = underRelaxOrganPhiWithDiagnostics(petioleNode,
             petioleNode.cpt, petioleTrialPhi,
             ctx.dampingFactor, ctx);
       }
@@ -2935,8 +3070,10 @@ static void updateCarbonPotentialCached(PlantBase pb,
         if (claimCarbonUnfoldOwner(
             leafNode, petioleNode.getId(), ctx)) {
           leafNode.cpb = petioleNode.cpt;
+          leafNode.ctRawTrialPhi = petioleNode.ctRawTrialPhi;
           leafNode.cpt = underRelaxOrganPhi(
-              leafNode.cpt, leafNode.cpb, ctx.dampingFactor, ctx);
+              leafNode.cpt, leafNode.ctRawTrialPhi,
+              ctx.dampingFactor, ctx);
         }
       }
     }
@@ -2948,8 +3085,10 @@ static void updateCarbonPotentialCached(PlantBase pb,
       FruitService fruitNode = (FruitService) fruitChildren.get(childIndex);
       if (claimCarbonUnfoldOwner(fruitNode, axisNode.getId(), ctx)) {
         fruitNode.cpb = axisNode.cpt;
+        fruitNode.ctRawTrialPhi = axisNode.ctRawTrialPhi;
         fruitNode.cpt = underRelaxOrganPhi(
-            fruitNode.cpt, fruitNode.cpb, ctx.dampingFactor, ctx);
+            fruitNode.cpt, fruitNode.ctRawTrialPhi,
+            ctx.dampingFactor, ctx);
       }
     }
     ArrayList flowerChildren = ctList(
@@ -2959,10 +3098,9 @@ static void updateCarbonPotentialCached(PlantBase pb,
       Flower flowerNode = (Flower) flowerChildren.get(childIndex);
       if (claimCarbonUnfoldOwner(flowerNode, axisNode.getId(), ctx)) {
         flowerNode.cpb = axisNode.cpt;
-        double flowerTrialPhi = flowerNode.cpb
-            * (1.0 - flowerNode.branch_flux_b * flowerNode.r)
-            - flowerNode.branch_flux_a * flowerNode.r - flowerNode.xp;
-        flowerNode.cpt = underRelaxOrganPhi(
+        double flowerTrialPhi = flowerNode.rawCarbonPotentialFromParent(axisNode.ctRawTrialPhi);
+        flowerNode.ctRawTrialPhi = flowerTrialPhi;
+        flowerNode.cpt = underRelaxOrganPhiWithDiagnostics(flowerNode,
             flowerNode.cpt, flowerTrialPhi,
             ctx.dampingFactor, ctx);
       }
@@ -2974,8 +3112,10 @@ static void updateCarbonPotentialCached(PlantBase pb,
       Leaf leafNode = (Leaf) directLeaves.get(childIndex);
       if (claimCarbonUnfoldOwner(leafNode, axisNode.getId(), ctx)) {
         leafNode.cpb = axisNode.cpt;
+        leafNode.ctRawTrialPhi = axisNode.ctRawTrialPhi;
         leafNode.cpt = underRelaxOrganPhi(
-            leafNode.cpt, leafNode.cpb, ctx.dampingFactor, ctx);
+            leafNode.cpt, leafNode.ctRawTrialPhi,
+            ctx.dampingFactor, ctx);
       }
     }
   }
@@ -3166,6 +3306,7 @@ static void updateFlow(PlantBase pb, CarbonTransportSolveContext ctx)
     ctx.sumFruitExactUnloading = 0.0;
     ctx.sumFruitExactActive = 0.0;
     ctx.sumFruitExactMassFlow = 0.0;
+    ctx.sumFruitExactPassive = 0.0;
     ctx.sumFruitStoredUnloading = 0.0;
     ctx.maxFruitLinearizationResidual = 0.0;
     ctx.maxFruitLinearizationRelativeResidual = 0.0;
@@ -3181,6 +3322,12 @@ static void updateFlow(PlantBase pb, CarbonTransportSolveContext ctx)
     double new_j = 0.0;
     double old_j = isFiniteCarbonValue(sd.j) ? sd.j : 0.0;
     ctx.oldFluxMagnitude += Math.abs(old_j);
+    {
+      sd.actualCarbonExchange(sugarFromCp(sd.cpt));
+      ctx.apexExactFluxScaleMg+=Math.abs(sd.loading)+Math.abs(sd.unloading)+Math.abs(sd.leakage);
+      ctx.apexRelayResidualMg+=Math.abs((sd.sink_source_a+sd.sink_source_b*sd.cpt)/mgTogram
+          -(sd.unloading+sd.leakage-sd.loading+CarbonHourIntegrity.numericalMargin(sd)));
+    }
 
     if (sd.cpt >= 0.0 && !Double.isNaN(sd.cpt) && !Double.isInfinite(sd.cpt)) {
       // Linearized sink/source: j = a + b * Φ (Φ stored as cpt here)
@@ -3222,14 +3369,16 @@ static void updateFlow(PlantBase pb, CarbonTransportSolveContext ctx)
     } else if (sd instanceof FruitService) {
       ctx.sumFruitStoredJ += sd.j; ctx.sumFruitTaylorJ += localTaylorJ;
       FruitService fruit = (FruitService) sd;
-      double finalPhi = Math.max(CT_CP_MIN, fruit.cpt);
+      double finalPhi = Math.max(effectiveCtDerivativeFloor(), fruit.cpt);
       double exactActiveG = mgTogram
           * exactFruitActiveUnloadingMg(fruit, finalPhi);
       double exactMassG = mgTogram
           * exactFruitMassFlowMg(fruit, finalPhi);
-      double exactUnloadingG = exactActiveG + exactMassG;
+      double exactPassiveG=mgTogram*exactFruitPassiveUnloadingMg(fruit,finalPhi);
+      double exactUnloadingG = exactActiveG + exactMassG + exactPassiveG;
       ctx.sumFruitExactActive += exactActiveG;
       ctx.sumFruitExactMassFlow += exactMassG;
+      ctx.sumFruitExactPassive += exactPassiveG;
       ctx.sumFruitExactUnloading += exactUnloadingG;
       ctx.sumFruitStoredUnloading += mgTogram * fruit.unloading;
 
@@ -3325,7 +3474,7 @@ static void updateFlow(PlantBase pb, CarbonTransportSolveContext ctx)
       ctx.fluxNormalizedError, ctx.plantBaseNormalizedError);
   ctx.converged = ctSolveConverged(
       ctx.convergenceError, ctx.fluxScale,
-      ctx.plantBaseResidual, ctx.plantBaseScale);
+      ctx.plantBaseResidual, ctx.plantBaseScale) && ctx.apexRelayResidualMg<=Math.max(1e-9,4.0*Math.ulp((float)ctx.apexExactFluxScaleMg));
   if (ctx.invalidUnfoldTrial
       || (ctx.simpleRootActive
           && (!ctx.simpleRootTopologyValid
@@ -3423,6 +3572,12 @@ static void updateFlowCached(PlantBase pb,
     GrowingOrgan organ = (GrowingOrgan) topology.growingOrgans.get(organIndex);
     double oldJ = isFiniteCarbonValue(organ.j) ? organ.j : 0.0;
     ctx.oldFluxMagnitude += Math.abs(oldJ);
+    {
+      organ.actualCarbonExchange(sugarFromCp(organ.cpt));
+      ctx.apexExactFluxScaleMg+=Math.abs(organ.loading)+Math.abs(organ.unloading)+Math.abs(organ.leakage);
+      ctx.apexRelayResidualMg+=Math.abs((organ.sink_source_a+organ.sink_source_b*organ.cpt)/mgTogram
+          -(organ.unloading+organ.leakage-organ.loading+CarbonHourIntegrity.numericalMargin(organ)));
+    }
     double newJ = oldJ;
     if (isFiniteCarbonValue(organ.cpt) && organ.cpt >= 0.0) {
       double candidateJ = organ.sink_source_a
@@ -3488,7 +3643,7 @@ static void updateFlowCached(PlantBase pb,
       ctx.fluxNormalizedError, ctx.plantBaseNormalizedError);
   ctx.converged = ctSolveConverged(
       ctx.convergenceError, ctx.fluxScale,
-      ctx.plantBaseResidual, ctx.plantBaseScale);
+      ctx.plantBaseResidual, ctx.plantBaseScale) && ctx.apexRelayResidualMg<=Math.max(1e-9,4.0*Math.ulp((float)ctx.apexExactFluxScaleMg));
   if (ctx.invalidUnfoldTrial
       || !ctx.foldCoverageComplete || !ctx.unfoldCoverageComplete
       || (ctx.simpleRootActive
@@ -3510,12 +3665,227 @@ static void updateFlowCached(PlantBase pb,
   }
 }
 
+static int ctDiagnosticClassIndex(GrowingOrgan organ) {
+  if (organ instanceof Leaf) return 0;
+  if (organ instanceof Petiole) return 1;
+  if (organ instanceof Internode) return 2;
+  if (organ instanceof FruitService) return 3;
+  if (organ instanceof Flower) return 4;
+  if (organ instanceof FineRoot) return 5;
+  if (organ instanceof StructuralRoot) return 6;
+  return 7;
+}
+
+static String ctDiagnosticClassName(int classIndex) {
+  if (classIndex == 0) return "Leaf";
+  if (classIndex == 1) return "Petiole";
+  if (classIndex == 2) return "Internode";
+  if (classIndex == 3) return "Fruit";
+  if (classIndex == 4) return "Flower";
+  if (classIndex == 5) return "FineRoot";
+  if (classIndex == 6) return "StructuralRoot";
+  return "Other";
+}
+
+/** One compact line per nonlinear pass; enabled only by the debug option. */
+static void printCompactCtIterationDiagnostics(PlantBase pb,
+    CarbonTransportSolveContext ctx, CarbonTransportTopology topology) {
+  if (!shouldPrintCompactCtDiagnostics()) return;
+  double minPhi = Double.POSITIVE_INFINITY;
+  double maxPhi = Double.NEGATIVE_INFINITY;
+  double minSugar = Double.POSITIVE_INFINITY;
+  double maxSugar = Double.NEGATIVE_INFINITY;
+  for (int organIndex = 0;
+      organIndex < topology.growingOrgans.size(); organIndex++) {
+    GrowingOrgan organ = (GrowingOrgan) topology.growingOrgans.get(organIndex);
+    if (!isFiniteCarbonValue(organ.cpt)) continue;
+    minPhi = Math.min(minPhi, organ.cpt);
+    maxPhi = Math.max(maxPhi, organ.cpt);
+    double sugar = sugarFromCp(organ.cpt);
+    if (isFiniteCarbonValue(sugar)) {
+      minSugar = Math.min(minSugar, sugar);
+      maxSugar = Math.max(maxSugar, sugar);
+    }
+  }
+  if (!isFiniteCarbonValue(minPhi)) minPhi = 0.0;
+  if (!isFiniteCarbonValue(maxPhi)) maxPhi = 0.0;
+  if (!isFiniteCarbonValue(minSugar)) minSugar = 0.0;
+  if (!isFiniteCarbonValue(maxSugar)) maxSugar = 0.0;
+  println("[CTITER] step=" + step
+      + " attempt=" + ctx.attemptName()
+      + " iter=" + ctx.iterationCount
+      + " alpha=" + ctx.dampingFactor
+      + " apexRelayResidualMg=" + ctx.apexRelayResidualMg
+      + " fluxAbs=" + ctx.convergenceError
+      + " fluxScale=" + ctx.fluxScale
+      + " fluxRel=" + ctx.relativeFluxError
+      + " fluxNorm=" + ctx.fluxNormalizedError
+      + " pbAbs=" + ctx.plantBaseResidual
+      + " pbScale=" + ctx.plantBaseScale
+      + " pbRel=" + ctx.plantBaseRelativeResidual
+      + " pbNorm=" + ctx.plantBaseNormalizedError
+      + " merit=" + ctx.nonlinearMerit
+      + " pbRawPhi=" + ctx.rawPlantBasePhi
+      + " pbAcceptedPhi=" + ctx.acceptedPlantBasePhi
+      + " pbSugar=" + pb.sugarConcentration_phloem
+      + " pbResidual=" + pb.ctPlantBaseResidual
+      + " pbDenominator=" + pb.ctPlantBaseDenominator
+      + " minPhi=" + minPhi
+      + " maxPhi=" + maxPhi
+      + " minSugar=" + minSugar
+      + " maxSugar=" + maxSugar
+      + " loading=" + ctx.totalLoading
+      + " unloading=" + ctx.totalUnloading
+      + " leafA=" + ctx.leafA
+      + " leafB=" + ctx.leafB
+      + " leafAtTaylor=" + ctx.leafJ
+      + " shootA=" + ctx.shootA
+      + " shootB=" + ctx.shootB
+      + " shootAtTaylor=" + ctx.shootJ
+      + " fruitA=" + ctx.fruitA
+      + " fruitB=" + ctx.fruitB
+      + " fruitAtTaylor=" + ctx.fruitJ
+      + " sumLocalJ=" + ctx.sumLocalJ
+      + " pbFoldedJ=" + ctx.pbFoldedJ
+      + " closure=" + ctx.closureResidual
+      + " invalid=" + ctx.invalidUnfoldTrial
+      + " invalidCount=" + ctx.invalidUnfoldTrialCount
+      + " foldComplete=" + ctx.foldCoverageComplete
+      + " unfoldComplete=" + ctx.unfoldCoverageComplete);
+}
+
+/** Final top-ten and class residual summary for one normal or retry attempt. */
+static void printCompactCtAttemptDiagnostics(PlantBase pb,
+    CarbonTransportSolveContext ctx, CarbonTransportTopology topology) {
+  if (!shouldPrintCompactCtDiagnostics() && (ctx.converged || !outputCarbonTransportDiagnostics)) return;
+  for(Object value : topology.growingOrgans) {
+    GrowingOrgan organ=(GrowingOrgan)value;
+    double phi=organ.cpt,h=phi*1e-3;
+    try {
+    double low=organ.actualCarbonExchange(sugarFromCp(phi-h)).netSink;
+    double high=organ.actualCarbonExchange(sugarFromCp(phi+h)).netSink;
+    double derivative=organ.actualNetDerivativePhi(phi,sugarFromCp(phi));
+    ActualCarbonExchange exact=organ.actualCarbonExchange(sugarFromCp(phi));
+    println("[CTEXACTNODE] step="+step+" retry="+ctx.retryUsed
+        +" id="+organ.getId()+" class="+organ.getClass().getSimpleName()
+        +" phi="+phi+" parentPhi="+organ.cpb+" r="+organ.r
+        +" loading="+exact.loading+" unloading="+exact.unloading+" leakage="+exact.leakage
+        +" slope="+derivative+" fdSlope="+((high-low)/(2*h))
+        +" sourcePT="+organ.loading_PT+" maintenancePT="+organ.maintenanceDM_PT
+        +" structurePT="+(organ.structureDM_PRI_PT+organ.structureDM_SEC_PT)
+        +" reservePT="+organ.reserveDM_PT+" fNSC="+organ.fNSC);
+    } catch(JFruit2CarbonAudit.NativeFruitDomainException infeasible) {
+      // A diagnostic side probe must not turn an inadmissible trial into a
+      // hard runtime failure or leave its successful sibling installed.
+      try {organ.actualCarbonExchange(sugarFromCp(phi));}
+      catch(JFruit2CarbonAudit.NativeFruitDomainException invalidBase) { }
+      println("[CTEXACTNODE] step="+step+" retry="+ctx.retryUsed+" id="+organ.getId()
+          +" phi="+phi+" domain=unavailable");
+    }
+  }
+  println("[CTATTEMPT] step=" + step
+      + " attempt=" + ctx.attemptName()
+      + " iterations=" + ctx.iterationCount
+      + " converged=" + ctx.converged
+      + " apexRelayResidualMg=" + ctx.apexRelayResidualMg
+      + " fluxAbs=" + ctx.convergenceError
+      + " fluxScale=" + ctx.fluxScale
+      + " fluxRel=" + ctx.relativeFluxError
+      + " pbAbs=" + ctx.plantBaseResidual
+      + " pbScale=" + ctx.plantBaseScale
+      + " pbRel=" + ctx.plantBaseRelativeResidual
+      + " merit=" + ctx.nonlinearMerit
+      + " invalidTotal=" + ctx.totalInvalidUnfoldTrialCount
+      + " fold=" + ctx.foldedGrowingOrganCount + "/"
+          + ctx.totalGrowingOrganCount
+      + " unfold=" + ctx.unfoldedGrowingOrganCount + "/"
+          + ctx.totalGrowingOrganCount);
+
+  GrowingOrgan[] worstOrgans = new GrowingOrgan[10];
+  double[] worstDeltas = new double[10];
+  double[] classTotals = new double[8];
+  double[] classMaxima = new double[8];
+  int[] classCounts = new int[8];
+  for (int organIndex = 0;
+      organIndex < topology.growingOrgans.size(); organIndex++) {
+    GrowingOrgan organ = (GrowingOrgan) topology.growingOrgans.get(organIndex);
+    double delta = isFiniteCarbonValue(organ.err)
+        ? Math.abs(organ.err) : Double.POSITIVE_INFINITY;
+    int classIndex = ctDiagnosticClassIndex(organ);
+    classTotals[classIndex] += delta;
+    classMaxima[classIndex] = Math.max(classMaxima[classIndex], delta);
+    classCounts[classIndex]++;
+    for (int rankIndex = 0; rankIndex < worstOrgans.length; rankIndex++) {
+      if (worstOrgans[rankIndex] == null || delta > worstDeltas[rankIndex]) {
+        for (int shiftIndex = worstOrgans.length - 1;
+            shiftIndex > rankIndex; shiftIndex--) {
+          worstOrgans[shiftIndex] = worstOrgans[shiftIndex - 1];
+          worstDeltas[shiftIndex] = worstDeltas[shiftIndex - 1];
+        }
+        worstOrgans[rankIndex] = organ;
+        worstDeltas[rankIndex] = delta;
+        break;
+      }
+    }
+  }
+  for (int classIndex = 0; classIndex < classTotals.length; classIndex++) {
+    println("[CTCLASS] step=" + step
+        + " attempt=" + ctx.attemptName()
+        + " class=" + ctDiagnosticClassName(classIndex)
+        + " count=" + classCounts[classIndex]
+        + " sumAbsDeltaJ=" + classTotals[classIndex]
+        + " maxAbsDeltaJ=" + classMaxima[classIndex]);
+  }
+  for (int rankIndex = 0; rankIndex < worstOrgans.length; rankIndex++) {
+    GrowingOrgan organ = worstOrgans[rankIndex];
+    if (organ == null) continue;
+    double newJ = organ.j;
+    double oldJ = newJ - organ.err;
+    double relativeDelta = worstDeltas[rankIndex] / Math.max(Math.max(
+        Math.abs(oldJ), Math.abs(newJ)), 1e-12);
+    println("[CTWORST] step=" + step
+        + " attempt=" + ctx.attemptName()
+        + " rank=" + (rankIndex + 1)
+        + " id=" + organ.getId()
+        + " class=" + organ.getClass().getSimpleName()
+        + " organRank=" + organ.rank
+        + " order=" + organ.order
+        + " parentID=" + organ.parentID
+        + " ownerID=" + organ.lastWriterId
+        + " oldJ=" + oldJ
+        + " newJ=" + newJ
+        + " absDeltaJ=" + worstDeltas[rankIndex]
+        + " relDeltaJ=" + relativeDelta
+        + " cpb=" + organ.cpb
+        + " cpt=" + organ.cpt
+        + " sugar=" + sugarFromCp(organ.cpt)
+        + " sinkA=" + organ.sink_source_a
+        + " sinkB=" + organ.sink_source_b
+        + " branchA=" + organ.branch_flux_a
+        + " branchB=" + organ.branch_flux_b
+        + " r=" + organ.r
+        + " xp=" + organ.xp);
+  }
+}
+
 /** Expensive exact fruit checks are evaluated once for the final trial state. */
 static void updateFinalFruitCarbonDiagnostics(
+    CarbonTransportSolveContext ctx, CarbonTransportTopology topology) {
+  try { evaluateFinalFruitCarbonDiagnostics(ctx,topology); }
+  catch(JFruit2CarbonAudit.NativeFruitDomainException infeasible) {
+    // Optional reporting must not bypass normal restore/failure handling for
+    // an invalid final trial. Unavailable is distinct from zero fruit demand.
+    ctx.sumFruitExactUnloading=ctx.sumFruitExactActive=ctx.sumFruitExactMassFlow=ctx.sumFruitExactPassive=Double.NaN;
+    ctx.maxFruitLinearizationResidual=ctx.maxFruitTaylorPointResidual=Double.NaN;
+    ctx.fruitLinearizationResidual=Double.NaN;
+  }
+}
+static void evaluateFinalFruitCarbonDiagnostics(
     CarbonTransportSolveContext ctx, CarbonTransportTopology topology) {
   ctx.sumFruitExactUnloading = 0.0;
   ctx.sumFruitExactActive = 0.0;
   ctx.sumFruitExactMassFlow = 0.0;
+    ctx.sumFruitExactPassive = 0.0;
   ctx.sumFruitStoredUnloading = 0.0;
   ctx.maxFruitLinearizationResidual = 0.0;
   ctx.maxFruitLinearizationRelativeResidual = 0.0;
@@ -3525,14 +3895,16 @@ static void updateFinalFruitCarbonDiagnostics(
   for (Object fruitKeyObject : topology.fruitsById.keySet()) {
     FruitService fruit = (FruitService)
         topology.fruitsById.get((Long) fruitKeyObject);
-    double finalPhi = Math.max(CT_CP_MIN, fruit.cpt);
+    double finalPhi = Math.max(effectiveCtDerivativeFloor(), fruit.cpt);
     double exactActiveG = mgTogram
         * exactFruitActiveUnloadingMg(fruit, finalPhi);
     double exactMassG = mgTogram
         * exactFruitMassFlowMg(fruit, finalPhi);
-    double exactUnloadingG = exactActiveG + exactMassG;
+    double exactPassiveG=mgTogram*exactFruitPassiveUnloadingMg(fruit,finalPhi);
+      double exactUnloadingG = exactActiveG + exactMassG + exactPassiveG;
     ctx.sumFruitExactActive += exactActiveG;
     ctx.sumFruitExactMassFlow += exactMassG;
+      ctx.sumFruitExactPassive += exactPassiveG;
     ctx.sumFruitExactUnloading += exactUnloadingG;
     ctx.sumFruitStoredUnloading += mgTogram * fruit.unloading;
     double fruitResidual = fruit.j - exactUnloadingG;
@@ -3627,6 +3999,8 @@ static void updateResistenceCached(CarbonTransportTopology topology) {
 
 static void updateCarbonStatus(PlantBase pb)
 [
+    { for(Leaf acceptedLeaf : (* ctAcceptedLeaf:Leaf, (ctAcceptedLeaf.plantNumber==pb.plantNumber) *))
+        acceptedLeaf.actualCarbonExchange(sugarFromCp(acceptedLeaf.cpt)); }
 	//group develop 
 	//{ double maxCp = max((*S *)[cpb]);}
 	 
@@ -3636,7 +4010,7 @@ static void updateCarbonStatus(PlantBase pb)
 		  double carbon = Math.sqrt(2.0 * g.cpt);
 		  double sugar = convertPhloemCtoSugar(carbon);
 		  
-		  g.updateCarbonAllocation(sugar);
+		  g.actualCarbonExchange(sugar);
 		  
 		  g.Cflux = g.j * 1/mgTogram;	
 		  if(Double.isNaN(g.Cflux)) g.Cflux = 1e-6;
@@ -3732,15 +4106,28 @@ static void restoreCarbonTransportState(PlantBase pb,
 
 static boolean shouldStartCarbonTransportRetry(
         CarbonTransportSolveContext ctx) {
-  return ctx != null && !ctx.converged && ctx.maxIterationReached
-      && !ctx.retryUsed;
+  return ctx != null && !ctx.converged && !ctx.retryUsed
+      && (ctx.maxIterationReached || "line_search_stagnation".equals(ctx.rejectionReason)
+          || "native_fruit_domain".equals(ctx.rejectionReason));
+}
+
+/** Only finite, fully traversed numerical trials can be continued before finalization. */
+static boolean shouldContinueCarbonTransport(CarbonTransportSolveContext ctx) {
+  return "bounded".equals(carbonTransportContinuationPolicy) && ctx.retryUsed && !ctx.recoveryUsed
+      && !ctx.converged && ctx.foldCoverageComplete && ctx.unfoldCoverageComplete
+      && (!ctx.simpleRootActive || (ctx.simpleRootTopologyValid && ctx.simpleRootFoldValid && ctx.simpleRootUnfoldValid))
+      && !ctx.invalidUnfoldTrial && isFiniteCarbonValue(ctx.nonlinearMerit)
+      && ("line_search_stagnation".equals(ctx.rejectionReason) || (ctx.maxIterationReached
+          && ("exact_network_residual".equals(ctx.rejectionReason) || "actual_source_budget".equals(ctx.rejectionReason))));
 }
 
 /** A complete finite normal trial is a safer retry seed than bootstrap. */
 static boolean shouldWarmStartCarbonTransportRetry(
         CarbonTransportSolveContext ctx) {
   return ctx != null && ctx.failedTrialCaptured
-      && ctx.totalInvalidUnfoldTrialCount == 0;
+      && ctx.totalInvalidUnfoldTrialCount == 0
+      && !"line_search_stagnation".equals(ctx.rejectionReason)
+      && !"native_fruit_domain".equals(ctx.rejectionReason);
 }
 
 static CarbonTransportSolveContext createCarbonTransportRetryContext(
@@ -3748,6 +4135,11 @@ static CarbonTransportSolveContext createCarbonTransportRetryContext(
   CarbonTransportSolveContext retryContext =
       new CarbonTransportSolveContext();
   retryContext.dampingFactor = CT_RETRY_DAMPING_INITIAL;
+  if (failedNormalContext != null) {
+    retryContext.network = failedNormalContext.network;
+    retryContext.backtrackCount = failedNormalContext.backtrackCount;
+    retryContext.totalIterationCount = failedNormalContext.totalIterationCount;
+  }
   retryContext.retryUsed = true;
   retryContext.finalIterationLimit = CT_RETRY_MAX_ITERATIONS;
   if (failedNormalContext != null) {
@@ -3861,73 +4253,347 @@ static void captureFailedCarbonTransportTrial(PlantBase pb,
   ctx.failedTrialMerit = ctx.nonlinearMerit;
 }
 
+/** Per-hour cached exact tree equations, independent of the apex feature.
+ * Local exchange is mg C per hourly step; segment equations convert once from g.
+ * Fold/unfold supplies a quasi-Newton direction; all nodes share one line search.
+ */
+class CarbonTransportNetwork {
+  PlantBase plant;
+  CarbonTransportTopology topology;
+  GrowingOrgan[] organs;
+  int[] parent, postorder;
+  boolean[] colocated;
+  int size;
+  double scaleMg, toleranceMg, marginMg, sourceToleranceMg;
+  double[] branchMg;
+  public CarbonTransportNetwork(PlantBase pb, CarbonTransportTopology tree) {
+    plant=pb;topology=tree;size=tree.growingOrgans.size()+1;
+    organs=new GrowingOrgan[size];parent=new int[size];postorder=new int[size-1];colocated=new boolean[size];
+    branchMg=new double[size];
+    HashMap indices=new HashMap();indices.put(Long.valueOf(pb.getId()),Integer.valueOf(0));
+    for(int i=1;i<size;i++) {
+      organs[i]=(GrowingOrgan)tree.growingOrgans.get(i-1);
+      indices.put(Long.valueOf(organs[i].getId()),Integer.valueOf(i));
+    }
+    for(int i=1;i<size;i++) {
+      GrowingOrgan organ=organs[i];Long key=Long.valueOf(organ.getId());
+      Long owner=Long.valueOf(organ.parentID);
+      if(organ instanceof Leaf) {
+        Object resolved=tree.leafTransportOwner.get(key);
+        if(resolved instanceof GrowingOrgan) owner=Long.valueOf(((GrowingOrgan)resolved).getId());
+      } else if(organ instanceof Internode && !(organ instanceof Petiole)) {
+        owner=(Long)tree.parentByInternode.get(key);
+        if(owner==null) owner=Long.valueOf(pb.getId());
+      } else if(organ instanceof FineRoot) {
+        owner=(Long)tree.fineRootOwnerById.get(key);
+      } else if(organ instanceof StructuralRoot) {
+        if(!useComplexRoot) {
+          StructuralRoot previous=(StructuralRoot)tree.structuralRootByLayer.get(Integer.valueOf(((StructuralRoot)organ).layer-1));
+          owner=Long.valueOf(previous==null ? pb.getId() : previous.getId());
+        } else {
+          long resolved=ctStructuralRootParentId((StructuralRoot)organ,pb.plantNumber);
+          owner=Long.valueOf(resolved==-1L ? pb.getId() : resolved);
+        }
+      }
+      Integer index=owner==null ? null : (Integer)indices.get(owner);
+      if(index==null || index.intValue()==i)
+        throw new IllegalStateException("Unresolved exact transport owner for "+organ.getId());
+      parent[i]=index.intValue();
+      colocated[i]=organ instanceof Leaf || organ instanceof FruitService || organ.r==0.0;
+    }
+    int[] children=new int[size];
+    for(int i=1;i<size;i++) children[parent[i]]++;
+    int[] queue=new int[size];int read=0,write=0,count=0;
+    for(int i=1;i<size;i++) if(children[i]==0) queue[write++]=i;
+    while(read<write) {
+      int i=queue[read++];postorder[count++]=i;
+      int p=parent[i];children[p]--;
+      if(p>0 && children[p]==0) queue[write++]=p;
+    }
+    if(count!=size-1) throw new IllegalStateException("Cycle in exact transport equations");
+    scaleMg=CarbonHourIntegrity.sourceScale(pb);
+    toleranceMg=Math.max(1e-9,4.0*Math.ulp((float)scaleMg));
+    sourceToleranceMg=CarbonHourIntegrity.sourceTolerance(pb);
+    for(int i=1;i<size;i++) marginMg+=CarbonHourIntegrity.numericalMargin(organs[i]);
+  }
+  double[] point() {
+    double[] values=new double[size];values[0]=plant.cpt;
+    for(int i=1;i<size;i++) values[i]=organs[i].cpt;
+    return values;
+  }
+  boolean install(double[] values) {
+    // Zero-resistance terminals share one degree of freedom. Preserve exact
+    // equality instead of subtracting independently rounded Newton increments.
+    for(int k=postorder.length-1;k>=0;k--) {
+      int i=postorder[k];if(colocated[i]) values[i]=values[parent[i]];
+    }
+    for(int i=0;i<size;i++) if(!isValidPhi(values[i])) return false;
+    plant.cpb=plant.cpt=values[0];
+    plant.sugarConcentration_phloem=sugarFromCp(values[0]);
+    for(int i=1;i<size;i++) {organs[i].cpt=values[i];organs[i].cpb=values[parent[i]];}
+    return true;
+  }
+  /** Bounded retry seed: balance actual exchange at a common positive Phi.
+   * This moves trial coordinates only. It is deliberately not accepted as a
+   * spatial solution; native segment/coverage/source checks still apply.
+   */
+  double[] sourceBalancedSeed(double[] original,CarbonTransportSolveContext ctx) {
+    double low=effectiveCtPhiFloor(),high=Math.max(1e-8,original[0]);
+    for(int i=0;i<size;i++) high=Math.max(high,original[i]);
+    double[] trial=new double[size],best=null;double bestResidual=Double.POSITIVE_INFINITY;
+    int evaluations=0;
+    java.util.Arrays.fill(trial,low);evaluate(trial,ctx);evaluations++;
+    double lowResidual=branchMg[0];
+    java.util.Arrays.fill(trial,high);evaluate(trial,ctx);evaluations++;
+    double highResidual=branchMg[0];
+    for(int k=0;k<24 && (!isFiniteCarbonValue(highResidual) || highResidual<0.0) && high<1.0;k++) {
+      high=Math.min(1.0,high*4.0);java.util.Arrays.fill(trial,high);
+      evaluate(trial,ctx);highResidual=branchMg[0];evaluations++;
+    }
+    if(isFiniteCarbonValue(highResidual) && highResidual>=0.0
+        && (!isFiniteCarbonValue(lowResidual) || lowResidual<=0.0)) {
+      best=(double[])trial.clone();bestResidual=Math.abs(highResidual);
+      for(int k=0;k<80;k++) {
+        double midpoint=Math.exp(0.5*(Math.log(low)+Math.log(high)));
+        java.util.Arrays.fill(trial,midpoint);evaluate(trial,ctx);evaluations++;
+        double residual=branchMg[0];
+        // Native fruit pressure/pool constraints can exclude the lower domain.
+        // An infeasible probe is not a flux sign or an accepted carbon source.
+        if(!isFiniteCarbonValue(residual)) {low=midpoint;continue;}
+        if(Math.abs(residual)<bestResidual) {bestResidual=Math.abs(residual);best=(double[])trial.clone();}
+        boolean bracketStalled=midpoint==low || midpoint==high;
+        if(residual>0.0) high=midpoint;else low=midpoint;
+        if(bestResidual<=0.1*toleranceMg || bracketStalled) break;
+      }
+    }
+    if(outputCarbonTransportDiagnostics) println("[CTRETRYSEED] step="+step+" plant="+plant.plantNumber
+        +" evaluations="+evaluations+" found="+(best!=null)+" aggregateResidualMg="+bestResidual);
+    double[] result=best==null ? original : best;evaluate(result,ctx);return result;
+  }
+  /** Tree-eliminated Newton correction in carbon concentration c=sqrt(2 Phi).
+   * Native Phi slopes are multiplied by c, eliminating their square-root
+   * singularity at starvation. Resistances are held at this candidate (the
+   * same quasi-Newton policy as native folding); exact evaluation gates steps.
+   * Arrays contain g C/h and concentration increments. Complexity is O(N).
+   */
+  double[] concentrationProposal(double[] values) {
+    double[] c=new double[size],a=new double[size],b=new double[size];
+    double[] resistance=new double[size],equation=new double[size],denominator=new double[size];
+    for(int i=0;i<size;i++) c[i]=Math.sqrt(2.0*values[i]);
+    for(int i=1;i<size;i++) {
+      GrowingOrgan organ=organs[i];
+      b[i]=organ.sink_source_b*c[i];
+      resistance[i]=(organ instanceof Leaf || organ instanceof FruitService) ? 0.0 : organ.r;
+      double pull=resistance[i]==0.0 ? 0.0 : organ.xp;
+      equation[i]=values[parent[i]]-values[i]-pull-resistance[i]*mgTogram*branchMg[i];
+    }
+    for(int k=0;k<postorder.length;k++) {
+      int i=postorder[k],p=parent[i];
+      double d=c[i]+resistance[i]*b[i]; denominator[i]=d;
+      if(!isFiniteCarbonValue(d) || d==0.0) return null;
+      a[p]+=(c[i]*a[i]+b[i]*equation[i])/d;
+      b[p]+=b[i]*c[p]/d;
+    }
+    if(!isFiniteCarbonValue(b[0]) || b[0]==0.0) return null;
+    double[] delta=new double[size],raw=new double[size];
+    delta[0]=(-mgTogram*branchMg[0]-a[0])/b[0];raw[0]=c[0]+delta[0];
+    for(int k=postorder.length-1;k>=0;k--) {
+      int i=postorder[k],p=parent[i];
+      delta[i]=(c[p]*delta[p]+equation[i]-resistance[i]*a[i])/denominator[i];
+      raw[i]=c[i]+delta[i];
+      if(!isFiniteCarbonValue(raw[i])) return null;
+    }
+    return raw;
+  }
+  double evaluate(double[] values,CarbonTransportSolveContext ctx) {
+    try {
+      double merit=evaluateCandidate(values,ctx);
+      if(!isFiniteCarbonValue(merit)) java.util.Arrays.fill(branchMg,Double.NaN);
+      return merit;
+    } catch(JFruit2CarbonAudit.NativeFruitDomainException infeasible) {
+      ctx.converged=false;ctx.actualBalancePassed=false;
+      ctx.rejectionReason="native_fruit_domain";
+      java.util.Arrays.fill(branchMg,Double.NaN);
+      ctx.exactRemainderMg=ctx.exactLocalResidualMg=Double.NaN;
+      return ctx.nonlinearMerit=Double.POSITIVE_INFINITY;
+    }
+  }
+  double evaluateCandidate(double[] values,CarbonTransportSolveContext ctx) {
+    ctx.converged=false;ctx.actualBalancePassed=false;
+    if(!install(values)) {ctx.rejectionReason="invalid_potential";return ctx.nonlinearMerit=Double.POSITIVE_INFINITY;}
+    ctx.exactLoadingMg=ctx.exactUnloadingMg=ctx.exactLeakageMg=ctx.exactRelayMg=0.0;
+    ctx.apexRelayResidualMg=0.0;java.util.Arrays.fill(branchMg,0.0);
+    // Annual leaf-allometry reads the current candidate's leaf construction.
+    // Populate every leaf first, so organ order or the previous trial cannot
+    // change an internode's actual exchange at this point.
+    for(int i=1;i<size;i++) if(organs[i] instanceof Leaf)
+      organs[i].actualCarbonExchange(sugarFromCp(values[i]));
+    for(int i=1;i<size;i++) {
+      // Verify Taylor identity at this candidate, not against the previous
+      // iteration's tangent. A stale tangent error is not a physical residual
+      // and can forbid recovery from very small Phi even in other coordinates.
+      lineariseOrgan(organs[i]);
+      ActualCarbonExchange exchange=organs[i].actualCarbonExchange(sugarFromCp(values[i]));
+      if(!isFiniteCarbonValue(exchange.netSink)) {ctx.rejectionReason="nonfinite_exchange";return ctx.nonlinearMerit=Double.POSITIVE_INFINITY;}
+      ctx.exactLoadingMg+=exchange.loading;ctx.exactUnloadingMg+=exchange.unloading;
+      ctx.exactLeakageMg+=exchange.leakage;ctx.exactRelayMg+=exchange.relay;
+      branchMg[i]=exchange.netSink+CarbonHourIntegrity.numericalMargin(organs[i]);
+      double taylor=(organs[i].sink_source_a+organs[i].sink_source_b*values[i])/mgTogram;
+      ctx.apexRelayResidualMg+=Math.abs(taylor-branchMg[i]);
+      organs[i].j=mgTogram*branchMg[i];
+    }
+    updateResistenceCached(topology);plant.updateCTRs(Math.sqrt(2.0*values[0]));
+    for(int k=0;k<postorder.length;k++) {int i=postorder[k];branchMg[parent[i]]+=branchMg[i];}
+    double local=Math.abs(branchMg[0]);
+    for(int i=1;i<size;i++) {
+      GrowingOrgan organ=organs[i];
+      // Leaf/fruit attachment is co-located; flowers retain their native segment.
+      double resistance=(organ instanceof Leaf || organ instanceof FruitService) ? 0.0 : organ.r;
+      double pull=resistance==0.0 ? 0.0 : organ.xp;
+      if(!isFiniteCarbonValue(resistance) || resistance<0.0 || !isFiniteCarbonValue(pull)) {
+        ctx.rejectionReason="invalid_segment";return ctx.nonlinearMerit=Double.POSITIVE_INFINITY;
+      }
+      double drop=values[parent[i]]-values[i]-pull;
+      double residual;
+      if(resistance==0.0) {
+        double phiScale=Math.max(effectiveCtPhiFloor(),Math.max(values[parent[i]],values[i]));
+        residual=Math.abs(drop)/phiScale*toleranceMg/1e-10;
+      } else residual=Math.abs(drop/(resistance*mgTogram)-branchMg[i]);
+      organ.err=residual*mgTogram;
+      local=Math.max(local,residual);
+    }
+    ctx.exactScaleMg=scaleMg;ctx.exactMarginMg=marginMg;
+    ctx.exactRemainderMg=ctx.exactLoadingMg-ctx.exactUnloadingMg-ctx.exactLeakageMg;
+    ctx.exactRemainderToleranceMg=sourceToleranceMg;
+    ctx.exactLocalResidualMg=local;ctx.exactLocalToleranceMg=toleranceMg;
+    ctx.plantBaseResidual=Math.abs(branchMg[0])*mgTogram;
+    ctx.plantBaseScale=Math.max(1e-12,scaleMg*mgTogram);
+    ctx.plantBaseRelativeResidual=ctx.plantBaseResidual/ctx.plantBaseScale;
+    ctx.plantBaseNormalizedError=Math.abs(branchMg[0])/toleranceMg;
+    ctx.acceptedPlantBasePhi=values[0];
+    double budgetError=Math.max(0.0,Math.max(-ctx.exactRemainderMg,ctx.exactRemainderMg-sourceToleranceMg));
+    double merit=Math.max(local/toleranceMg,ctx.apexRelayResidualMg/toleranceMg);
+    merit=Math.max(merit,budgetError/toleranceMg);
+    boolean affordable=ctx.exactRemainderMg>=0.0 && ctx.exactRemainderMg<=sourceToleranceMg;
+    ctx.actualBalancePassed=affordable && local<=toleranceMg && ctx.apexRelayResidualMg<=toleranceMg;
+    boolean covered=ctx.foldCoverageComplete && ctx.unfoldCoverageComplete
+      && !ctx.invalidUnfoldTrial && (!ctx.simpleRootActive ||
+        (ctx.simpleRootTopologyValid && ctx.simpleRootFoldValid && ctx.simpleRootUnfoldValid));
+    ctx.converged=ctx.actualBalancePassed && covered;
+    ctx.nonlinearMerit=merit;
+    ctx.rejectionReason=ctx.converged ? "accepted" : (!covered ? "topology_coverage" :
+      (!affordable ? "actual_source_budget" : "exact_network_residual"));
+    return merit;
+  }
+}
+
+/** A single fraction-to-boundary coefficient for the entire Newton direction. */
+static double coupledFeasibleAlpha(double[] current,double[] raw) {
+  double alpha=1.0;
+  for(int i=0;i<current.length;i++) {
+    if(!isValidPhi(current[i]) || !isFiniteCarbonValue(raw[i])) return 0.0;
+    double direction=raw[i]-current[i];
+    if(direction<0.0) alpha=Math.min(alpha,0.99*(current[i]-effectiveCtPhiFloor())/(-direction));
+  }
+  return Math.max(0.0,Math.min(1.0,alpha));
+}
+
 /** Run exactly one nonlinear attempt with the supplied iteration limit. */
 static void runCarbonTransportAttempt(PlantBase pb,
         CarbonTransportSolveContext ctx, int iterationLimit,
         CarbonTransportTopology topology) {
-  ctx.finalIterationLimit = iterationLimit;
-  while (!ctx.converged && ctx.iterationCount < iterationLimit) {
-    ctx.iterationCount++;
-    long iterationStart = System.currentTimeMillis();
-    boolean printPerformance = step <= 2 || debug_CT;
-    resetCarbonTransportPassState(ctx);
-    long phaseStart = System.currentTimeMillis();
-    linearise(pb, ctx, topology);
-    long lineariseMillis = System.currentTimeMillis() - phaseStart;
-    phaseStart = System.currentTimeMillis();
-    updateBranchFluxCached(pb, ctx, topology);
-    long foldMillis = System.currentTimeMillis() - phaseStart;
-    phaseStart = System.currentTimeMillis();
-    updateCarbonPotentialCached(pb, ctx, topology);
-    long unfoldMillis = System.currentTimeMillis() - phaseStart;
-    phaseStart = System.currentTimeMillis();
-    updateFlowCached(pb, ctx, topology);
-    long flowMillis = System.currentTimeMillis() - phaseStart;
-    captureFailedCarbonTransportTrial(pb, ctx, topology);
-    phaseStart = System.currentTimeMillis();
-    updateResistenceCached(topology);
-    long resistanceMillis = System.currentTimeMillis() - phaseStart;
-    long iterationMillis = System.currentTimeMillis() - iterationStart;
-    if (printPerformance) {
-      println("[CTPERF] iter=" + ctx.iterationCount
-          + " linearise ms=" + lineariseMillis);
-      println("[CTPERF] iter=" + ctx.iterationCount
-          + " fold ms=" + foldMillis);
-      println("[CTPERF] iter=" + ctx.iterationCount
-          + " unfold ms=" + unfoldMillis);
-      println("[CTPERF] iter=" + ctx.iterationCount
-          + " flow ms=" + flowMillis);
-      println("[CTPERF] iter=" + ctx.iterationCount
-          + " resistance ms=" + resistanceMillis);
-      println("[CTPERF] iter=" + ctx.iterationCount
-          + " total ms=" + iterationMillis);
-    }
-    if (ctx.iterationCount == 1 && !ctx.retryUsed) {
-      touchRunProgress("carbon_iteration_1_complete");
-    }
-    heartbeatRunProgress();
-    if (debug && printFlag) {
-      println("error_count " + ctx.iterationCount
-          + " Serror " + ctx.convergenceError);
-      double sumFlux = sum((* attemptFlux:GrowingOrgan, (
-        attemptFlux.plantNumber == pb.plantNumber
-      ) *)[j]);
-      double sumAbsFlux = sum(Math.abs((* attemptAbsFlux:GrowingOrgan, (
-        attemptAbsFlux.plantNumber == pb.plantNumber
-      ) *)[j]));
-      println("sumFlux " + sumFlux);
-      println("RelativeError "
-          + ((sumAbsFlux > 0.0) ? sumFlux / sumAbsFlux : 0.0));
-    }
-    double completedMerit = ctx.nonlinearMerit;
-    if (!ctx.converged && ctx.iterationCount < iterationLimit) {
-      ctx.dampingFactor = adaptCtDampingFactor(
-          ctx.dampingFactor, ctx.previousNonlinearMerit, completedMerit);
-    }
-    ctx.previousNonlinearMerit = completedMerit;
+  ctx.finalIterationLimit=iterationLimit;
+  if(ctx.network==null) ctx.network=new CarbonTransportNetwork(pb,topology);
+  CarbonTransportNetwork network=ctx.network;
+  double[] current=network.point();
+  boolean useConcentration = ctx.retryUsed;
+  if (ctx.recoveryUsed) {
+    // Continue the last finite current-hour point. After concentration stagnation,
+    // try the native potential direction from this point, with its usual line search.
+    useConcentration = !"line_search_stagnation".equals(ctx.rejectionReason);
+    println("[ct-recovery] step="+step+" plant="+pb.plantNumber+" reason="+ctx.rejectionReason
+        +" merit="+ctx.nonlinearMerit+" coordinates="+(useConcentration ? "concentration" : "potential")
+        +" limit="+iterationLimit);
+  } else if (ctx.retryUsed) {
+    current=network.sourceBalancedSeed(current,ctx);
   }
-  ctx.maxIterationReached = !ctx.converged
-      && ctx.iterationCount >= iterationLimit;
+  ctx.converged=false;
+  while(!ctx.converged && ctx.iterationCount<iterationLimit) {
+    ctx.iterationCount++;ctx.totalIterationCount++;
+    resetCarbonTransportPassState(ctx);
+    double previousMerit=network.evaluate(current,ctx);
+    if(!isFiniteCarbonValue(previousMerit)) break;
+    linearise(pb,ctx,topology);
+    updateBranchFluxCached(pb,ctx,topology);
+    ctx.rawProposalOnly=true;ctx.dampingFactor=1.0;
+    updateCarbonPotentialCached(pb,ctx,topology);
+    ctx.rawProposalOnly=false;
+    double[] raw=network.point();
+    double alpha=coupledFeasibleAlpha(current,raw);
+    // The bounded retry changes numerical coordinates, not exchange laws.
+    // Concentration removes the Phi derivative singularity and avoids the
+    // tiny-node bottleneck of a globally scaled logarithmic tangent.
+    double[] concentration=null,currentConcentration=null;
+    if(useConcentration) {
+      network.evaluate(current,ctx);
+      concentration=network.concentrationProposal(current);
+      currentConcentration=new double[current.length];
+      double floor=Math.sqrt(2.0*effectiveCtPhiFloor());
+      alpha=concentration==null ? 0.0 : 1.0;
+      for(int i=0;i<current.length;i++) {
+        currentConcentration[i]=Math.sqrt(2.0*current[i]);
+        if(concentration==null) continue;
+        double direction=concentration[i]-currentConcentration[i];
+        if(direction<0.0) alpha=Math.min(alpha,0.99*(currentConcentration[i]-floor)/(-direction));
+      }
+      if(concentration!=null) ctx.rawPlantBasePhi=0.5*concentration[0]*Math.abs(concentration[0]);
+    }
+    boolean improved=false;
+    for(int line=0;line<40 && alpha>0.0;line++) {
+      double[] candidate=new double[current.length];
+      boolean moved=false;
+      for(int i=0;i<current.length;i++) {
+        if(useConcentration) {
+          double candidateC=currentConcentration[i]+alpha*(concentration[i]-currentConcentration[i]);
+          candidate[i]=0.5*candidateC*candidateC;
+        } else candidate[i]=current[i]+alpha*(raw[i]-current[i]);
+        if(candidate[i]!=current[i]) moved=true;
+      }
+      if(!moved) break;
+      double merit=network.evaluate(candidate,ctx);
+      ctx.backtrackCount++;
+      if(ctx.converged || (isFiniteCarbonValue(merit)
+          && merit<previousMerit*(1.0-1e-4*alpha))) {
+        current=candidate;improved=true;break;
+      }
+      alpha*=0.5;
+    }
+    ctx.dampingFactor=alpha;
+    network.evaluate(current,ctx);
+    // Existing class/closure diagnostics describe this accepted trial point.
+    updateFlowCached(pb,ctx,topology);
+    network.evaluate(current,ctx);
+    printCompactCtIterationDiagnostics(pb,ctx,topology);
+    captureFailedCarbonTransportTrial(pb,ctx,topology);
+    heartbeatRunProgress();
+    if(ctx.iterationCount==1 && !ctx.retryUsed) touchRunProgress("carbon_iteration_1_complete");
+    if(!improved && !ctx.converged) {ctx.rejectionReason="line_search_stagnation";break;}
+  }
+  ctx.maxIterationReached=!ctx.converged && ctx.iterationCount>=iterationLimit;
+  printCompactCtAttemptDiagnostics(pb,ctx,topology);
+}
+
+
+/** Rebuild reporting coefficients at the accepted point without moving Phi. */
+static void refreshAcceptedCarbonTransportReports(PlantBase pb,CarbonTransportSolveContext ctx,
+        CarbonTransportTopology topology) {
+  if(!ctx.converged || ctx.network==null) return;
+  double[] accepted=ctx.network.point();
+  linearise(pb,ctx,topology);
+  updateBranchFluxCached(pb,ctx,topology);
+  pb.j=mgTogram*ctx.network.branchMg[0];
+  updateFlowCached(pb,ctx,topology);
+  ctx.network.evaluate(accepted,ctx);
 }
 
 /** Commit a converged hour, or restore without promoting bootstrap state. */
@@ -3936,26 +4602,35 @@ static boolean finalizeCarbonTransportState(PlantBase pb,
         CarbonTransportSolveContext ctx) {
   if (ctx.converged) {
     updateCarbonStatus(pb);
-    ctx.carbonStatusUpdateCount++;
-    ctx.retryConverged = ctx.retryUsed;
-    setAcceptedHourlyCarbonTransportState(pb, true);
-    return true;
+    if(ctx.network!=null) {
+      // Counterflow is evaluated from accepted physical subtree flow, not a
+      // stale folded tangent. Potentials and stocks are unchanged here.
+      pb.j=mgTogram*ctx.network.branchMg[0];
+      for(int i=1;i<ctx.network.size;i++) {
+        GrowingOrgan organ=ctx.network.organs[i];
+        double flow=mgTogram*ctx.network.branchMg[i];
+        organ.Mcf=MolalVolumeSucrose*flow-flow/Math.sqrt(2.0*organ.cpt);
+      }
+    }
+    if (CarbonHourIntegrity.sourceAffordable(pb)) {
+      CarbonHourIntegrity.acceptSettlement(pb);
+      PassivePhytomerCarbon.acceptFunding(pb,0.0,true);
+      ctx.carbonStatusUpdateCount++;
+      ctx.retryConverged=ctx.retryUsed && !ctx.recoveryUsed;
+      setAcceptedHourlyCarbonTransportState(pb,true);
+      ctx.rejectionReason="accepted";
+      return true;
+    }
+    ctx.rejectionReason="final_actual_source_budget";
+    ctx.converged=false;
   }
-  boolean bootstrapFallback =
-      !hasAcceptedHourlyCarbonTransportState(pb);
+  PassivePhytomerCarbon.rejectFunding(pb);
   restoreCarbonTransportState(pb, snapshot);
   ctx.solverFallbackUsed = true;
   ctx.retryConverged = false;
-  ctx.bootstrapFallbackUsed = bootstrapFallback;
-  if (bootstrapFallback) {
-    updateCarbonStatus(pb);
-    ctx.carbonStatusUpdateCount++;
-    // Initialization is usable provisionally, but it is not a converged hour.
-    setAcceptedHourlyCarbonTransportState(pb, false);
-  } else {
-    /* Restored allocation fields belong to the preceding accepted hour. */
-    snapshot.resetMatureLeafAllocationAfterFallback();
-  }
+  ctx.bootstrapFallbackUsed = !hasAcceptedHourlyCarbonTransportState(pb);
+  // Restored transport is diagnostic state. The unresolved hour must stop.
+  snapshot.resetMatureLeafAllocationAfterFallback();
   return false;
 }
 
@@ -4037,6 +4712,22 @@ static void writeCtMassBalanceDiagnostics(
   row.ctConverged = ctx.converged;
   row.ctMaxIterationReached = ctx.maxIterationReached;
   row.ctNonlinearMerit = ctx.nonlinearMerit;
+  row.ctExactLoadingMg = ctx.exactLoadingMg;
+  row.ctExactUnloadingMg = ctx.exactUnloadingMg;
+  row.ctExactLeakageMg = ctx.exactLeakageMg;
+  row.ctExactRelayMg = ctx.exactRelayMg;
+  row.ctExactRemainderMg = ctx.exactRemainderMg;
+  row.ctExactRemainderToleranceMg = ctx.exactRemainderToleranceMg;
+  row.ctExactLocalResidualMg = ctx.exactLocalResidualMg;
+  row.ctExactLocalToleranceMg = ctx.exactLocalToleranceMg;
+  row.ctExactScaleMg = ctx.exactScaleMg;
+  row.ctExactMarginMg = ctx.exactMarginMg;
+  row.ctActualBalancePassed = ctx.actualBalancePassed;
+  row.ctCurrentHourAccepted = ctx.converged;
+  row.ctRejectionReason = ctx.rejectionReason;
+  row.ctAttemptCount = ctx.recoveryUsed ? 3 : (ctx.retryUsed ? 2 : 1);
+  row.ctNonlinearIterationCount = ctx.totalIterationCount;
+  row.ctBacktrackCount = ctx.backtrackCount;
   row.ctRetryUsed = ctx.retryUsed;
   row.ctRetryConverged = ctx.retryConverged;
   row.ctSolverFallbackUsed = ctx.solverFallbackUsed;
@@ -4085,6 +4776,7 @@ static void writeCtMassBalanceDiagnostics(
   row.sumFruitExactUnloading = ctx.sumFruitExactUnloading;
   row.sumFruitExactActive = ctx.sumFruitExactActive;
   row.sumFruitExactMassFlow = ctx.sumFruitExactMassFlow;
+  row.sumFruitExactPassive = ctx.sumFruitExactPassive;
   row.sumFruitStoredUnloading = ctx.sumFruitStoredUnloading;
   row.fruitLinearizationResidual = ctx.fruitLinearizationResidual;
   row.fruitLinearizationRelativeResidual =
@@ -4120,45 +4812,18 @@ static void writeCtMassBalanceDiagnostics(
   DiagnosticTableCoordinator.writeCarbonTransportMassBalance(row);
 }
 
-/**
- * Execute one full carbon-transport solve for the current time step.
- *
- * <p><b>Sequence</b>
- * <ol>
- *   <li>{@link #linearise(PlantBase, CarbonTransportSolveContext)} — per-organ (a,b)</li>
- *   <li>{@link #updateBranchFlux(PlantBase, CarbonTransportSolveContext)} — fold to branch (a,b)</li>
- *   <li>{@link #updateCarbonPotential(PlantBase, CarbonTransportSolveContext)} — unfold cp across the plant graph</li>
- *   <li>{@link #updateFlow(PlantBase, CarbonTransportSolveContext)} — update j and residuals</li>
- *   <li>{@link #updateResistence(PlantBase)} — refresh transport coefficients</li>
- *   <li>Repeat steps 1–5 until mixed flux-change and PlantBase boundary
- *       criteria pass, or exactly {@code CT_MAX_ITERATIONS} passes are used.</li>
- *   <li>{@link #updateCarbonStatus(PlantBase)} — final per-organ status & Mcf.</li>
- * </ol></p>
- *
- * <p><b>Convergence control</b>
- * <ul>
- *   <li>The flux criterion combines absolute and graph-scale relative error.</li>
- *   <li>The PlantBase boundary residual must also pass its mixed criterion, so
- *       small damping cannot create false convergence.</li>
- *   <li>Whole-plant closure and fold/unfold coverage remain diagnostic-only in
- *       this isolation patch. Invalid simple-root topology or incomplete
- *       simple-root fold/unfold coverage still invalidates the solve.</li>
- *   <li>Fruit solved-current versus pure exact-unloading residuals are emitted
- *       separately for diagnosis and are not an additional convergence gate.</li>
- *   <li>Adaptive damping is based on the previous complete nonlinear pass.</li>
-	 *   <li>The normal solve starts with the configured initial damping. A failed
-	 *       30-pass solve is retried once with alpha 0.1 and a 60-pass limit. A
-	 *       complete finite normal trial warm-starts that retry; invalid trials first
-	 *       roll back to the pre-attempt state.</li>
- *   <li>If the first retry also fails, the initialized state is restored and
- *       used once as a non-converged bootstrap without marking it accepted.</li>
- *   <li>After one converged hourly state exists, a failed retry restores that
- *       accepted pre-hour state without committing the failed iterate.</li>
-	 * </ul></p>
- *
- * <p><b>Scope</b> — Only organs matching the supplied plant identity are read or updated.</p>
- *
- * @since 2025-08
+/** Execute one current-hour solve using prepared actual organ exchange.
+ * Native cached fold/unfold supplies a signed Newton proposal. One global
+ * fraction-to-boundary/backtracking step is applied to the whole network;
+ * a failed normal attempt gets one bounded concentration-coordinate retry. A stalled
+ * boundary retry restarts from the pre-attempt state, not the boundary point.
+ * Acceptance requires complete ownership/coverage, exact local segment and
+ * PlantBase equations, actual/Taylor agreement, and a nonnegative actual
+ * source remainder within the fixed per-hour float-resolution budget.
+ * Only an accepted solution credits the general remainder and apex relay.
+ * Unresolved attempts restore diagnostic transport state and throw; there is
+ * no initialized/prior-hour-rate bootstrap for downstream physiology. The
+ * enclosing CarbonHourIntegrity boundary marks that in-memory run unusable.
  */
 
 static void updateC_Transport(PlantBase pb)
@@ -4166,6 +4831,12 @@ static void updateC_Transport(PlantBase pb)
 		if (pb == null) {
 			throw new IllegalArgumentException("Carbon transport requires a PlantBase instance.");
 		}
+        CarbonHourIntegrity.requireUsable();
+        // The general settlement owns accepted rates even when apex is disabled.
+        // Re-entry cannot prepare or replace a successfully committed hour.
+        if (CarbonHourIntegrity.state(pb).settledStep==step) return;
+		PassivePhytomerCarbon.prepare(pb);
+        if (passivePhytomerBirth && PassivePhytomerCarbon.ledger(pb).allocationStep==step) return;
 		long solveStart = System.currentTimeMillis();
 		boolean printPerformance = step <= 2 || debug_CT;
 		touchRunProgress("carbon_start", "started");
@@ -4208,8 +4879,15 @@ static void updateC_Transport(PlantBase pb)
 		if (!hadAcceptedHourlyState) {
 			prepareInitialCarbonTransportSnapshotState(pb);
 		}
+        initializeNewTransportNodes(pb,topology);
+        for (Object value : topology.growingOrgans) {
+          GrowingOrgan preparedOrgan = (GrowingOrgan)value;
+          preparedOrgan.prepareActualCarbonExchange(sugarFromCp(preparedOrgan.cpt));
+        }
+        CarbonHourIntegrity.prepare(pb);
 		CarbonTransportStateSnapshot acceptedState =
 			snapshotCarbonTransportState(pb, topology);
+        // Initialization moves trial potentials only; the native global solve owns acceptance.
 		CarbonTransportSolveContext ctx = new CarbonTransportSolveContext();
 		ctx.dampingFactor = CT_DAMPING_INITIAL;
 		ctx.finalIterationLimit = CT_MAX_ITERATIONS;
@@ -4227,22 +4905,28 @@ static void updateC_Transport(PlantBase pb)
 			ctx = retryContext;
 		}
 
+        refreshAcceptedCarbonTransportReports(pb,ctx,topology);
+        if (shouldContinueCarbonTransport(ctx)) {
+          ctx.recoveryUsed=true;
+          ctx.iterationCount=0;
+          runCarbonTransportAttempt(pb, ctx, CT_RECOVERY_MAX_ITERATIONS, topology);
+          refreshAcceptedCarbonTransportReports(pb,ctx,topology);
+        }
 		updateFinalFruitCarbonDiagnostics(ctx, topology);
 		boolean accepted = finalizeCarbonTransportState(
 			pb, acceptedState, ctx);
-		if (!accepted) {
-			if (!hadAcceptedHourlyState) {
-				println("WARN(CT): first solve failed; using initialized transport state for bootstrap");
-			} else {
-				println("WARN(CT): normal solve and single retry failed for plant "
-					+ pb.plantNumber + "; restored accepted pre-hour transport state");
-			}
-		}
+        if (ctx.recoveryUsed) println("[ct-recovery-result] step="+step+" plant="+pb.plantNumber
+            +" accepted="+accepted+" iterations="+ctx.iterationCount+" reason="+ctx.rejectionReason
+            +" merit="+ctx.nonlinearMerit+" relayResidualMg="+ctx.apexRelayResidualMg);
+        if (!accepted) println("[ct-hour-failure] step="+step+" plant="+pb.plantNumber
+            +" reason="+ctx.rejectionReason+" merit="+ctx.nonlinearMerit);
 		if(outputCarbonTransportDiagnostics) {
 			writeCtMassBalanceDiagnostics(pb, ctx);
 		}
 		touchRunProgress("carbon_solve_complete",
-			accepted ? "accepted" : "fallback");
+			accepted ? "accepted" : "failed");
+        if (!accepted) throw new IllegalStateException("Unresolved current-hour carbon transport: "
+            +ctx.rejectionReason+" plant="+pb.plantNumber+" step="+step);
 		if (printPerformance) {
 			println("[CTPERF] coverage folded="
 				+ ctx.foldedGrowingOrganCount + "/"

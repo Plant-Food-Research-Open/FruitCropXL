@@ -19,6 +19,8 @@ import static extraTools.*;
 import static archReader.*;
 import static budApple.*;
 import static budPlanner.*;
+import static virtualFruit.*;
+import static initialConditions.*;
 
 /**
  * FruitPlanner covers two related processes:
@@ -89,6 +91,21 @@ import static budPlanner.*;
  *   to gridBased. Use gridBased when explicit rectangular spatial targets are
  *   required, and use uprightRegions when the management objective is balanced
  *   bottom/middle/top crop load on each upright.
+ *
+ * Opt-in site placement plan (fruitPlanner.placementPlanMode = "sitePlan", Apple/VirtualFruit):
+ *   one plan per tree (PlantBase) and event drives both dry runs and graph edits.
+ *   Startup is fill-only (imported fruit retained; startupFruitPlacement selects whether it
+ *   runs inside addLeaves(), independently, or not at all). At twinning the flower/fruit
+ *   population is chosen before any addition; flower-stage events add no fruit. With
+ *   spatialReconciliation_T<n>, grid/upright removals and additions are planned together,
+ *   so [3,1] -> [2,2] keeps the total (removals never exceed what can be re-placed plus the
+ *   excess over the effective total). Without it a fruit-stage plan only thins down to and
+ *   fills up to the effective total, and the remaining spatial imbalance is reported. The
+ *   fruit-stage plan owns all fruit thinning for the event; flower thinning stays legacy
+ *   (plantNumber 1). Only reportable PlantBase trees are planned. Counting, placing and
+ *   verifying all use the owner Internode position. Whole-tree add sequences nest across
+ *   crop loads; regional ones nest per region. Prune entry and grapevine paths remain legacy.
+ *   See section "SITE PLACEMENT PLAN" below; report lines are tagged [fruit-placement].
  *
  * Twinning (T1/T2) → only numeric thinning, no stats in output, no mass‑balance guarantees.
  * Pruning (T2) → real physical removal, 
@@ -399,6 +416,11 @@ public static void runFromProjectParams_Prune(boolean dryRun) {
    *   2 = T2
    */
   static FruitPruneStats runTwinningStage(Cfg cfg, boolean dryRun, int stageId, boolean enableAdd) {
+    // Opt-in site placement plan (Apple/VirtualFruit twinning only; prune step 2 stays legacy).
+    if (enableAdd && cfg != null && usesSitePlacementPlan() && !"grapevine".equals(species)
+        && main.FRUIT_CREATOR.usesVirtualFruitService()) {
+      return runTwinningStageSitePlan(cfg, dryRun, stageId);
+    }
     if (cfg != null && cfg.gridMode && useAutoFitTwinningGridBoundsMode()) {
       autoFitGridBoundsToCurrentTree(cfg, "[FruitPlanner/T" + stageId + "]");
     }
@@ -658,6 +680,8 @@ static Cfg loadConfig_T2(boolean forPruning) {
    */
   public static int addInitialAppleFruitsFromTargets(boolean dryRun) {
     if (!main.FRUIT_CREATOR.usesVirtualFruitService()) return 0;
+    // Opt-in: one startup placement plan per tree (fill only, imported fruit retained).
+    if (usesSitePlacementPlan()) return runStartupPlacement(dryRun);
 
     int existingAppleFruits = 0;
     try {
@@ -1203,6 +1227,12 @@ static Cfg loadConfig_T2(boolean forPruning) {
   }
 
   static java.util.List computeUprightRegionFruitSnaps(boolean thinFlowers, int totalTarget, double[] explicitTargets) {
+    return computeUprightRegionFruitSnaps(thinFlowers, totalTarget, explicitTargets, 1);
+  }
+
+  /** Upright-region geometry and targets for one tree (legacy callers use tree 1). */
+  static java.util.List computeUprightRegionFruitSnaps(boolean thinFlowers, int totalTarget, double[] explicitTargets,
+                                                       final int plantNo) {
     int regionCount = 3;
     int uprightOrder = Math.max(1, MgmtUprightOrder);
     double eps = 1.0e-9;
@@ -1214,7 +1244,7 @@ static Cfg loadConfig_T2(boolean forPruning) {
     java.util.Map root2snaps = new java.util.HashMap();
     java.util.List snaps = new java.util.ArrayList();
 
-    for (Internode itn : (* i:Internode, (i.plantNumber == 1) *)) {
+    for (Internode itn : (* i:Internode, (i.plantNumber == plantNo) *)) {
       Internode root = orderRootKeyCompat(itn, uprightOrder);
       if (root == null) continue;
       Double mn = (Double) up2min.get(root);
@@ -1296,7 +1326,7 @@ static Cfg loadConfig_T2(boolean forPruning) {
     }
 
     if (thinFlowers) {
-      for (Flower fl : (* f:Flower, (f.plantNumber == 1) *)) {
+      for (Flower fl : (* f:Flower, (f.plantNumber == plantNo) *)) {
         Internode site = first((* fl (<--)+ i:Internode *));
         if (site == null) continue;
         Internode root = orderRootKeyCompat(site, uprightOrder);
@@ -1310,7 +1340,7 @@ static Cfg loadConfig_T2(boolean forPruning) {
         s.organs.add(fl);
       }
     } else {
-      for (FruitService fr : (* f:FruitService, (f.plantNumber == 1) *)) {
+      for (FruitService fr : (* f:FruitService, (f.plantNumber == plantNo) *)) {
         Internode site = first((* fr (<--)+ i:Internode *));
         if (site == null) continue;
         Internode root = orderRootKeyCompat(site, uprightOrder);
@@ -2185,6 +2215,8 @@ static Cfg loadConfig_T2(boolean forPruning) {
 
   static boolean isUsableFruitTemplateForAdd(FruitService fr) {
     if (fr == null) return false;
+    // A pending fruit only holds its flower state; it is not an initialized fruit template.
+    if (fr.fruitServicePending) return false;
     FruitService.FruitInitState st = null;
     try {
       st = fr.captureInitState();
@@ -2355,12 +2387,18 @@ static Cfg loadConfig_T2(boolean forPruning) {
 
   static void removeFlower(Flower fl) {
     if (fl == null) return;
-    try { [ fl ==>> ; ]; } catch (Throwable t) {}
+    try {
+      fl.unregisterReproductiveInternodeOwner();
+      [ fl ==>> ; ];
+    } catch (Throwable t) {}
   }
 
   static void removeFruit(FruitService fr) {
     if (fr == null) return;
-    try { [ fr ==>> ; ]; } catch (Throwable t) {}
+    try {
+      fr.unregisterReproductiveInternodeOwner();
+      [ fr ==>> ; ];
+    } catch (Throwable t) {}
   }
 
   // --- Safe field reader (reflection) -------------------------------------
@@ -2730,8 +2768,1342 @@ static Cfg loadConfig_T2(boolean forPruning) {
   static double round3(double v) {
     return Math.round(v * 1000.0) / 1000.0;
   }
-  
 
+  // ========================================================================
+  // SITE PLACEMENT PLAN (opt-in: fruitPlanner.placementPlanMode = "sitePlan")
+  // ------------------------------------------------------------------------
+  // One plan per biological tree (PlantBase) and management event. The plan is
+  // built without graph side effects; dry runs log it and graph updates apply
+  // exactly that plan. Counting, placing and verifying use one spatial
+  // reference: the registered owner Internode of each fruit / candidate site.
+  //
+  // Events:
+  //   STARTUP_FILL - fruit only, fill only; imported fruit are retained.
+  //   TWIN_FLOWER  - flowers outnumber fruit before any addition; no direct
+  //                  fruit is added (flowers become fruit through developApple).
+  //   TWIN_FRUIT   - prescribed fruit event; additions allowed when
+  //                  allowFruitAdding; grid/upright removals are planned
+  //                  together with additions only when spatialReconciliation_T<n>.
+  // Not migrated: runFromProjectParams_Prune and grapevine paths stay legacy.
+  // ========================================================================
+  static final int PLACE_EVENT_STARTUP_FILL = 0;
+  static final int PLACE_EVENT_TWIN_FLOWER = 1;
+  static final int PLACE_EVENT_TWIN_FRUIT = 2;
+  static final int SITE_TIER_EVIDENCE = 0;  // old-wood cordon with shoot/spur evidence
+  static final int SITE_TIER_OLD_WOOD = 1;  // old-wood cordon fallback without evidence
+  static final int SITE_TIER_LEGACY = 2;    // legacy order-4 internode (tree has no Cordon)
+  static final String PLACE_TAG = "[fruit-placement]";
+
+  /** Last plans built (one per tree), for reporting and tests. */
+  public static java.util.List lastPlacementPlans = new java.util.ArrayList();
+
+  static final class PlacementSite {
+    Internode node;      // null in pure fixtures
+    int plantNumber;
+    long plantBaseId;
+    int region;          // reference region, -1 = outside the reference
+    int tier;
+    int existing;        // fruit owned by this site before the event
+    int cordonNumber, nodeNumber, rank, order;
+    double z, xRow;
+    long nodeId;
+    int removed;         // planned removals of fruit owned by this site
+    int planned;         // planned additions on this site
+  }
+
+  static final class PlacementOrgan {
+    Object organ;        // FruitService (null in pure fixtures)
+    PlacementSite owner; // null when the owner is not a candidate site
+    int region;          // -1 = outside the reference or owner unresolved
+    double size;
+    long stableId;
+  }
+
+  static final class PlacementAddition {
+    PlacementSite site;
+    int slot;            // occupancy index after this addition (1 = first fruit)
+    int sequence;        // position in the deterministic add sequence
+    int bucket = -1;     // region (or outside bucket) the addition was planned for
+    FruitService template;                 // pre-event template, null = scenario init
+    FruitService.FruitInitState initState; // template state captured at plan time
+    boolean templateUsed;
+    // applied results
+    FruitService fruit;
+    FruitService.FruitInitState appliedState;
+    String openingCheck = "notApplied";
+    double openAgeD = Double.NaN, openDryMass = Double.NaN, openWater = Double.NaN;
+    double openCarbon = Double.NaN, openExpectedCarbon = Double.NaN;
+    boolean ownershipOk;
+  }
+
+  static final class PlacementRequest {
+    String eventLabel = "";
+    int eventType = PLACE_EVENT_STARTUP_FILL;
+    int stageId;
+    int plantNumber;
+    long plantBaseId;
+    String referenceType = "wholeTree"; // "grid" | "uprightRegions" | "wholeTree"
+    int regionCount = 1;
+    int[] regionTargets;  // null = whole-tree (balance only); entry < 0 = unconstrained
+    int requestedCount;   // scalar configuration value
+    int effectiveTarget;  // target the plan works to
+    boolean reconcile;
+    boolean allowAdd;
+    boolean allowRemove;  // fruit-stage events only; startup is fill-only
+    int addCap = Integer.MAX_VALUE;
+    int firstSiteLimit = 1;
+    int secondSiteLimit = 1; // <= firstSiteLimit disables additions on occupied sites
+    boolean onlyIfNone;
+  }
+
+  static final class PlacementPlan {
+    PlacementRequest req;
+    int nowTotal;
+    int outsideReference;
+    int ownerUnresolved;
+    int ownerFromGraph;
+    int[] regionBefore, regionRemoved, regionAdded, regionAfter, regionTargets;
+    java.util.List additions = new java.util.ArrayList(); // PlacementAddition, sequence order
+    java.util.List removals = new java.util.ArrayList();  // PlacementOrgan
+    int addBudget;
+    boolean capHit;
+    int[] sitesByTier = new int[3];
+    int[] addsByTier = new int[3];
+    int deficitRemaining;
+    int surplusRemaining;
+    int finalTotal;
+    boolean infeasibleRelocation; // reconciliation could not place every regional deficit
+    double xOffset;
+    String warning;
+    // applied results
+    boolean applied;
+    int appliedAdds, appliedRemovals;
+    int ownershipFailures, openingFailures, placementMismatches, siteCountMismatches, failedInitRemoved;
+    int templateAdds, scenarioInitAdds;
+    double addedStockMgC, removedStockMgC;
+  }
+
+  public static boolean usesSitePlacementPlan() {
+    try {
+      return "sitePlan".equalsIgnoreCase(placementPlanMode);
+    } catch (Throwable t) {
+      return false; // compatibility: option absent
+    }
+  }
+
+  static String placementEventName(int ev) {
+    if (ev == PLACE_EVENT_TWIN_FLOWER) return "TWIN_FLOWER";
+    if (ev == PLACE_EVENT_TWIN_FRUIT) return "TWIN_FRUIT";
+    return "STARTUP_FILL";
+  }
+
+  static String siteTierName(int tier) {
+    if (tier == SITE_TIER_EVIDENCE) return "evidence";
+    if (tier == SITE_TIER_OLD_WOOD) return "oldWoodFallback";
+    return "legacyOrder4";
+  }
+
+  /** Flower-stage when flowers outnumber fruit before any addition (legacy rule, now evaluated first). */
+  static int resolveTwinningEvent(int nFlowers, int nFruits) {
+    return (nFlowers > nFruits) ? PLACE_EVENT_TWIN_FLOWER : PLACE_EVENT_TWIN_FRUIT;
+  }
+
+  /**
+   * Deterministic site order, independent of targets. Whole-tree add sequences are
+   * therefore nested across crop loads (a lower target takes a prefix of a higher one);
+   * grid/upright sequences are nested within each region, but the split between regions
+   * depends on the region targets whenever the per-tree cap or the total binds.
+   */
+  static int comparePlacementSites(PlacementSite a, PlacementSite b) {
+    if (a.tier != b.tier) return (a.tier < b.tier) ? -1 : 1;
+    if (a.cordonNumber != b.cordonNumber) return (a.cordonNumber < b.cordonNumber) ? -1 : 1;
+    if (a.nodeNumber != b.nodeNumber) return (a.nodeNumber < b.nodeNumber) ? -1 : 1;
+    if (a.rank != b.rank) return (a.rank < b.rank) ? -1 : 1;
+    if (a.order != b.order) return (a.order < b.order) ? -1 : 1;
+    long za = Math.round(a.z * 1.0e6), zb = Math.round(b.z * 1.0e6);
+    if (za != zb) return (za < zb) ? -1 : 1;
+    long xa = Math.round(a.xRow * 1.0e6), xb = Math.round(b.xRow * 1.0e6);
+    if (xa != xb) return (xa < xb) ? -1 : 1;
+    if (a.nodeId != b.nodeId) return (a.nodeId < b.nodeId) ? -1 : 1;
+    return 0;
+  }
+
+  static int sitePlacementOccupancy(PlacementSite s) {
+    return s.existing - s.removed + s.planned;
+  }
+
+  /**
+   * Pure planner: no graph access, no side effects on organs. Sites and organs
+   * describe one tree before the event. Returns the removals and the ordered
+   * additions that, applied together, produce the reported final distribution.
+   */
+  static PlacementPlan planTree(PlacementRequest req, java.util.List sites, java.util.List organs) {
+    PlacementPlan plan = new PlacementPlan();
+    plan.req = req;
+    int nReg = Math.max(1, req.regionCount);
+    boolean regional = (req.regionTargets != null);
+    plan.regionBefore = new int[nReg];
+    plan.regionRemoved = new int[nReg];
+    plan.regionAdded = new int[nReg];
+    plan.regionAfter = new int[nReg];
+    plan.regionTargets = new int[nReg];
+    int r;
+    for (r = 0; r < nReg; r++) {
+      plan.regionTargets[r] = (regional && r < req.regionTargets.length) ? req.regionTargets[r] : -1;
+    }
+
+    // Reset planning state so the same snapshot can be planned more than once.
+    int k;
+    for (k = 0; k < sites.size(); k++) {
+      PlacementSite s = (PlacementSite) sites.get(k);
+      s.removed = 0;
+      s.planned = 0;
+      if (s.tier >= 0 && s.tier < 3) plan.sitesByTier[s.tier]++;
+    }
+
+    // Buckets: regions, plus (whole-tree only) one bucket for organs/sites outside the grid.
+    int nBuckets = regional ? nReg : (nReg + 1);
+    int outsideBucket = regional ? -1 : nReg;
+    java.util.List[] bucketOrgans = new java.util.ArrayList[nBuckets];
+    java.util.List[] bucketSites = new java.util.ArrayList[nBuckets];
+    for (r = 0; r < nBuckets; r++) {
+      bucketOrgans[r] = new java.util.ArrayList();
+      bucketSites[r] = new java.util.ArrayList();
+    }
+    for (k = 0; k < organs.size(); k++) {
+      PlacementOrgan o = (PlacementOrgan) organs.get(k);
+      plan.nowTotal++;
+      if (o.region >= 0 && o.region < nReg) {
+        plan.regionBefore[o.region]++;
+        bucketOrgans[o.region].add(o);
+      } else {
+        plan.outsideReference++;
+        if (outsideBucket >= 0) bucketOrgans[outsideBucket].add(o);
+      }
+    }
+    for (k = 0; k < sites.size(); k++) {
+      PlacementSite s = (PlacementSite) sites.get(k);
+      int b = (s.region >= 0 && s.region < nReg) ? s.region : outsideBucket;
+      if (b < 0) continue;
+      bucketSites[b].add(s);
+    }
+    java.util.Comparator smallestFirst = new java.util.Comparator() {
+      public int compare(Object x, Object y) {
+        PlacementOrgan a = (PlacementOrgan) x;
+        PlacementOrgan b = (PlacementOrgan) y;
+        if (a.size < b.size) return -1;
+        if (a.size > b.size) return 1;
+        if (a.stableId < b.stableId) return -1;
+        if (a.stableId > b.stableId) return 1;
+        return 0;
+      }
+    };
+    java.util.Comparator siteOrder = new java.util.Comparator() {
+      public int compare(Object x, Object y) {
+        return comparePlacementSites((PlacementSite) x, (PlacementSite) y);
+      }
+    };
+    for (r = 0; r < nBuckets; r++) {
+      java.util.Collections.sort(bucketOrgans[r], smallestFirst);
+      java.util.Collections.sort(bucketSites[r], siteOrder);
+    }
+
+    int[] current = new int[nBuckets];
+    int[] deficit = new int[nBuckets];
+    int[] surplus = new int[nBuckets];
+    int totalSurplus = 0;
+    for (r = 0; r < nBuckets; r++) {
+      current[r] = bucketOrgans[r].size();
+      if (regional && plan.regionTargets[r] >= 0) {
+        deficit[r] = Math.max(0, plan.regionTargets[r] - current[r]);
+        surplus[r] = Math.max(0, current[r] - plan.regionTargets[r]);
+      } else if (!regional) {
+        surplus[r] = current[r]; // whole-tree: any fruit may be thinned (densest bucket first)
+      }
+      totalSurplus += surplus[r];
+    }
+
+    // ---- candidate add sequence (budget independent; truncated below)
+    int seqCap = req.allowAdd ? Math.max(0, req.addCap) : 0;
+    if (req.onlyIfNone && plan.nowTotal > 0) seqCap = 0;
+    if (req.effectiveTarget <= 0) seqCap = 0;
+    int[] seqCurrent = new int[nBuckets];
+    int[] seqDeficit = new int[nBuckets];
+    System.arraycopy(current, 0, seqCurrent, 0, nBuckets);
+    System.arraycopy(deficit, 0, seqDeficit, 0, nBuckets);
+    int maxSlot = Math.max(1, req.firstSiteLimit);
+    if (req.secondSiteLimit > maxSlot) maxSlot = req.secondSiteLimit;
+    int added = 0;
+    int slot;
+    for (slot = 1; slot <= maxSlot && added < seqCap; slot++) {
+      int tierMax;
+      for (tierMax = SITE_TIER_EVIDENCE; tierMax <= SITE_TIER_LEGACY && added < seqCap; tierMax++) {
+        int[] cursor = new int[nBuckets];
+        while (added < seqCap) {
+          int bestBucket = -1;
+          PlacementSite bestSite = null;
+          for (r = 0; r < nBuckets; r++) {
+            if (regional && seqDeficit[r] <= 0) continue;
+            PlacementSite cand = null;
+            while (cursor[r] < bucketSites[r].size()) {
+              PlacementSite s = (PlacementSite) bucketSites[r].get(cursor[r]);
+              if (s.tier <= tierMax && sitePlacementOccupancy(s) < slot) {
+                cand = s;
+                break;
+              }
+              cursor[r]++;
+            }
+            if (cand == null) continue;
+            boolean better;
+            if (bestSite == null) better = true;
+            else if (regional) better = seqDeficit[r] > seqDeficit[bestBucket];
+            else if (r == outsideBucket) better = false;           // grid buckets first
+            else if (bestBucket == outsideBucket) better = true;
+            else better = seqCurrent[r] < seqCurrent[bestBucket];
+            if (better) {
+              bestBucket = r;
+              bestSite = cand;
+            }
+          }
+          if (bestSite == null) break;
+          bestSite.planned++;
+          PlacementAddition pa = new PlacementAddition();
+          pa.site = bestSite;
+          pa.slot = sitePlacementOccupancy(bestSite);
+          pa.sequence = added;
+          pa.bucket = bestBucket;
+          plan.additions.add(pa);
+          seqCurrent[bestBucket]++;
+          if (regional) seqDeficit[bestBucket]--;
+          added++;
+        }
+      }
+    }
+
+    // ---- removals and additions that respect the effective total
+    int feasibleAdds = plan.additions.size();
+    int over = (req.effectiveTarget > 0) ? Math.max(0, plan.nowTotal - req.effectiveTarget) : 0;
+    int removeN;
+    int addN;
+    if (!req.allowRemove) {
+      removeN = 0;
+      addN = Math.min(feasibleAdds, Math.max(0, req.effectiveTarget - plan.nowTotal));
+    } else if (req.reconcile && regional) {
+      // Relocate only what can be placed; never drop below the effective total for an
+      // addition that cannot be made.
+      addN = Math.min(feasibleAdds, Math.max(0, req.effectiveTarget - plan.nowTotal + totalSurplus));
+      removeN = Math.min(totalSurplus, Math.max(0, plan.nowTotal + addN - req.effectiveTarget));
+      addN = Math.min(addN, Math.max(0, req.effectiveTarget - plan.nowTotal + removeN));
+    } else {
+      // Thin only down to the effective total; fill only up to it.
+      removeN = Math.min(totalSurplus, over);
+      addN = Math.min(feasibleAdds, Math.max(0, req.effectiveTarget - plan.nowTotal));
+    }
+    if (req.effectiveTarget <= 0) { removeN = 0; addN = 0; }
+    plan.addBudget = addN;
+    // Truncate the add sequence (it is a prefix-ordered greedy, so this equals a smaller budget).
+    for (k = plan.additions.size() - 1; k >= addN; k--) {
+      PlacementAddition pa = (PlacementAddition) plan.additions.remove(k);
+      pa.site.planned--;
+    }
+    for (k = 0; k < plan.additions.size(); k++) {
+      PlacementAddition pa = (PlacementAddition) plan.additions.get(k);
+      if (pa.site.tier >= 0 && pa.site.tier < 3) plan.addsByTier[pa.site.tier]++;
+      if (pa.bucket >= 0 && pa.bucket < nReg) plan.regionAdded[pa.bucket]++;
+    }
+    // Removals: the bucket with the largest remaining surplus (densest in whole-tree mode)
+    // gives up its smallest fruit; ties by bucket index.
+    int[] next = new int[nBuckets];
+    int[] remSurplus = new int[nBuckets];
+    System.arraycopy(surplus, 0, remSurplus, 0, nBuckets);
+    int[] remCurrent = new int[nBuckets];
+    System.arraycopy(current, 0, remCurrent, 0, nBuckets);
+    while (plan.removals.size() < removeN) {
+      int best = -1;
+      for (r = 0; r < nBuckets; r++) {
+        if (remSurplus[r] <= 0 || next[r] >= bucketOrgans[r].size()) continue;
+        int key = regional ? remSurplus[r] : remCurrent[r];
+        int bestKey = (best < 0) ? -1 : (regional ? remSurplus[best] : remCurrent[best]);
+        if (best < 0 || key > bestKey) best = r;
+      }
+      if (best < 0) break;
+      PlacementOrgan o = (PlacementOrgan) bucketOrgans[best].get(next[best]++);
+      plan.removals.add(o);
+      if (best < nReg) plan.regionRemoved[best]++;
+      if (o.owner != null) o.owner.removed++;
+      remSurplus[best]--;
+      remCurrent[best]--;
+    }
+    plan.infeasibleRelocation = req.reconcile && regional && feasibleAdds < sumIntArray(deficit)
+        && plan.additions.size() < sumIntArray(deficit);
+
+    // ---- final distribution and remaining imbalance
+    plan.finalTotal = plan.nowTotal - plan.removals.size() + plan.additions.size();
+    int def = 0, sur = 0;
+    for (r = 0; r < nReg; r++) {
+      plan.regionAfter[r] = plan.regionBefore[r] - plan.regionRemoved[r] + plan.regionAdded[r];
+      if (regional && plan.regionTargets[r] >= 0) {
+        int d = plan.regionTargets[r] - plan.regionAfter[r];
+        if (d > 0) def += d; else sur -= d;
+      }
+    }
+    if (!regional) {
+      int d = req.effectiveTarget - plan.finalTotal;
+      if (d > 0) def = d; else sur = -d;
+    }
+    plan.deficitRemaining = def;
+    plan.surplusRemaining = sur;
+    // The per-tree cap bound the plan if it was reached while a deficit remains.
+    plan.capHit = req.allowAdd && plan.additions.size() >= req.addCap && def > 0;
+    return plan;
+  }
+
+  /** Stable text form of the planned placements ("plant:nodeId#slot"), for dry-run/apply comparison. */
+  static String placementSignature(PlacementPlan plan) {
+    StringBuffer sb = new StringBuffer();
+    int k;
+    for (k = 0; k < plan.removals.size(); k++) {
+      PlacementOrgan o = (PlacementOrgan) plan.removals.get(k);
+      sb.append("-").append(o.stableId).append(";");
+    }
+    for (k = 0; k < plan.additions.size(); k++) {
+      PlacementAddition a = (PlacementAddition) plan.additions.get(k);
+      sb.append("+").append(a.site.plantNumber).append(":").append(a.site.nodeId)
+        .append("#").append(a.slot).append(";");
+    }
+    return sb.toString();
+  }
+
+  // ------------------------------------------------------------------------
+  // Graph snapshot (one tree)
+  // ------------------------------------------------------------------------
+  static final class PlacementReference {
+    String type = "wholeTree";
+    Cfg grid;                       // grid targets or whole-tree balancing grid
+    java.util.List uprightSnaps;    // UprightRegionFruitSnap for this tree
+    java.util.IdentityHashMap uprightRootBase; // upright root -> flat index of region 0
+    int regionCount = 1;
+    int[] targets;                  // null = whole-tree
+    int requested;
+    int effective;
+    String warning;
+  }
+
+  static final class SiteEvidenceIndex {
+    java.util.HashSet tags = new java.util.HashSet();
+    java.util.List shootInternodes = new java.util.ArrayList();
+    java.util.HashMap rootsByOrder = new java.util.HashMap();
+  }
+
+  static final class TreePlacementSnapshot {
+    PlantBase plant;
+    int plantNumber;
+    long plantBaseId;
+    java.util.List sites = new java.util.ArrayList();
+    java.util.List organs = new java.util.ArrayList();
+    java.util.IdentityHashMap siteByNode = new java.util.IdentityHashMap();
+    java.util.List templates = new java.util.ArrayList(); // usable fruit present before the event
+    java.util.List templateOwners = new java.util.ArrayList(); // owner Internode per template
+    int ownerUnresolved;
+    int ownerFromGraph;   // unbound fruit attributed by graph ancestor (imported, pre-update)
+    int cordonCount;
+    double xOffset;
+    int nFlowers;
+    int nFruits;
+  }
+
+  static void addEvidenceTag(SiteEvidenceIndex ix, int cordon, int node) {
+    if (cordon <= 0 || node <= 0) return;
+    ix.tags.add(cordon + ":" + node);
+  }
+
+  /** Same evidence as hasNearbyShootMeristem(), indexed once per tree and event. */
+  static SiteEvidenceIndex buildSiteEvidenceIndex(final int plantNo) {
+    SiteEvidenceIndex ix = new SiteEvidenceIndex();
+    for (ShootMeristem sm : (* s:ShootMeristem, (s.plantNumber == plantNo && s.isReportable) *)) {
+      if (sm == null) continue;
+      addEvidenceTag(ix, sm.cordonNumber, sm.nodeNumber);
+    }
+    for (Internode sh : (* s:Internode, (s.plantNumber == plantNo && s.isReportable) *)) {
+      if (sh == null || sh instanceof Cordon || sh.order < 4) continue;
+      addEvidenceTag(ix, sh.cordonNumber, sh.nodeNumber);
+      ix.shootInternodes.add(sh);
+    }
+    return ix;
+  }
+
+  static boolean siteHasShootEvidence(SiteEvidenceIndex ix, Internode i) {
+    if (ix == null || i == null) return false;
+    if (i.cordonNumber > 0 && i.nodeNumber > 0) {
+      int d;
+      for (d = -1; d <= 1; d++) {
+        if (ix.tags.contains(i.cordonNumber + ":" + (i.nodeNumber + d))) return true;
+      }
+    }
+    int targetOrder = nearbyAnchorOrder(i);
+    Internode iRoot = safeOrderRoot(i, targetOrder);
+    if (iRoot == null) return false;
+    Integer key = Integer.valueOf(targetOrder);
+    java.util.IdentityHashMap roots = (java.util.IdentityHashMap) ix.rootsByOrder.get(key);
+    if (roots == null) {
+      roots = new java.util.IdentityHashMap();
+      int k;
+      for (k = 0; k < ix.shootInternodes.size(); k++) {
+        Internode r = safeOrderRoot((Internode) ix.shootInternodes.get(k), targetOrder);
+        if (r != null) roots.put(r, Boolean.TRUE);
+      }
+      ix.rootsByOrder.put(key, roots);
+    }
+    return roots.containsKey(iRoot);
+  }
+
+  /**
+   * Managed trees: reportable PlantBase nodes, one per plantNumber. Non-reportable
+   * clone/shading surrogates are not planned and placements are not mirrored onto
+   * them (as in legacy, which managed plantNumber 1 only). Organ queries also require
+   * isReportable, so clone organs sharing a managed plantNumber are excluded.
+   */
+  static java.util.List placementTrees(String label) {
+    java.util.List all = new java.util.ArrayList();
+    for (PlantBase p : (* q:PlantBase *)) {
+      if (p != null) all.add(p);
+    }
+    java.util.Collections.sort(all, new java.util.Comparator() {
+      public int compare(Object x, Object y) {
+        PlantBase a = (PlantBase) x;
+        PlantBase b = (PlantBase) y;
+        if (a.plantNumber != b.plantNumber) return (a.plantNumber < b.plantNumber) ? -1 : 1;
+        long ia = a.getId(), ib = b.getId();
+        if (ia != ib) return (ia < ib) ? -1 : 1;
+        return 0;
+      }
+    });
+    java.util.List trees = new java.util.ArrayList();
+    java.util.HashSet seen = new java.util.HashSet();
+    int clones = 0, shared = 0;
+    int k;
+    for (k = 0; k < all.size(); k++) {
+      PlantBase p = (PlantBase) all.get(k);
+      if (!p.isReportable) { clones++; continue; }
+      Integer key = Integer.valueOf(p.plantNumber);
+      if (seen.contains(key)) { shared++; continue; }
+      seen.add(key);
+      trees.add(p);
+    }
+    for (k = 0; k < all.size(); k++) {
+      PlantBase p = (PlantBase) all.get(k);
+      if (!p.isReportable && seen.contains(Integer.valueOf(p.plantNumber))) shared++;
+    }
+    if (clones > 0 || shared > 0) {
+      println(PLACE_TAG + "[trees] " + label + " managed=" + trees.size()
+          + " skippedNonReportable=" + clones
+          + " plantNumberSharedWithManaged=" + shared
+          + (shared > 0 ? " (non-reportable organs of a shared plantNumber are excluded)" : "")
+          + " policy=clones not mirrored");
+    }
+    return trees;
+  }
+
+  /** Base z (m) from the current graph location; zBase() alone can read a stale cached field. */
+  static double placementZ(Internode i) {
+    if (i == null) return 0.0;
+    try { i.update3D(); } catch (Throwable t) {}
+    return zBase(i);
+  }
+
+  static double placementMidZ(Internode i) {
+    if (i == null) return 0.0;
+    try { i.update3D(); } catch (Throwable t) {}
+    return midZ(i);
+  }
+
+  /** Row-x of the lowest internode of a tree; tree frames are offsets from the reference tree. */
+  static double treeBaseRowX(final int plantNo) {
+    Internode lowest = null;
+    double zl = Double.POSITIVE_INFINITY;
+    for (Internode i : (* q:Internode, (q.plantNumber == plantNo) *)) {
+      if (i == null) continue;
+      double z = placementZ(i);
+      if (z < zl) {
+        zl = z;
+        lowest = i;
+      }
+    }
+    return (lowest != null) ? localXRow(lowest) : 0.0;
+  }
+
+  static int[] roundedNonNegativeTargets(double[] raw, int n) {
+    int[] t = new int[n];
+    int k;
+    for (k = 0; k < n; k++) {
+      double v = (raw != null && k < raw.length) ? raw[k] : 0.0;
+      if (Double.isNaN(v) || Double.isInfinite(v) || v < 0.0) v = 0.0;
+      t[k] = (int) Math.round(v);
+    }
+    return t;
+  }
+
+  /**
+   * Spatial reference for one tree. Grid targets win when valid (legacy precedence);
+   * the scalar request is still reported and any disagreement is flagged.
+   */
+  static PlacementReference buildPlacementReference(Cfg cfg, int requested, final int plantNo,
+                                                    boolean referenceTree, String label) {
+    PlacementReference ref = new PlacementReference();
+    ref.requested = requested;
+    if (cfg != null && "gridBased".equalsIgnoreCase(cfg.targetMode) && cfg.gridMode
+        && cfg.gridNx * cfg.gridNz > 0 && cfg.gridTargets != null
+        && cfg.gridTargets.length == cfg.gridNx * cfg.gridNz) {
+      int cells = cfg.gridNx * cfg.gridNz;
+      int[] t = roundedNonNegativeTargets(cfg.gridTargets, cells);
+      int sum = sumIntArray(t);
+      if (sum > 0) {
+        ref.type = "grid";
+        ref.grid = cfg;
+        ref.regionCount = cells;
+        ref.targets = t;
+        ref.effective = sum;
+        if (requested > 0 && requested != sum) {
+          ref.warning = "grid target sum " + sum + " != requested scalar " + requested
+              + "; effective target = grid sum (resolve the scenario configuration)";
+        }
+        return ref;
+      }
+    }
+    if (cfg != null && "uprightRegions".equalsIgnoreCase(cfg.targetMode)) {
+      double[] explicit = referenceTree ? cfg.uprightRegionTargets : null;
+      java.util.List snaps = computeUprightRegionFruitSnaps(false, requested, explicit, plantNo);
+      if (snaps != null && !snaps.isEmpty()) {
+        ref.type = "uprightRegions";
+        ref.uprightSnaps = snaps;
+        ref.uprightRootBase = new java.util.IdentityHashMap();
+        ref.regionCount = snaps.size();
+        ref.targets = new int[snaps.size()];
+        int sum = 0;
+        int k;
+        for (k = 0; k < snaps.size(); k++) {
+          UprightRegionFruitSnap s = (UprightRegionFruitSnap) snaps.get(k);
+          ref.targets[k] = s.target;
+          if (s.target > 0) sum += s.target;
+          if (s.idx == 0 && s.root != null) ref.uprightRootBase.put(s.root, Integer.valueOf(s.flatIdx));
+        }
+        ref.effective = sum;
+        if (!referenceTree && cfg.uprightRegionTargets != null && cfg.uprightRegionTargets.length > 0) {
+          ref.warning = "explicit upright-region targets apply to the reference tree only;"
+              + " this tree uses length-proportional targets";
+        } else if (requested > 0 && requested != sum) {
+          ref.warning = "upright-region target sum " + sum + " != requested scalar " + requested
+              + "; effective target = region sum";
+        }
+        return ref;
+      }
+    }
+    ref.type = "wholeTree";
+    ref.grid = buildWholeTreeBalancingGridCfg(cfg, label);
+    ref.regionCount = (ref.grid != null) ? Math.max(1, ref.grid.gridNx * ref.grid.gridNz) : 1;
+    ref.targets = null;
+    ref.effective = requested;
+    return ref;
+  }
+
+  static int placementRegionFor(PlacementReference ref, Internode i, double xOffset) {
+    if (ref == null || i == null) return -1;
+    if (ref.uprightSnaps != null) {
+      Internode root = orderRootKeyCompat(i, Math.max(1, MgmtUprightOrder));
+      if (root == null) return -1;
+      Integer base = (Integer) ref.uprightRootBase.get(root);
+      if (base == null) return -1;
+      UprightRegionFruitSnap s0 = (UprightRegionFruitSnap) ref.uprightSnaps.get(base.intValue());
+      return base.intValue() + uprightRegionIndex(placementMidZ(i), s0.uprightZMin, s0.uprightZMax, 3);
+    }
+    if (ref.grid == null) return 0;
+    double xr = localXRow(i) - xOffset;
+    return gridIndex(ref.grid, xr, placementZ(i));
+  }
+
+  static PlacementSite newPlacementSite(Internode i, TreePlacementSnapshot snap, int tier,
+                                        PlacementReference ref) {
+    PlacementSite s = new PlacementSite();
+    s.node = i;
+    s.plantNumber = snap.plantNumber;
+    s.plantBaseId = snap.plantBaseId;
+    s.tier = tier;
+    s.cordonNumber = i.cordonNumber;
+    s.nodeNumber = i.nodeNumber;
+    s.rank = i.rank;
+    s.order = i.order;
+    s.xRow = localXRow(i) - snap.xOffset;
+    s.z = placementZ(i);
+    s.nodeId = i.getId();
+    s.region = placementRegionFor(ref, i, snap.xOffset);
+    return s;
+  }
+
+  /**
+   * Registered owner Internode; for fruit not yet bound (imported fruit before
+   * their first VirtualFruit.update) the same graph-ancestor recovery that the
+   * update path uses before it registers the owner.
+   */
+  static Internode placementOwnerOf(FruitService fr) {
+    if (fr == null) return null;
+    if (fr.parentID > 0L) return getParentInternode(fr);
+    try {
+      return first((* fr (<--)+ i:Internode *));
+    } catch (RuntimeException e) {
+      return null; // compatibility: detached fixture organ
+    }
+  }
+
+  /** Candidate sites, owner-attributed fruit and pre-event templates of one tree. */
+  static TreePlacementSnapshot snapshotTree(PlantBase pb, PlacementReference ref, double xOffset) {
+    TreePlacementSnapshot snap = new TreePlacementSnapshot();
+    snap.plant = pb;
+    snap.plantNumber = pb.plantNumber;
+    snap.plantBaseId = pb.getId();
+    snap.xOffset = xOffset;
+    final int plantNo = pb.plantNumber;
+
+    SiteEvidenceIndex ix = buildSiteEvidenceIndex(plantNo);
+    // Clone/shading copies (isReportable=false) are never sites or counted organs.
+    for (Cordon c : (* q:Cordon, (q.plantNumber == plantNo && q.order >= 4 && q.isReportable) *)) {
+      if (c == null) continue;
+      if (c.plantBaseID > 0L && c.plantBaseID != snap.plantBaseId) continue;
+      snap.cordonCount++;
+      int tier = siteHasShootEvidence(ix, c) ? SITE_TIER_EVIDENCE : SITE_TIER_OLD_WOOD;
+      if (tier == SITE_TIER_OLD_WOOD && !placementOldWoodFallback) continue;
+      PlacementSite s = newPlacementSite(c, snap, tier, ref);
+      snap.sites.add(s);
+      snap.siteByNode.put(c, s);
+    }
+    if (snap.cordonCount == 0) {
+      // Legacy compatibility: trees without old cordons keep order-4 rank 1-3 sites.
+      for (Internode i : (* q:Internode, (q.plantNumber == plantNo && q.order == 4
+                                          && q.rank >= 1 && q.rank < 4 && q.isReportable) *)) {
+        if (i == null || i instanceof Cordon) continue;
+        if (i.plantBaseID > 0L && i.plantBaseID != snap.plantBaseId) continue;
+        PlacementSite s = newPlacementSite(i, snap, SITE_TIER_LEGACY, ref);
+        snap.sites.add(s);
+        snap.siteByNode.put(i, s);
+      }
+    }
+
+    snap.nFlowers = (int) count((* f:Flower, (f.plantNumber == plantNo && f.isReportable) *));
+    for (FruitService fr : (* f:FruitService, (f.plantNumber == plantNo && f.isReportable) *)) {
+      if (fr == null) continue;
+      snap.nFruits++;
+      PlacementOrgan o = new PlacementOrgan();
+      o.organ = fr;
+      o.size = getOrganSize(fr);
+      o.stableId = fr.getId();
+      Internode owner = placementOwnerOf(fr);
+      if (fr.parentID <= 0L && owner != null) snap.ownerFromGraph++;
+      boolean ownerOk = (owner != null && owner.plantNumber == plantNo
+          && (fr.plantBaseID <= 0L || fr.plantBaseID == snap.plantBaseId));
+      if (!ownerOk) {
+        snap.ownerUnresolved++;
+        o.region = -1;
+      } else {
+        PlacementSite s = (PlacementSite) snap.siteByNode.get(owner);
+        o.owner = s;
+        if (s != null) {
+          s.existing++;
+          o.region = s.region;
+        } else {
+          o.region = placementRegionFor(ref, owner, xOffset);
+        }
+      }
+      snap.organs.add(o);
+      if (fruitInitFromNearbyTemplate && isUsableFruitTemplateForAdd(fr)) {
+        snap.templates.add(fr);
+        snap.templateOwners.add(owner);
+      }
+    }
+    return snap;
+  }
+
+  /** Template from fruit present before the event: same site, then same cordon by node distance. */
+  static FruitService choosePlacementTemplate(TreePlacementSnapshot snap, PlacementSite site) {
+    if (!fruitInitFromNearbyTemplate || snap == null || site == null) return null;
+    FruitService best = null;
+    double bestScore = Double.POSITIVE_INFINITY;
+    long bestId = Long.MAX_VALUE;
+    int k;
+    for (k = 0; k < snap.templates.size(); k++) {
+      FruitService fr = (FruitService) snap.templates.get(k);
+      Internode owner = (Internode) snap.templateOwners.get(k);
+      double score = (site.node != null && owner == site.node) ? -1.0
+          : (((fr.cordonNumber == site.cordonNumber) ? 0.0 : 1000.0)
+             + Math.abs(fr.nodeNumber - site.nodeNumber));
+      long id = fr.getId();
+      if (score < bestScore || (score == bestScore && id < bestId)) {
+        bestScore = score;
+        bestId = id;
+        best = fr;
+      }
+    }
+    return best;
+  }
+
+  static void attachPlacementTemplates(PlacementPlan plan, TreePlacementSnapshot snap) {
+    int k;
+    for (k = 0; k < plan.additions.size(); k++) {
+      PlacementAddition a = (PlacementAddition) plan.additions.get(k);
+      a.template = choosePlacementTemplate(snap, a.site);
+      a.initState = null;
+      if (a.template != null) {
+        try {
+          a.initState = a.template.captureInitState();
+        } catch (Throwable t) {
+          a.initState = null;
+        }
+      }
+      a.templateUsed = (a.initState != null && a.initState.valid);
+      if (!a.templateUsed) a.template = null;
+    }
+  }
+
+  static PlacementRequest newPlacementRequest(String label, int eventType, int stageId,
+                                             TreePlacementSnapshot snap, PlacementReference ref,
+                                             boolean reconcile, boolean allowAdd) {
+    PlacementRequest req = new PlacementRequest();
+    req.eventLabel = label;
+    req.eventType = eventType;
+    req.stageId = stageId;
+    req.plantNumber = snap.plantNumber;
+    req.plantBaseId = snap.plantBaseId;
+    req.referenceType = ref.type;
+    req.regionCount = ref.regionCount;
+    req.regionTargets = ref.targets;
+    req.requestedCount = ref.requested;
+    req.effectiveTarget = ref.effective;
+    req.reconcile = reconcile && ref.targets != null && eventType == PLACE_EVENT_TWIN_FRUIT;
+    req.allowRemove = (eventType == PLACE_EVENT_TWIN_FRUIT);
+    req.allowAdd = allowAdd && eventType != PLACE_EVENT_TWIN_FLOWER;
+    req.addCap = Math.max(0, maxFruitAddsPerTree);
+    req.firstSiteLimit = Math.max(1, maxFruitPerCordonPosition);
+    req.secondSiteLimit = allowAddOnOccupiedCordon
+        ? Math.max(req.firstSiteLimit, maxFruitPerCordonPositionFallback) : req.firstSiteLimit;
+    req.onlyIfNone = "onlyIfNone".equalsIgnoreCase(fruitAddMode);
+    return req;
+  }
+
+  // ------------------------------------------------------------------------
+  // Applying and verifying a plan
+  // ------------------------------------------------------------------------
+  static double fruitStockMgC(FruitService fr) {
+    if (fr == null) return 0.0;
+    double c = fr.carbon_total;
+    if (Double.isNaN(c) || Double.isInfinite(c)) return 0.0;
+    return c * berryNumPerBunch;
+  }
+
+  static boolean placementClose(double actual, double expected) {
+    if (!isFiniteAddCheck(actual) || !isFiniteAddCheck(expected)) return false;
+    double tol = 1.0e-6 * Math.max(1.0, Math.abs(expected));
+    return Math.abs(actual - expected) <= tol;
+  }
+
+  /** Carbon stock the typed initialization boundary must leave (mg C). */
+  static double expectedOpeningCarbonMgC(FruitService b) {
+    if (b instanceof VirtualFruit) {
+      VirtualFruit vf = (VirtualFruit) b;
+      if (vf.hasNativeCarbonContract()) {
+        return JFruit2CarbonAudit.read(vf.jLaunch).physicalStockMgC;
+      }
+    }
+    double seed = isFiniteAddCheck(b.seedDryWeight) ? b.seedDryWeight : 0.0;
+    return b.serviceCarbonForDryMass(b.biomass + seed);
+  }
+
+  /** Opening state against the applied source state: age, dry mass, water, carbon. */
+  static String verifyPlacementOpeningState(FruitService b, FruitService.FruitInitState st,
+                                            PlacementAddition pa) {
+    StringBuffer f = new StringBuffer();
+    pa.openAgeD = b.ageD;
+    pa.openDryMass = b.biomass;
+    pa.openWater = b.waterMass;
+    pa.openCarbon = b.carbon_total;
+    double expAge = (st != null && isFiniteAddCheck(st.ageD_day)) ? st.ageD_day : FRUIT_AGE_AFTER_FULLBLOOM;
+    if (!placementClose(b.ageD, expAge)) f.append(" ageD");
+    if (st != null && isFiniteAddCheck(st.dryWeight_mg) && !placementClose(b.biomass, st.dryWeight_mg)) {
+      f.append(" dryMass");
+    }
+    if (st != null && isFiniteAddCheck(st.waterMass_mg) && !placementClose(b.waterMass, st.waterMass_mg)) {
+      f.append(" water");
+    }
+    double expC = Double.NaN;
+    try {
+      expC = expectedOpeningCarbonMgC(b);
+    } catch (Throwable t) {
+      expC = Double.NaN;
+    }
+    pa.openExpectedCarbon = expC;
+    if (!(isFiniteAddCheck(b.carbon_total) && b.carbon_total > 0.0 && placementClose(b.carbon_total, expC))) {
+      f.append(" carbon");
+    }
+    return (f.length() == 0) ? "ok" : ("mismatch:" + f.toString().trim());
+  }
+
+  /** Graph boundary for one planned addition (called from the slot-pass rule). */
+  static void initPlannedFruit(FruitService b, PlantBase pb, Internode i, PlacementAddition pa) {
+    if (b == null || pb == null || i == null || pa == null) return;
+    pa.fruit = b;
+    try {
+      b.initiate_pb(pb, i);
+      FruitService.FruitInitState st = (pa.templateUsed && pa.initState != null && pa.initState.valid)
+          ? pa.initState : b.buildConfiguredInitState();
+      b.applyFruitInitializationState(st);
+      pa.appliedState = st;
+      pa.openingCheck = verifyPlacementOpeningState(b, st, pa);
+    } catch (Throwable t) {
+      pa.openingCheck = "initFailed:" + t;
+    }
+  }
+
+  static void applyPlacementPass(final java.util.IdentityHashMap passSites, final PlantBase pb) {
+    if (passSites == null || passSites.isEmpty() || pb == null) return;
+    [
+      i:Internode, (passSites.containsKey(i)) ==> i
+      [
+        b:main.FRUIT_CREATOR.createFruit(FruitService.originalParametersFactory, FruitService.DELTA)
+        {
+          initPlannedFruit(b, pb, i, (PlacementAddition) passSites.get(i));
+        }
+      ]
+      ;
+    ]
+  }
+
+  /** Apply removals, then additions slot by slot, then verify against the same plan. */
+  static void applyPlacementPlan(PlacementPlan plan, TreePlacementSnapshot snap, String label) {
+    int k;
+    for (k = 0; k < plan.removals.size(); k++) {
+      PlacementOrgan o = (PlacementOrgan) plan.removals.get(k);
+      if (!(o.organ instanceof FruitService)) continue;
+      FruitService fr = (FruitService) o.organ;
+      plan.removedStockMgC += fruitStockMgC(fr);
+      removeFruit(fr);
+      plan.appliedRemovals++;
+    }
+    if (plan.appliedRemovals > 0) derive();
+
+    int maxPass = 0;
+    java.util.IdentityHashMap perSite = new java.util.IdentityHashMap();
+    for (k = 0; k < plan.additions.size(); k++) {
+      PlacementAddition a = (PlacementAddition) plan.additions.get(k);
+      java.util.List l = (java.util.List) perSite.get(a.site);
+      if (l == null) {
+        l = new java.util.ArrayList();
+        perSite.put(a.site, l);
+      }
+      l.add(a);
+      if (l.size() > maxPass) maxPass = l.size();
+    }
+    int p;
+    for (p = 0; p < maxPass; p++) {
+      java.util.IdentityHashMap passSites = new java.util.IdentityHashMap();
+      java.util.Iterator it = perSite.entrySet().iterator();
+      while (it.hasNext()) {
+        java.util.Map.Entry e = (java.util.Map.Entry) it.next();
+        java.util.List l = (java.util.List) e.getValue();
+        if (p < l.size()) {
+          PlacementAddition a = (PlacementAddition) l.get(p);
+          if (a.site.node != null) passSites.put(a.site.node, a);
+        }
+      }
+      applyPlacementPass(passSites, snap.plant);
+      derive();
+    }
+    plan.applied = true;
+    verifyAppliedPlacement(plan, snap, label);
+  }
+
+  /** Registered ownership, placement-versus-plan and opening state of every added fruit. */
+  static void verifyAppliedPlacement(PlacementPlan plan, TreePlacementSnapshot snap, String label) {
+    int k;
+    java.util.IdentityHashMap realised = new java.util.IdentityHashMap();
+    for (k = 0; k < plan.additions.size(); k++) {
+      PlacementAddition a = (PlacementAddition) plan.additions.get(k);
+      FruitService b = a.fruit;
+      if (b == null) {
+        plan.placementMismatches++;
+        continue;
+      }
+      plan.appliedAdds++;
+      if (a.templateUsed) plan.templateAdds++; else plan.scenarioInitAdds++;
+      boolean own = false;
+      try {
+        if (b.getId() > 0L && a.site.node != null) {
+          // Graph IDs exist only after derive(); register the stable child ID now.
+          b.storeReproductiveInternodeOwner(a.site.node, snap.plantBaseId);
+          own = (b.parentID == a.site.node.getId())
+              && (b.plantBaseID == snap.plantBaseId)
+              && (b.plantNumber == snap.plantNumber)
+              && a.site.node.hasChildFruitId(b.getId())
+              && (getParentInternode(b) == a.site.node);
+        }
+      } catch (Throwable t) {
+        own = false;
+      }
+      a.ownershipOk = own;
+      if (!own) plan.ownershipFailures++;
+      if (!"ok".equals(a.openingCheck)) plan.openingFailures++;
+      if (a.openingCheck != null && a.openingCheck.startsWith("initFailed")) {
+        // Do not leave a half-initialised fruit in the graph.
+        removeFruit(b);
+        plan.failedInitRemoved++;
+        continue;
+      }
+      plan.addedStockMgC += fruitStockMgC(b);
+      Integer n = (Integer) realised.get(a.site);
+      realised.put(a.site, Integer.valueOf((n != null ? n.intValue() : 0) + 1));
+      println(PLACE_TAG + "[open] " + label
+          + " tree=" + snap.plantNumber
+          + " fruitId=" + b.getId()
+          + " siteId=" + a.site.nodeId
+          + " source=" + (a.templateUsed ? ("template:" + (a.template != null ? a.template.getId() : -1L)) : "scenarioInit")
+          + " ageD=" + fmtAddCheck(a.openAgeD)
+          + " dryMass_mg=" + fmtAddCheck(a.openDryMass)
+          + " water_mg=" + fmtAddCheck(a.openWater)
+          + " carbon_mgC=" + fmtAddCheck(a.openCarbon)
+          + " expectedCarbon_mgC=" + fmtAddCheck(a.openExpectedCarbon)
+          + " ownership=" + (own ? "ok" : "FAIL")
+          + " check=" + a.openingCheck);
+    }
+    // Every planned site must carry exactly its planned additions.
+    java.util.Iterator it = realised.entrySet().iterator();
+    while (it.hasNext()) {
+      java.util.Map.Entry e = (java.util.Map.Entry) it.next();
+      PlacementSite s = (PlacementSite) e.getKey();
+      if (((Integer) e.getValue()).intValue() != s.planned) plan.placementMismatches++;
+    }
+    // Graph recount: every touched site must hold exactly existing - removed + planned fruit.
+    if (plan.failedInitRemoved > 0) derive();
+    java.util.IdentityHashMap touched = new java.util.IdentityHashMap();
+    for (k = 0; k < plan.additions.size(); k++) {
+      PlacementSite s = ((PlacementAddition) plan.additions.get(k)).site;
+      if (s.node != null) touched.put(s.node, s);
+    }
+    for (k = 0; k < plan.removals.size(); k++) {
+      PlacementSite s = ((PlacementOrgan) plan.removals.get(k)).owner;
+      if (s != null && s.node != null) touched.put(s.node, s);
+    }
+    if (!touched.isEmpty()) {
+      java.util.IdentityHashMap held = new java.util.IdentityHashMap();
+      final int plantNo = snap.plantNumber;
+      for (FruitService fr : (* f:FruitService, (f.plantNumber == plantNo && f.isReportable) *)) {
+        Internode owner = placementOwnerOf(fr);
+        if (owner == null || !touched.containsKey(owner)) continue;
+        Integer n = (Integer) held.get(owner);
+        held.put(owner, Integer.valueOf((n != null ? n.intValue() : 0) + 1));
+      }
+      java.util.Iterator ti = touched.entrySet().iterator();
+      while (ti.hasNext()) {
+        java.util.Map.Entry e = (java.util.Map.Entry) ti.next();
+        PlacementSite s = (PlacementSite) e.getValue();
+        Integer n = (Integer) held.get(e.getKey());
+        int got = (n != null) ? n.intValue() : 0;
+        if (got != s.existing - s.removed + s.planned) plan.siteCountMismatches++;
+      }
+    }
+    println(PLACE_TAG + "[applied] " + label
+        + " tree=" + snap.plantNumber
+        + " plantBaseId=" + snap.plantBaseId
+        + " adds=" + plan.appliedAdds + "/" + plan.additions.size()
+        + " removals=" + plan.appliedRemovals + "/" + plan.removals.size()
+        + " templateAdds=" + plan.templateAdds
+        + " scenarioInitAdds=" + plan.scenarioInitAdds
+        + " ownershipFailures=" + plan.ownershipFailures
+        + " openingFailures=" + plan.openingFailures
+        + " placementMismatches=" + plan.placementMismatches
+        + " siteCountMismatches=" + plan.siteCountMismatches
+        + " failedInitRemoved=" + plan.failedInitRemoved
+        + " addedStock_mgC=" + round3(plan.addedStockMgC)
+        + " removedStock_mgC=" + round3(plan.removedStockMgC)
+        + " (management input/output; booked by CarbonHourIntegrity as externalBirth/removal)");
+  }
+
+  static void logPlacementPlan(PlacementPlan plan, TreePlacementSnapshot snap, String label, boolean dryRun) {
+    PlacementRequest q = plan.req;
+    println(PLACE_TAG + "[plan] " + label
+        + " tree=" + q.plantNumber
+        + " plantBaseId=" + q.plantBaseId
+        + " event=" + placementEventName(q.eventType)
+        + " reference=" + q.referenceType
+        + " requested=" + q.requestedCount
+        + " effectiveTarget=" + q.effectiveTarget
+        + " nowTotal=" + plan.nowTotal
+        + " outsideReference=" + plan.outsideReference
+        + " ownerUnresolved=" + plan.ownerUnresolved
+        + " ownerFromGraph=" + plan.ownerFromGraph
+        + " reconcile=" + q.reconcile
+        + " addAllowed=" + q.allowAdd
+        + " addBudget=" + plan.addBudget
+        + " addCap=" + q.addCap
+        + " capHit=" + plan.capHit
+        + " siteLimits=" + q.firstSiteLimit + "/" + q.secondSiteLimit
+        + " additions=" + plan.additions.size()
+        + " removals=" + plan.removals.size()
+        + " finalTotal=" + plan.finalTotal
+        + " deficitRemaining=" + plan.deficitRemaining
+        + " surplusRemaining=" + plan.surplusRemaining
+        + " sites[evidence/oldWood/legacy]=" + plan.sitesByTier[0] + "/" + plan.sitesByTier[1] + "/" + plan.sitesByTier[2]
+        + " adds[evidence/oldWood/legacy]=" + plan.addsByTier[0] + "/" + plan.addsByTier[1] + "/" + plan.addsByTier[2]
+        + " xOffset=" + round3(plan.xOffset)
+        + " signatureHash=" + placementSignature(plan).hashCode()
+        + " dryRun=" + dryRun);
+    if (plan.warning != null) println(PLACE_TAG + "[WARN] " + label + " tree=" + q.plantNumber + " " + plan.warning);
+    if (plan.infeasibleRelocation) {
+      println(PLACE_TAG + "[WARN] " + label + " tree=" + q.plantNumber
+          + " reconciliation could not place every regional deficit (no free eligible site,"
+          + " cap or site limit); removals were limited so the total stays at the effective target");
+    }
+    if (plan.addsByTier[SITE_TIER_OLD_WOOD] > 0) {
+      println(PLACE_TAG + "[WARN] " + label + " tree=" + q.plantNumber
+          + " old-wood fallback used for " + plan.addsByTier[SITE_TIER_OLD_WOOD] + " additions");
+    }
+    if (plan.addsByTier[SITE_TIER_LEGACY] > 0) {
+      println(PLACE_TAG + "[WARN] " + label + " tree=" + q.plantNumber
+          + " legacy order-4 sites used for " + plan.addsByTier[SITE_TIER_LEGACY] + " additions (tree has no Cordon)");
+    }
+    int r;
+    for (r = 0; r < plan.regionBefore.length; r++) {
+      int tgt = plan.regionTargets[r];
+      if (tgt < 0 && plan.regionBefore[r] == 0 && plan.regionAdded[r] == 0) continue;
+      println(PLACE_TAG + "[region] " + label
+          + " tree=" + q.plantNumber
+          + " region=" + r
+          + " target=" + tgt
+          + " before=" + plan.regionBefore[r]
+          + " removed=" + plan.regionRemoved[r]
+          + " added=" + plan.regionAdded[r]
+          + " after=" + plan.regionAfter[r]
+          + " deficit=" + ((tgt >= 0) ? Math.max(0, tgt - plan.regionAfter[r]) : 0)
+          + " surplus=" + ((tgt >= 0) ? Math.max(0, plan.regionAfter[r] - tgt) : 0));
+    }
+    if (fruitAddDebug) {
+      int k;
+      for (k = 0; k < plan.additions.size(); k++) {
+        PlacementAddition a = (PlacementAddition) plan.additions.get(k);
+        println(PLACE_TAG + "[add] " + label
+            + " tree=" + q.plantNumber
+            + " seq=" + a.sequence
+            + " siteId=" + a.site.nodeId
+            + " cordon=" + a.site.cordonNumber
+            + " node=" + a.site.nodeNumber
+            + " rank=" + a.site.rank
+            + " order=" + a.site.order
+            + " slot=" + a.slot
+            + " tier=" + siteTierName(a.site.tier)
+            + " region=" + a.site.region
+            + " source=" + (a.templateUsed ? ("template:" + (a.template != null ? a.template.getId() : -1L)) : "scenarioInit"));
+      }
+      for (k = 0; k < plan.removals.size(); k++) {
+        PlacementOrgan o = (PlacementOrgan) plan.removals.get(k);
+        println(PLACE_TAG + "[remove] " + label
+            + " tree=" + q.plantNumber
+            + " organId=" + o.stableId
+            + " siteId=" + (o.owner != null ? o.owner.nodeId : -1L)
+            + " region=" + o.region
+            + " size=" + round3(o.size));
+      }
+    }
+  }
+
+  /**
+   * Plan one tree for one event and, unless dryRun, apply that same plan.
+   * Returns the plan (also appended to lastPlacementPlans).
+   */
+  static PlacementPlan planAndApplyTree(PlantBase pb, Cfg cfg, int requested, int eventType, int stageId,
+                                        boolean reconcile, boolean allowAdd, boolean referenceTree,
+                                        double xOffset, boolean dryRun, String label) {
+    PlacementReference ref = buildPlacementReference(cfg, requested, pb.plantNumber, referenceTree, label);
+    TreePlacementSnapshot snap = snapshotTree(pb, ref, xOffset);
+    PlacementRequest req = newPlacementRequest(label, eventType, stageId, snap, ref, reconcile, allowAdd);
+    PlacementPlan plan = planTree(req, snap.sites, snap.organs);
+    plan.ownerUnresolved = snap.ownerUnresolved;
+    plan.ownerFromGraph = snap.ownerFromGraph;
+    plan.xOffset = xOffset;
+    plan.warning = ref.warning;
+    attachPlacementTemplates(plan, snap);
+    lastPlacementPlans.add(plan);
+    logPlacementPlan(plan, snap, label, dryRun);
+    if (!dryRun && (!plan.additions.isEmpty() || !plan.removals.isEmpty())) {
+      applyPlacementPlan(plan, snap, label);
+    }
+    return plan;
+  }
+
+  /**
+   * Configured scalar crop load for an event (fruit per tree), reported next to the
+   * effective target. In grid mode loadConfig_T* replaces cfg.targetPerTree with the
+   * grid sum, so the scalar is read from the configuration keys directly.
+   *   stage 1: fruitTargetPerTree_T1, else expectedFruitNumber_prePrune
+   *   stage 2: fruitTargetPerTree_T2, else desiredFruitNumber_postPrune
+   *   stage 0 (startup): legacy order T2, desiredFruitNumber_postPrune, T1, 500
+   *     (loadConfig_T2 fills targetPerTree with T2 else post-prune before the T1 fallback)
+   */
+  static int configuredScalarTarget(int stageId) {
+    if (stageId == 1) {
+      if (fruitTargetPerTree_T1 > 0) return fruitTargetPerTree_T1;
+      return Math.max(0, expectedFruitNumber_prePrune);
+    }
+    if (stageId == 2) {
+      if (fruitTargetPerTree_T2 > 0) return fruitTargetPerTree_T2;
+      return Math.max(0, desiredFruitNumber_postPrune);
+    }
+    if (fruitTargetPerTree_T2 > 0) return fruitTargetPerTree_T2;
+    if (desiredFruitNumber_postPrune > 0) return desiredFruitNumber_postPrune;
+    if (fruitTargetPerTree_T1 > 0) return fruitTargetPerTree_T1;
+    return 500; // legacy startup default
+  }
+
+  /** Twinning placement needs one of the three supported reference modes (legacy acts on no other). */
+  static boolean supportedTwinningReference(Cfg cfg) {
+    if (cfg == null || cfg.targetMode == null) return false;
+    if ("wholeTree".equalsIgnoreCase(cfg.targetMode)) return cfg.targetPerTree > 0;
+    if ("gridBased".equalsIgnoreCase(cfg.targetMode)) {
+      return cfg.gridMode && cfg.gridNx * cfg.gridNz > 0 && cfg.gridTargets != null
+          && cfg.gridTargets.length == cfg.gridNx * cfg.gridNz
+          && sumRoundedGridTargets(cfg.gridTargets) > 0;
+    }
+    // Legacy upright add/thin act only with a positive per-tree target (explicit bins included).
+    if ("uprightRegions".equalsIgnoreCase(cfg.targetMode)) return cfg.targetPerTree > 0;
+    return false;
+  }
+
+  // ------------------------------------------------------------------------
+  // Event entry points
+  // ------------------------------------------------------------------------
+  /** True when the startup fill belongs inside addLeaves() (legacy, or sitePlan "withLeaves"). */
+  public static boolean startupFillRunsWithLeaves() {
+    if (!usesSitePlacementPlan()) return true;
+    return "withLeaves".equalsIgnoreCase(startupFruitPlacement);
+  }
+
+  /** Startup hook after architecture load for sitePlan "independent". */
+  public static int runStartupPlacementIfIndependent() {
+    if (!usesSitePlacementPlan()) return 0;
+    if (!"independent".equalsIgnoreCase(startupFruitPlacement)) return 0;
+    if (!main.FRUIT_CREATOR.usesVirtualFruitService()) return 0;
+    return runStartupPlacement(false);
+  }
+
+  /** STARTUP_FILL for every managed tree: imported fruit retained, gaps filled, imbalance reported. */
+  public static int runStartupPlacement(boolean dryRun) {
+    if ("off".equalsIgnoreCase(startupFruitPlacement)) {
+      println(PLACE_TAG + "[startup] startupFruitPlacement=off -> no startup fill");
+      return 0;
+    }
+    lastPlacementPlans.clear();
+    // Commit pending architecture/leaf rules so site geometry and owners are graph-live.
+    if (!dryRun) derive();
+    Cfg cfg = null;
+    try {
+      cfg = loadConfig_T2(false);
+    } catch (Throwable t) {
+      cfg = null; // compatibility: twinning grid keys absent
+    }
+    int requested = configuredScalarTarget(0);
+    java.util.List trees = placementTrees("[startup]");
+    double refX = trees.isEmpty() ? 0.0 : treeBaseRowX(((PlantBase) trees.get(0)).plantNumber);
+    int added = 0;
+    int k;
+    for (k = 0; k < trees.size(); k++) {
+      PlantBase pb = (PlantBase) trees.get(k);
+      double xOffset = (k == 0) ? 0.0 : (treeBaseRowX(pb.plantNumber) - refX);
+      PlacementPlan plan = planAndApplyTree(pb, cfg, requested, PLACE_EVENT_STARTUP_FILL, 0,
+          false, true, k == 0, xOffset, dryRun, "[startup]");
+      added += plan.applied ? plan.appliedAdds : 0;
+    }
+    addFruitsAdded += added;
+    return added;
+  }
+
+  /**
+   * sitePlan twinning. The event is resolved per tree before any addition. Fruit-stage
+   * trees get one plan that owns all fruit thinning and adding for the event (owner
+   * reference; thinning only to the effective total unless reconciliation is
+   * authorised). Flower-stage events add no fruit; flower thinning stays the legacy
+   * numeric step, which acts on the reference tree (plantNumber 1) only.
+   */
+  static FruitPruneStats runTwinningStageSitePlan(Cfg cfg, boolean dryRun, int stageId) {
+    if (cfg != null && cfg.gridMode && useAutoFitTwinningGridBoundsMode()) {
+      autoFitGridBoundsToCurrentTree(cfg, "[FruitPlanner/T" + stageId + "]");
+    }
+    String label = "[T" + stageId + "]";
+    boolean reconcileAllowed = (stageId == 1) ? spatialReconciliation_T1 : spatialReconciliation_T2;
+    lastPlacementPlans.clear();
+    FruitPruneStats statsTarget = new FruitPruneStats();
+    if (!supportedTwinningReference(cfg)) {
+      println(PLACE_TAG + "[skip] " + label + " targetMode=" + (cfg != null ? cfg.targetMode : "null")
+          + " has no valid wholeTree/gridBased/uprightRegions target -> no fruit placement or thinning");
+      return statsTarget;
+    }
+    int requested = configuredScalarTarget(stageId);
+
+    java.util.List trees = placementTrees(label);
+    double refX = trees.isEmpty() ? 0.0 : treeBaseRowX(((PlantBase) trees.get(0)).plantNumber);
+    int[] events = new int[trees.size()];
+    int k;
+    for (k = 0; k < trees.size(); k++) {
+      final int plantNo = ((PlantBase) trees.get(k)).plantNumber;
+      int nFlw = (int) count((* f:Flower, (f.plantNumber == plantNo && f.isReportable) *));
+      int nFr = (int) count((* f:FruitService, (f.plantNumber == plantNo && f.isReportable) *));
+      events[k] = resolveTwinningEvent(nFlw, nFr);
+      println(PLACE_TAG + "[event] " + label + " tree=" + plantNo
+          + " nFlowers=" + nFlw + " nFruits=" + nFr
+          + " event=" + placementEventName(events[k])
+          + " (resolved before any addition)"
+          + ((events[k] == PLACE_EVENT_TWIN_FLOWER && plantNo != 1)
+             ? " WARN flower thinning acts on plantNumber 1 only" : ""));
+    }
+
+    boolean referenceFlowerStage = false;
+    int referencePlant = -1;
+    for (k = 0; k < trees.size(); k++) {
+      PlantBase pb = (PlantBase) trees.get(k);
+      if (pb.plantNumber == 1) {
+        referencePlant = 1;
+        referenceFlowerStage = (events[k] == PLACE_EVENT_TWIN_FLOWER);
+      }
+      if (events[k] == PLACE_EVENT_TWIN_FLOWER) continue;
+      double xOffset = (k == 0) ? 0.0 : (treeBaseRowX(pb.plantNumber) - refX);
+      PlacementPlan plan = planAndApplyTree(pb, cfg, requested, PLACE_EVENT_TWIN_FRUIT, stageId,
+          reconcileAllowed, allowFruitAdding, k == 0, xOffset, dryRun, label);
+      if (plan.applied) addFruitsAdded += plan.appliedAdds;
+      statsTarget.fruitsRemoved += plan.removals.size();
+      int r;
+      for (r = 0; r < plan.removals.size(); r++) {
+        statsTarget.biomassRemoved += ((PlacementOrgan) plan.removals.get(r)).size;
+      }
+    }
+    if (!dryRun) derive();
+
+    // Flower-stage reference tree: legacy numeric flower thinning (no fruit added).
+    if (referenceFlowerStage) {
+      FruitPruneStats legacy = new FruitPruneStats();
+      if ("wholeTree".equalsIgnoreCase(cfg.targetMode)) {
+        legacy = thinToWholeTreeTarget(cfg, true, cfg.targetPerTree, dryRun,
+            "[FruitPlanner/T" + stageId + "/wholeTree]");
+      } else if ("gridBased".equalsIgnoreCase(cfg.targetMode)) {
+        legacy = thinToGridTargets(cfg, true, dryRun, "[FruitPlanner/T" + stageId + "/grid]");
+      } else if ("uprightRegions".equalsIgnoreCase(cfg.targetMode)) {
+        legacy = thinToUprightRegions(cfg, true, cfg.targetPerTree, dryRun,
+            "[FruitPlanner/T" + stageId + "/uprightRegions]");
+      }
+      statsTarget.flowersRemoved += legacy.flowersRemoved;
+      statsTarget.biomassRemoved += legacy.biomassRemoved;
+    }
+    println("[FruitPlanner/T" + stageId + "] SUMMARY (sitePlan):"
+          + " referenceTree=" + referencePlant
+          + " referencePopulation=" + (referenceFlowerStage ? "FLOWERS" : "FRUITS")
+          + " reconcileAllowed=" + reconcileAllowed
+          + " flowersRemoved=" + statsTarget.flowersRemoved
+          + " fruitsRemoved=" + statsTarget.fruitsRemoved
+          + " fruitsAdded=" + addFruitsAdded);
+    return statsTarget;
+  }
 
 
   // ------------------------------------------------------------------------

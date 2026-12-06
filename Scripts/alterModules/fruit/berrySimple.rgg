@@ -115,6 +115,18 @@ public module BerrySimple extends FruitService implements Configurable, Serializ
 		// No external or virtual-fruit backend exists for this service.
 	}
 
+	/** Dry matter (mg DM) is the only transferable state; fresh/water state stays neutral. */
+	@Override
+	public void applyFruitInitializationState(FruitService.FruitInitState s) {
+		if (s == null || !s.valid) return;
+		initializeDryMatterState(s.dryWeight_mg);
+	}
+
+	@Override
+	public void setServiceClockDays(double serviceAgeD) {
+		initializeClock(serviceAgeD);
+	}
+
 	@Override
 	FruitService initiate_pi(PlantIdentifier pi, float length_, float diameter_) {
 		loadParameters();
@@ -132,9 +144,10 @@ public module BerrySimple extends FruitService implements Configurable, Serializ
 	@Override
 	void initiate_pb(PlantBase pb, Internode parentInternode) {
 		loadParameters();
-		plantBaseID = pb.nodeID;
+		plantBaseID = pb.getId();
 		plantNumber = pb.plantNumber;
 		border = pb.border;
+		storeReproductiveInternodeOwner(parentInternode, pb.getId());
 		if (parentInternode != null) {
 			ID = parentInternode.ID;
 			order = parentInternode.order;
@@ -201,7 +214,7 @@ public module BerrySimple extends FruitService implements Configurable, Serializ
 
 	/** Potential fruit dry-matter increment (mg DM fruit-1 h-1). */
 	double calcPotentialDryMatterDemand() {
-		if (!calcCarbonAllocation || age <= 0.0
+		if (!calcCarbonAllocation || fruitServicePending || age <= 0.0
 			|| daysSinceWinterSolstice >= harvestDAWS
 			|| !finiteNonNegative(biomass)
 			|| biomass >= SIMPLE_MAX_DRY_MASS_MG) {
@@ -291,15 +304,23 @@ public module BerrySimple extends FruitService implements Configurable, Serializ
 			PlantBase pb = first((* p:PlantBase, (p.plantNumber == this.plantNumber) *));
 			if (pb != null) plantBaseID = pb.nodeID;
 		}
-		if (parentID <= 0) {
-			GrowingOrgan parentOrgan = (GrowingOrgan) first((* this (<--)+ Internode *));
-			if (parentOrgan != null) {
-				parentID = parentOrgan.nodeID;
-				parentOrgan.addChildFruitId(nodeID);
+		Internode owner = null;
+		try {
+			if (parentID > 0) {
+				Organ storedParent = getParent();
+				if (storedParent instanceof Internode) owner = (Internode) storedParent;
+			} else {
+				owner = first((* this (<--)+ Internode *));
 			}
+		} catch (RuntimeException e) {
+			// Keep legacy recovery best-effort; CTRAM retains strict owner validation.
+			owner = null;
+		}
+		if (owner != null && plantBaseID > 0L) {
+			storeReproductiveInternodeOwner(owner, plantBaseID);
 		}
 
-		if (age > 0.0) {
+		if (age > 0.0 && !fruitServicePending) {
 			delta_str = Math.max(0.0, structureDM - growthCost);
 			delta_NSC = 0.0;
 			updateCarbonStatus(delta_str, delta_NSC);

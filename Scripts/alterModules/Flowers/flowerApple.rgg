@@ -46,8 +46,10 @@ module FlowerApple extends Flower {
 		//common parameters
 		maintenanceCoff        = config.getDouble("MTNCE");
 		growthCoff             = config.getDouble("GROWTHRQ");
-		C_content              = config.getDouble("C_CONTENT", 0.46);
-		
+		// Flower dry-matter carbon fraction (mg C mg-1 DM): the fruit-service glucose convention,
+		// not leaf-carbon.C_CONTENT, so Flower -> Fruit handover carries total carbon unchanged.
+		C_content              = CARBON_FRACTION_GLUCOSE;
+
 		km_pri                 = config.getDouble("KM_PRI");
 		km_sec                 = 0;
 		km_res                 = 0;
@@ -62,10 +64,17 @@ module FlowerApple extends Flower {
 		try {
 			fruitingDaysAfterBloom = config.getDouble("fruitingDaysAfterBloom");
 		} catch (Exception e) {
-			// Compatibility fallback for legacy parameter files without this apple conversion threshold.
-			fruitingDaysAfterBloom = 30.0;
+			// Compatibility fallback for legacy parameter files; flower-local calendar days.
+			fruitingDaysAfterBloom = 34.0;
 		}
-		tm        			= floweringTD;
+		loadFruitingTimeMode(config);
+		try {
+			fruitletPeakGrowthTD = config.getDouble("fruitletPeakGrowthTD");
+		} catch (Exception e) {
+			// Compatibility fallback: legacy files keep the peak potential growth rate at bloom.
+			fruitletPeakGrowthTD = 0.0;
+		}
+		tm        			= floweringTD + resolvedPeakAfterBloomTD();
 		te        			= floweringTD + fruitingTD;
 		meanfruitletWeight  = config.getDouble("meanfruitletWeight"); 
 		CVFruitWeight 		= config.getDouble("CVFruitWeight");
@@ -76,7 +85,8 @@ module FlowerApple extends Flower {
 		dropWindowEndDaysAfterBloom = config.getDouble("dropWindowEndDaysAfterBloom", dropWindowEndDaysAfterBloom);
 		maxDailyDropFrac = config.getDouble("maxDailyDropFrac", maxDailyDropFrac);
 		waterContent 		= config.getDouble("WATER_CONTENT");
-		fruit_nor = new NormalDistribution(meanfruitletWeight, meanfruitletWeight * CVFruitWeight);
+		// Seeded run stream (reset per init) instead of the clock-seeded default generator.
+		fruit_nor = new NormalDistribution(flowerDistributionRng, meanfruitletWeight, meanfruitletWeight * CVFruitWeight);
 		
 		config.setCategoryContext("leaf-water");
 		//paragxl a list of parameters for the sensitivities of hydraulic conductance leaf to transpiration (equation 8 in Tardieu, Simonneau and Parent, Journal of Experimental Botany, 2015), amplitude of water potential (equation 7) and ABA (equation 9).		 
@@ -87,6 +97,16 @@ module FlowerApple extends Flower {
 	}
 	
 	/**
+	 * Flower-to-Fruit clock from flower-general, validated once per load in plantParameters:
+	 * calendarDays (fruitingDaysAfterBloom) or thermalDays (fruitingThermalDaysAfterBloom,
+	 * Wang-Engel thermal d after the flower's own bloom; NaN in calendarDays).
+	 */
+	void loadFruitingTimeMode(CategoryStore config) {
+		fruitingTimeMode = flowerFruitingTimeMode;
+		fruitingThermalDaysAfterBloom = flowerFruitingThermalDaysAfterBloom;
+	}
+
+	/**
 	 * Initiates the flower with parameters from a Bud object.
 	 *
 	 * @param b Bud object containing bud information.
@@ -95,6 +115,8 @@ module FlowerApple extends Flower {
 	public void initiate(ApexService a,int color, float rH, float rL) {
 		loadParameters();
 		plantNumber = a.plantNumber;
+		// The transport owner is plant-scoped, so resolve it only after copying the apex plant number.
+		bindInternodeOwnerFromApex(a);
 		border = a.border;
 		rank = a.rank;		
 		order = a.order;                                                 
@@ -115,20 +137,39 @@ module FlowerApple extends Flower {
 		this.color = color;
 		this.rH = rH;
 		this.rL = rL;
-		
+		initializeCreationState();
+	};
+
+	/**
+	 * Initial flower dry mass/carbon at biological creation from the loaded parameters,
+	 * then the once-only external initial bud-stock record of this creation event.
+	 * Requires loadParameters(); called once by initiate().
+	 */
+	public void initializeCreationState() {
 		//SPECIFIC PARAMETERS, using leaf parameters for the moment as flower is a modified leaf
 		biomass = flowerWeight;
-		
-		maxLength = Math.min(Math.max(fruit_nor.sample(), 200), 800);  //use this as biomass
-		if (printFlag) { println(" fruitlet weight: " + maxLength); }
+		initialBiomass = biomass;
+
+		// meanfruitletWeight is the mean potential terminal fruitlet dry mass (mg DM) reached at te;
+		// one draw per flower, bounded to mean +/- 3 SD and never below the flower mass.
+		double sampledTerminal = developApple.PassivePhytomerCarbon.isQuoting() ? meanfruitletWeight : fruit_nor.sample();
+		double sdTerminal = meanfruitletWeight * CVFruitWeight;
+		double lowerTerminal = Math.max(flowerWeight, meanfruitletWeight - 3.0 * sdTerminal);
+		double upperTerminal = Math.max(lowerTerminal, meanfruitletWeight + 3.0 * sdTerminal);
+		potentialTerminalBiomass = Math.min(Math.max(sampledTerminal, lowerTerminal), upperTerminal);
+		growthClockOffset = 0.0;
+		anchorPotentialTrajectory();
+		if (printFlag) { println(" fruitlet potential terminal dry mass: " + potentialTerminalBiomass); }
 		//carbon conversions
 		freshWeight = biomass/(1-waterContent);
 		carbon_total = biomass * C_content;
 		carbon_structure = carbon_total * structure_C;  //mg, amount of structure carbon
 		carbon_nonStructure = carbon_total * fNSC;    //mg, amount of starch carbon
 		fNSCtoSC = carbon_nonStructure/carbon_structure; 
-		
-	};
+		initialCarbonTotal = carbon_total;
+		// Accounting record, independent of diagnostics; repeated calls do not add another event.
+		recognizeInitialBudStock();
+	}
 	
 	@Override
 	public void initializeCarbonTransport() {
@@ -160,8 +201,7 @@ module FlowerApple extends Flower {
 				threshold = 20.0;
 			}
 			if (!Double.isNaN(tt) && !Double.isInfinite(tt) && tt >= threshold) {
-				this.hasFlowered = true;
-				this.ageDAtFlowering = this.ageD;
+				markFlowered();
 				if (this.mixedBudAppearanceDriven && this.mixedBudBloomDebugReporter && printFlag) {
 					println("[mixed-bud][flower-bloom] apex=" + this.sourceApexID
 						+ " rosetteTarget=" + this.sourceRosetteTarget
@@ -179,9 +219,8 @@ module FlowerApple extends Flower {
 			return false;
 		}
 		/* Legacy behavior for non-mixed-bud flowers or grapevine workflows. */
-		if (this.age > tm) {
-			this.hasFlowered = true;
-			this.ageDAtFlowering = this.ageD;
+		if (this.age > floweringTD) {
+			markFlowered();
 			return true;
 		}
 		return false;
@@ -189,7 +228,17 @@ module FlowerApple extends Flower {
 	@Override
 	public boolean shouldProduceFruit() {
 		if (dropped) return false;
+		if (convertedToFruit) return false; // a flower converts once even if its rewrite is still queued
 		if (!hasFlowered) return false;
+
+		if (usesThermalFruitingTime()) {
+			// Wang-Engel thermal d since this flower's own bloom (not orchard full bloom).
+			double thermalAfterBloom = thermalDaysAfterBloom();
+			if (Double.isNaN(thermalAfterBloom) || Double.isInfinite(thermalAfterBloom)) {
+				return false;
+			}
+			return thermalAfterBloom >= fruitingThermalDaysAfterBloom;
+		}
 
 		double daysAfterBloom = this.ageD - this.ageDAtFlowering;
 
@@ -201,6 +250,28 @@ module FlowerApple extends Flower {
 	}
 	
 	
+	/**
+	 * Temperature-only potential dry-matter increment (mg DM per step) from the
+	 * beta growth rate on the flower growth clock; potential growth is mass-based.
+	 */
+	@Override
+	double primaryGrowthPotential() {
+		double dt = this.age - this.age_pre;
+		if (Double.isNaN(dt) || Double.isInfinite(dt) || dt <= 0.0) return 0.0;
+		double clock = growthClock();
+		if (!(clock > 0.0) || !(te > tm) || !(tm > 0.0)) return 0.0;
+		double growth = betaGrowthRate(clock, this.maxLength, this.tm, this.te) * dt;
+		if (Double.isNaN(growth) || Double.isInfinite(growth) || growth < 0.0) growth = 0.0;
+		return growth;
+	}
+
+	/** Construction respiration on all growth carbon, including self-assimilated carbon (mg C h-1). */
+	@Override
+	void calcGrowthRespiration() {
+		double grossCarbon = Math.max(0.0, structureDM + flowerSelfAssimC);
+		growthCost = grossCarbon - retainedConstructionCarbonFromGross(grossCarbon);
+	}
+
 	//** carbon allocation calculations */
 	@Override
 	void calcLeakage(double sugarConcentration_phloem) 
@@ -212,7 +283,13 @@ module FlowerApple extends Flower {
 	void calcPTCTRAM(double cc) {
 		structureDM_SEC_PT = 0;
 		calcLeakage(cc);
-		if (dropped) {
+		// A converted flower is frozen until its queued rewrite flushes; its state was transferred.
+		// Dropped and converted flowers are inactive sinks: no stale self-assimilation either.
+		if (dropped || convertedToFruit) {
+			flowerSelfAssimC = 0;
+			carbonDemandPotential = 0;
+			carbonAllocatedActual = 0;
+			potentialGrowthDM = 0;
 			deltalength_PT = 0;
 			structureDM_PRI_PT = 0;
 			maintenanceDM_PT = 0;
@@ -221,6 +298,7 @@ module FlowerApple extends Flower {
 			return;
 		}
 		// Ensure primaryGrowthRate is valid
+		potentialGrowthDM = primaryGrowthPotential();
 		deltalength_PT = primaryGrowthRate();
 		carbonDemandPotential = C_content * growthCoff * deltalength_PT;
 		if (Float.isNaN(carbonDemandPotential) || Float.isInfinite(carbonDemandPotential)) {
@@ -238,7 +316,9 @@ module FlowerApple extends Flower {
 	
 	@Override
 	void calcUnloading(double sugarConcentration_phloem) {
-		if (dropped) {
+		if (dropped || convertedToFruit) {
+			flowerSelfAssimC = 0;
+			carbonDemandPotential = 0;
 			deltalength = 0;
 			structureDM = 0;
 			maintenanceDM = 0;
@@ -247,7 +327,7 @@ module FlowerApple extends Flower {
 			carbonAllocatedActual = 0;
 			return;
 		}
-		if (this.age < this.te) {
+		if (growthClock() < this.te) {
 			float primaryGrowth = primaryGrowthRate();
 			double growthDemand = C_content * growthCoff * primaryGrowth;
 			if (Double.isNaN(growthDemand) || Double.isInfinite(growthDemand)) growthDemand = 0;
@@ -284,6 +364,19 @@ module FlowerApple extends Flower {
 		if (Float.isNaN(unloading) || Float.isInfinite(unloading)) {
 			unloading = 0.0f;
 		}
+
+	}
+
+
+
+	/* Runtime-only hour guard; no serialized organ fields or UID changes. */
+	private static final java.util.Map carbonDropCommitSteps = new java.util.WeakHashMap();
+
+	/** Carbon stress belongs to accepted hourly physiology, never trial uptake. */
+	private void commitCarbonDropState() {
+		Integer committed = (Integer) carbonDropCommitSteps.get(this);
+		if (committed != null && committed.intValue() == step) return;
+		carbonDropCommitSteps.put(this, Integer.valueOf(step));
 if (enableCarbonLimitedFruitDrop && hasFlowered && !dropped) {
 
     double daysAfterBloom = this.ageD - this.ageDAtFlowering;
@@ -369,8 +462,6 @@ if (enableCarbonLimitedFruitDrop && hasFlowered && !dropped) {
 }
 	}
 
-
-	
 	@Override
 	void calcLoading(double sugarConcentration_phloem) {loading =  0;} 
 	
@@ -384,13 +475,13 @@ if (enableCarbonLimitedFruitDrop && hasFlowered && !dropped) {
 			this.plantBaseID = first((* p:PlantBase, (p.plantNumber == plantNumber)*)).getId();
 		}
 		
-		if (parentID <= 0) {  // Assuming 0 is an uninitialized ID
-			GrowingOrgan parentOrgan = (GrowingOrgan) first((* this (<--)+ Internode*));
-			if (parentOrgan != null) {
-				storeParentId(parentOrgan);
-				//this is based on the organ type of the current organ
-				parentOrgan.addChildFlowerId(this.getId());
-			}
+		if (parentID <= 0) {  // Compatibility path for legacy or externally constructed flowers.
+			bindInternodeOwner(resolveInternodeOwnerFromFlower());
+		} else {
+			// Re-register after XL assigns a dynamic flower its stable ID; registration is unique-protected.
+			Organ storedParent = getParent();
+			bindInternodeOwner((storedParent instanceof Internode)
+				? (Internode) storedParent : null);
 		}
         
 		//	unloading = structureDM + maintenanceDM + reserveDM;
@@ -403,8 +494,22 @@ if (enableCarbonLimitedFruitDrop && hasFlowered && !dropped) {
 		}
 		
 		
-		this.potLength = this.maxLength * betaGrowthFunction(this.age, this.tm, this.te);
-		
+		updateFlowerGrowthState();
+		commitCarbonDropState();
+	}
+
+	/**
+	 * Hourly flower dry-mass and carbon update (graph-independent).
+	 * TempLimited: dry mass is the temperature-only potential state, as for leaves.
+	 * Water/carbon-limited modes: dry mass follows accepted carbon,
+	 * delta_str = accepted phloem C + self-assimilated C - construction respiration.
+	 * A converted flower keeps the state already transferred to its fruit.
+	 */
+	public void updateFlowerGrowthState() {
+		this.potLength = this.maxLength * Math.max(0.0, potentialFraction(growthClock()) - potentialStartFraction);
+		// Converted (state transferred) and dropped flowers are inactive in every growth mode.
+		if (convertedToFruit || dropped) return;
+
 		if(organGrowthMethod.equals("TempLimited")) {
 			this.length = this.potLength;
 		} else if(organGrowthMethod.equals("TempWaterLimited")) {
@@ -417,21 +522,83 @@ if (enableCarbonLimitedFruitDrop && hasFlowered && !dropped) {
 		}
 		
 		biomass_pre = biomass; 
-		delta_str = (structureDM + flowerSelfAssimC) - growthCost; 
-		delta_NSC = maintenanceDM + reserveDM + leakage 
-						   - loading - carbonMobilizationCost - maintenanceDM_PT;
-		
-		carbon_structure = carbon_structure + delta_str;
-		carbon_nonStructure = carbon_nonStructure + delta_NSC; //-NuptakeCost
-		
-		carbon_total = carbon_structure + carbon_nonStructure;
-		biomass = carbon_total/C_content;
+		if (organGrowthMethod.equals("TempLimited")) {
+			// Potential mode (called twice per step there): state function, not an increment.
+			biomass = potentialBiomass();
+			carbon_total = biomass * C_content;
+			carbon_structure = carbon_total * structure_C;
+			carbon_nonStructure = carbon_total * fNSC;
+		} else {
+			delta_str = (structureDM + flowerSelfAssimC) - growthCost; 
+			delta_NSC = maintenanceDM + reserveDM + leakage 
+							   - loading - carbonMobilizationCost - maintenanceDM_PT;
+			
+			carbon_structure = carbon_structure + delta_str;
+			carbon_nonStructure = carbon_nonStructure + delta_NSC; //-NuptakeCost
+			
+			carbon_total = carbon_structure + carbon_nonStructure;
+			biomass = carbon_total/C_content;
+
+			cumAcceptedPhloemC += structureDM;
+			cumSelfAssimC += flowerSelfAssimC;
+			cumGrowthRespC += growthCost;
+			cumMaintRespC += maintenanceDM_PT;
+			cumMaintSuppliedC += maintenanceDM + reserveDM + leakage - loading - carbonMobilizationCost;
+		}
 		
 		freshWeight = biomass/(1 - waterContent);
 		fNSCtoSC = carbon_nonStructure/carbon_structure;
-		
 	}
+
 	
+	private Internode resolveInternodeOwnerFromApex(ApexService a) {
+		if (a == null) return null;
+		Internode owner = null;
+		try {
+			Organ storedParent = a.getParent();
+			if (storedParent instanceof Internode) return (Internode) storedParent;
+		} catch (RuntimeException e) {
+			// Fall back to the legacy graph ancestry path when stored ownership is unavailable.
+		}
+		try {
+			owner = first((* a (<--)+ sourceInternode:Internode *));
+		} catch (RuntimeException e) {
+			// A missing or not-yet-attached source apex cannot provide a transport owner.
+			owner = null;
+		}
+		return owner;
+	}
+
+	private Internode resolveInternodeOwnerFromFlower() {
+		Internode owner = null;
+		try {
+			owner = first((* this (<--)+ flowerInternode:Internode *));
+		} catch (RuntimeException e) {
+			// Preserve a closed failure for legacy graphs with no unambiguous Internode ancestor.
+			owner = null;
+		}
+		return owner;
+	}
+
+	private void bindInternodeOwnerFromApex(ApexService a) {
+		bindInternodeOwner(resolveInternodeOwnerFromApex(a));
+	}
+
+	private void bindInternodeOwner(Internode owner) {
+		if (owner == null || owner.getId() <= 0L) {
+			throw new IllegalStateException("missing Internode owner for Flower id="
+				+ this.getId() + " plantNumber=" + plantNumber);
+		}
+		if (owner.plantNumber != plantNumber) {
+			throw new IllegalStateException("Flower/Internode owner plant mismatch: flowerId="
+				+ this.getId() + " flowerPlantNumber=" + plantNumber
+				+ " ownerId=" + owner.getId()
+				+ " ownerPlantNumber=" + owner.plantNumber);
+		}
+		if (owner.plantBaseID <= 0L) owner.getPlantBaseID();
+		storeReproductiveInternodeOwner(owner, owner.plantBaseID);
+	}
+
 static double rosetteLeafLen = 0.05;   // 5 cm
 static double targetFlowerDiam = rosetteLeafLen * 0.65;   // ~3.25 cm
 

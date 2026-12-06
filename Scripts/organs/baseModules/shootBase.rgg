@@ -241,7 +241,7 @@ module ShootBase
 		phytomerTypes = new int[organSize.length];
 		int rank = 1;
 		int zone = 1;
-		float p = Math.random();
+		float p = grapevineDevelopmentRng.nextFloat(); // seeded run stream
 		while (zone == 1 && rank < phytomerTypes.length) {
 			phytomerTypes[rank] = 0;
 			if (rank == 3 && p < 0.28 ||
@@ -256,7 +256,7 @@ module ShootBase
 		}
 		while (zone == 2 && rank < phytomerTypes.length) {
 			if (phytomerTypes[rank-1] == 0) {
-				float q = Math.random();
+				float q = grapevineDevelopmentRng.nextFloat(); // seeded run stream
 				if (q > 0.43) {
 					phytomerTypes[rank] = 1;
 					zone++;

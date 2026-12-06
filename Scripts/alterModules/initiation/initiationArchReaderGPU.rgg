@@ -196,7 +196,8 @@ public class InitiationArchReaderGPU extends InitiationService {
             dens = 1 / (rowDistance * plantDistance);
 			initializeReportableFieldMetadata();
 			
-		if (isRayTracingLightMode() && Boolean.parseBoolean(ModelArgs.headless) == true && useShadingFactor  == false && (cloneX > 0 || cloneY > 0))
+			//&& Boolean.parseBoolean(ModelArgs.headless) == true
+		if (isRayTracingLightMode()  && useShadingFactor  == false && (cloneX > 0 || cloneY > 0))
             {
             	cloneFieldBase();
             }
@@ -225,14 +226,17 @@ public class InitiationArchReaderGPU extends InitiationService {
 					for (int x = -cloneLayersX; x <= cloneLayersX; x++) (
 					if (x != 0 || y != 0) ( // Check so we do not clone at the original's position
 						{ 
-							// Account for original position (tx, ty)
-							float posY = ty + y * rowDistance * nrRows; 
-							float posX = tx + x * plantDistance * nrPlants;
+							// Offsets in the row frame: x along the row (plant spacing), y across rows.
+							float posY = y * rowDistance * nrRows; 
+							float posX = x * plantDistance * nrPlants;
 						}
 						
-						// The arch-reader field already carries its row-orientation transform.
-						// Apply translation only so copied fields keep the same orientation.
-						[Translate(posX, posY, 0)  CopyFieldBase]
+						// RH(rowOrientation) is a parent of the original FieldBase, not part of the
+						// instanced subtree, so each copy must be rotated (and offset) in the same row
+						// frame as the original field. Translate-only copies are misaligned for any
+						// rowOrientation != 0 (verified by OBJ scene export, PC-TS audit 2026-10-21).
+						//[Translate(tx, ty, 0) RH(rowOrientation) Translate(posX, posY, 0)  CopyFieldBase]
+						[Translate(tx, ty, 0) RH(rowOrientation) Translate(posX, posY, 0)  CopyFieldBase]
 					)
 
 					)
@@ -317,7 +321,12 @@ class InitArchReader extends InitArch {
 			if(addBuds == true && "apple".equals(species) && "dynamicApple".equals(special_scenario)) allowStaticInitLeaves = false;
 			if(allowStaticInitLeaves == true) addLeaves();
 			if(addBuds == true) addBuds();
-			derive();  // Finalizes architectural initialization		
+			// Opt-in sitePlan "independent": startup fruit fill does not depend on addLeaves().
+			if(main.FRUIT_CREATOR.usesVirtualFruitService() && !FruitPlanner.startupFillRunsWithLeaves()) {
+				derive();
+				FruitPlanner.runStartupPlacementIfIndependent();
+			}
+			derive();  // Finalizes architectural initialization
 		} 	
 	}
 
@@ -526,7 +535,7 @@ static void readShootData()
         treeData = new XEGDataReader(PATH_INPUT, xNodeFactory);
     }
 
-    loadNodeMap(treeData, shootArchitecture_file);
+    loadShootNodeMap(treeData, shootArchitecture_file);
 }
 
 	
@@ -1246,7 +1255,7 @@ static void readShootData()
 				}
 				
 				//for species except grapevine
-				if(main.FRUIT_CREATOR.usesVirtualFruitService())
+				if(main.FRUIT_CREATOR.usesVirtualFruitService() && FruitPlanner.startupFillRunsWithLeaves())
 				{
 					FruitPlanner.addInitialAppleFruitsFromTargets(false);
 				}

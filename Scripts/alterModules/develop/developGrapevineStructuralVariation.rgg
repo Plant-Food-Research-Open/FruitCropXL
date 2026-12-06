@@ -20,10 +20,13 @@ import static budGrapevine.*;
 import static fruitBase.*;
 import static fieldBase.*;
 import static shootBase.*;
+import static developGrapevine.*;
+import static developApple.*;
 
 public class DevelopGrapevineStructuralVariation extends DevelopService {
 	public void develop() {
 		boolean newShootAppeared = false;
+		DynamicGrapevineOwnership.beginDevelopPass();
 		[
 		/**
 		 * Rule for bud burst.
@@ -76,6 +79,8 @@ public class DevelopGrapevineStructuralVariation extends DevelopService {
 		// produce vegetative phtyomer
 		a:ApexService, (useStaticArc == false && a.shouldProducePhytomer() == true) ==>
 			{
+				Internode preparedInternode = DevelopApple.birthInternode(a);
+				Petiole preparedPetiole = DevelopApple.birthPetiole(a);
 				ShootBase sb;
 				BudCreator budCreator = new BudCreator(species);
 				BudService bud = budCreator.createBud();
@@ -90,9 +95,9 @@ public class DevelopGrapevineStructuralVariation extends DevelopService {
 				{sb = first((* s:ShootBase, (s.isBaseOf(a)) *));}
 			)
 			
-			i:Internode jt:Joint 
+			i:preparedInternode jt:Joint
 			{ 
-				i.initiate_apex(a); jt.initiate(i); 
+				if (!passivePhytomerBirth) i.initiate_apex(a); DynamicGrapevineOwnership.captureInternode(i, a); jt.initiate(i);
 				//add variations to the internode length
 				//needs to fix
 				i.length = sb.normalizedLength * i.length;
@@ -100,24 +105,27 @@ public class DevelopGrapevineStructuralVariation extends DevelopService {
 			}
 			RU(sb.getInternodeAngle(a.rank))
 			if(a.shouldProduceBunch() == true) (
-				[RH(180) be:main.FRUIT_CREATOR.createFruit() {be.initiate_apex(a);}]
+				[RH(180) be:DevelopApple.birthBunch(a) {be.initiate_apex(a); DynamicGrapevineOwnership.captureChild(be, i, a);}]
 			)
 			//[ b:Bud l:Leaf]
-			[b1:bud { b1.initiate(i,0); println("internode rank " + i.rank);}]
+			[b1:bud { b1.initiate(i,0); DynamicGrapevineOwnership.captureChild(b1, i, a); println("internode rank " + i.rank);}]
 			[
 			RG() RU(180) // Make z axis vertical
 			RH(sb.getPetioleRotation(a.rank))
 			RU(sb.getPetioleDeclination(a.rank))
-			pt:Petiole
+			pt:preparedPetiole
 			//AdjustLU make the rotated local x-axis (the turtle's left axis) is horizontal
-			{pt.initiate_apex(a);}
+			{if (!passivePhytomerBirth) pt.initiate_apex(a); DynamicGrapevineOwnership.captureChild(pt, i, a);}
 			RH(180)
 			jm:JMidrib(sb.getLeafDeclination(a.rank))
 			for (int m = 0; m < leafShape.polyleaf[0].length; m++) (
-				[lf:Leaf]
+				{ Leaf preparedLeaf = DevelopApple.birthLeaf(a, m); }
+				[lf:preparedLeaf]
 				{
-					lf.initiate_apex(a);
+					if (!passivePhytomerBirth) lf.initiate_apex(a); else {lf.calcLeafRH(); lf.TT_birth=lf.getPlantBase().ageGdd;}
+					DynamicGrapevineOwnership.captureChild(lf, i, a);
 					lf.fid = m;
+					lf.initializePPFDHistoryFromPrecedingLeaf();
 					lf.area = leafShape.calcLeafPolygonArea(lf.length, lf.width, lf.fid);
 					jm.initiate(lf);
 				}
@@ -125,6 +133,7 @@ public class DevelopGrapevineStructuralVariation extends DevelopService {
 			]
 			a 
 			{
+				PassivePhytomerCarbon.commit(a);
 				a.increment();
 				if (printFlag) { println("New Phytomer" + a.rank); }
 				newShootAppeared = true;
@@ -155,5 +164,7 @@ public class DevelopGrapevineStructuralVariation extends DevelopService {
 		
 		// ignore
 		temp ==> temp;
-	]}
+	]
+	DynamicGrapevineOwnership.finalizeAfterGraphFlush();
+	}
 }

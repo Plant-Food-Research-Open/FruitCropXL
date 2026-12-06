@@ -23,6 +23,7 @@ import static fineRoot.*;
 import static structuralRoot.*;
 
 class RootWaterCandidate {
+	int clampedLayers;
 	double xylemWaterPotential;
 	double ABA;
 	double meanWaterPotential;
@@ -1124,7 +1125,7 @@ void calcfluxAllocation() {
 				if (isBad(abaCandidate) || abaCandidate <= 0.0) abaCandidate = 20.0;
 
 				double ampliCandidate = candidateRootAmplitude(rt);
-				double grCircadCandidate = (cos((hourOfDay - sunriseTime) * PI / 12) * ampliCandidate) * rt.Taucircadgr * safeRootProp;
+				double grCircadCandidate = (cos(hoursSinceContinuousSunrise() * PI / 12) * ampliCandidate) * rt.Taucircadgr * safeRootProp;
 				if (isBad(grCircadCandidate)) grCircadCandidate = 0.0;
 				double safeGrmin = Math.max(positiveOr(rt.Grmin, 1e-12), 1e-12);
 				double safeGrmax = Math.max(positiveOr(rt.Grmax, safeGrmin), safeGrmin);
@@ -1135,7 +1136,9 @@ void calcfluxAllocation() {
 				double grCandidate = clampDouble(baseGr * Math.max(0.05, 1.0 + grABACandidate), safeGrmin, safeGrmax);
 				if (isBad(grCandidate) || grCandidate <= 0.0) grCandidate = safeGrmin;
 
-			double rootXylemPsi = Math.max(-3.5, rootSurfacePsi - layerWaterFlux / grCandidate);
+			double unconstrainedPsi = rootSurfacePsi - layerWaterFlux / grCandidate;
+            if (layerWaterFlux > 0.0 && unconstrainedPsi < -3.5) c.clampedLayers++;
+            double rootXylemPsi = Math.max(-3.5, unconstrainedPsi);
 			if (Double.isNaN(rootXylemPsi) || Double.isInfinite(rootXylemPsi)) continue;
 
 			c.meanWaterPotential += rootXylemPsi * (1.0 / frIDs.length);
@@ -1152,7 +1155,115 @@ void calcfluxAllocation() {
 		return c;
 	}
 
+	/** Gravitational potential per metre of rise, MPa m-1 (rho_w * g). */
+	static final double WATER_GRAVITY_MPA_PER_M = 0.00981;
+
+	/** Collar (root boundary) potential of the last current-hour split, MPa; NaN if none. */
+	transient double lastCollarPotential = Double.NaN;
+	/** Layers whose committed root potential hit the -3.5 MPa clamp, and the uptake they
+	 * could not deliver at that limit (mg H2O s-1), for the last commit. */
+	transient int rootClampedLayers = 0;
+	transient double rootUnmetSupplyMgPerS = 0.0;
+
+	/**
+	 * Uptake-only parallel root paths sharing one collar: q_i = K_i * max(0, e_i - psi_c)
+	 * with sum(q_i) = Q. e_i is the layer's effective soil potential (MPa, gravity
+	 * included), K_i its conductance (mg s-1 MPa-1), Q the total root flux (mg s-1).
+	 * Solved directly by removing layers that would draw nothing (each removal raises
+	 * psi_c, so the loop ends within n passes). Q <= 0 returns the zero-flow limit, the
+	 * highest effective potential of a conducting layer, with zero fluxes. Returns NaN
+	 * when no layer conducts; q receives the layer fluxes.
+	 */
+	static double solveCollarPotential(double[] K, double[] e, double Q, double[] q) {
+		int n = K.length;
+		boolean[] active = new boolean[n];
+		boolean any = false;
+		double highest = Double.NEGATIVE_INFINITY;
+		for (int i = 0; i < n; i++) {
+			q[i] = 0.0;
+			active[i] = K[i] > 0.0 && !Double.isNaN(K[i]) && !Double.isInfinite(K[i])
+				&& !Double.isNaN(e[i]) && !Double.isInfinite(e[i]);
+			if (active[i]) { any = true; highest = Math.max(highest, e[i]); }
+		}
+		if (!any || isBad(Q)) return Double.NaN;
+		if (!(Q > 0.0)) return highest;
+        // Work relative to the wettest head. Subtracting nearly equal absolute
+        // potentials loses tiny Q and corrupts q/J; this is the same active-path
+        // solution in translated coordinates, with no fraction renormalisation.
+        double delta=Double.NaN;
+        for (int pass=0;pass<=n;pass++) {
+            double sumK=0.0,sumOffset=0.0;
+            for(int i=0;i<n;i++) if(active[i]) {sumK+=K[i];sumOffset+=K[i]*(e[i]-highest);}
+            if (isBad(sumK) || sumK<=0.0 || isBad(sumOffset)) return Double.NaN;
+            delta=(sumOffset-Q)/sumK;
+            if (isBad(delta)) return Double.NaN;
+            boolean removed=false;
+            for(int i=0;i<n;i++) if(active[i] && e[i]-highest<=delta) {active[i]=false;removed=true;}
+            if(!removed) break;
+        }
+        for(int i=0;i<n;i++) q[i]=active[i] ? K[i]*((e[i]-highest)-delta) : 0.0;
+        return highest+delta;
+	}
+
+	/**
+	 * Current-hour split of a total root flux J (mg H2O s-1) between soil layers from the
+	 * hydraulic balance above, instead of last hour's per-layer gradients. Per layer:
+	 * K_i = alpha_i / (Rsp_i + 1/Gr_i), with Rsp from the current soil and Gr from the last
+	 * committed hour (slow regulation, one-hour lag), and Feddes alpha on the wet side only
+	 * (as in FineRoot.calcWaterUptake); e_i = psi_soil,i - rho_w g * depth_i, depth at the
+	 * layer centre below the collar. At J = 0 the wettest effective layer gets the share.
+	 * Returns fractions summing to 1, or null when no layer conducts.
+	 */
+	double[] currentHourFluxFractions(double J) {
+		int n = (frIDs == null) ? 0 : frIDs.length;
+		if (n == 0) return null;
+		java.util.HashMap thickness = new java.util.HashMap();
+		int maxLayer = -1;
+		for (int i = 0; i < n; i++) {
+			Soil soil = getSoilAt(i);
+			if (soil == null || soil.layer < 0) continue;
+			Integer key = Integer.valueOf(soil.layer);
+			if (!thickness.containsKey(key)) thickness.put(key, Double.valueOf(isBad(soil.length) ? 0.0 : Math.max(0.0, soil.length)));
+			maxLayer = Math.max(maxLayer, soil.layer);
+		}
+		double[] layerTop = new double[maxLayer + 2];
+		for (int l = 0; l <= maxLayer; l++) {
+			Double t = (Double) thickness.get(Integer.valueOf(l));
+			layerTop[l + 1] = layerTop[l] + (t == null ? 0.0 : t.doubleValue());
+		}
+		double[] K = new double[n], e = new double[n], q = new double[n];
+		for (int i = 0; i < n; i++) {
+			FineRoot rt = getFineRootAt(i);
+			Soil soil = getSoilAt(i);
+			if (rt == null || soil == null || isBad(soil.waterPotential)) continue;
+			double psiSoil = soil.waterPotential;
+			double alpha = (psiSoil > soil.h2) ? calcAlpha(psiSoil, soil.h1, soil.h2, soil.h3, soil.h4) : 1.0;
+			double relativeRSR = (relative_RSR != null && i < relative_RSR.length) ? relative_RSR[i] : 1.0;
+			double rsp = candidateRsp(rt, soil, relativeRSR);
+			double gr = (isBad(rt.Gr) || rt.Gr <= 0.0) ? Math.max(positiveOr(rt.Grmin, 1e-12), 1e-12) : rt.Gr;
+			double resistance = rsp + 1.0 / gr;
+			K[i] = (resistance > 0.0 && !isBad(resistance) && !isBad(alpha)) ? Math.max(0.0, alpha) / resistance : 0.0;
+			double depth = (soil.layer >= 0 && soil.layer <= maxLayer)
+				? layerTop[soil.layer] + 0.5 * Math.max(0.0, isBad(soil.length) ? 0.0 : soil.length) : 0.0;
+			e[i] = psiSoil - WATER_GRAVITY_MPA_PER_M * depth;
+		}
+		double psi = solveCollarPotential(K, e, J, q);
+		if (isBad(psi)) return null;
+		double[] fractions = new double[n];
+		if (J > 0.0) {
+			for (int i = 0; i < n; i++) fractions[i] = q[i] / J;
+		} else {
+			int wettest = -1;
+			for (int i = 0; i < n; i++) if (K[i] > 0.0 && (wettest < 0 || e[i] > e[wettest])) wettest = i;
+			fractions[wettest] = 1.0;
+		}
+		lastCollarPotential = psi;
+		return fractions;
+	}
+
 	void commitXylemWaterPotentialCandidate(double plantWaterFlux, double[] fluxFractions) {
+		rootClampedLayers = 0;
+		rootUnmetSupplyMgPerS = 0.0;
 		weightedMeanWaterPotential = 0.0;
 		meanWaterPotential = 0.0;
 		meanABA = 0.0;
@@ -1204,7 +1315,7 @@ void calcfluxAllocation() {
 
 					double safeGrmin = Math.max(positiveOr(rt.Grmin, 1e-12), 1e-12);
 				double safeGrmax = Math.max(positiveOr(rt.Grmax, safeGrmin), safeGrmin);
-				rt.Grcircad = (cos((hourOfDay - sunriseTime) * PI / 12) * rt.ampli[d]) * rt.Taucircadgr * safeRootProp;
+				rt.Grcircad = (cos(hoursSinceContinuousSunrise() * PI / 12) * rt.ampli[d]) * rt.Taucircadgr * safeRootProp;
 				if (isBad(rt.Grcircad)) rt.Grcircad = 0.0;
 				rt.Grtranspi = clampDouble(rt.Tautranspigr * layerWaterFlux, safeGrmin, safeGrmax);
 				rt.GrABA = clampDouble(rt.TauABAgr * log(positiveOr(rt.ABA, 20.0) / 20.0) * safeRootProp, -0.95, 10.0);
@@ -1213,7 +1324,16 @@ void calcfluxAllocation() {
 				rt.Gr = clampDouble(baseGr * Math.max(0.05, 1.0 + rt.GrABA), safeGrmin, safeGrmax);
 				if (isBad(rt.Gr) || rt.Gr <= 0.0) rt.Gr = safeGrmin;
 			rt.Ka = rt.Gr;
-			rt.waterPotential = Math.max(-3.5, rt.waterPotentialRootSurface - layerWaterFlux / rt.Gr);
+			double unclampedRootPotential = rt.waterPotentialRootSurface - layerWaterFlux / rt.Gr;
+			// Same predicate as the trial: a zero-flow layer held at -3.5 MPa has no unmet supply.
+			if (layerWaterFlux > 0.0 && unclampedRootPotential < -3.5) {
+				// The clamp does not close the flux-resistance balance: report the supply the
+				// layer could not deliver at the -3.5 MPa limit instead of hiding it.
+				rootClampedLayers++;
+				double deliverable = Math.max(0.0, (soil.waterPotential + 3.5) / (rt.Rsp + 1.0 / rt.Gr));
+				if (!isBad(deliverable)) rootUnmetSupplyMgPerS += Math.max(0.0, layerWaterFlux - deliverable);
+			}
+			rt.waterPotential = Math.max(-3.5, unclampedRootPotential);
 
 			if (Double.isNaN(rt.waterPotential) || Double.isInfinite(rt.waterPotential)) continue;
 			meanWaterPotential += rt.waterPotential * (1.0 / frIDs.length);
@@ -1943,14 +2063,27 @@ public boolean isWaterLogging() {
     }
 
     for (int i = 0; i < slIDs.length; i++) {
+        // Same root-bearing domain as calcmeanAlpha: a saturated slot without a declared
+        // fine root cannot switch the canopy to the waterlogged law while alpha ignores it.
+        if (!rootBearingFeddesSlot(i)) continue;
         Soil soil = getSoilAt(i);
-
-        if (soil != null && soil.waterPotential > soil.h2) {
-            return true; // Found a waterlogged layer
+        if (soil.waterPotential > soil.h2) {
+            return true; // Found a waterlogged rooted layer
         }
     }
 
     return false; // No waterlogging detected
+}
+
+/** Root-bearing slot shared by the waterlogging trigger and the Feddes weighting: a resolved
+ * fine root with a positive finite declared share in a resolved soil slot. A rooted layer
+ * whose alpha is zero (saturated, non-conducting) remains in the domain. */
+boolean rootBearingFeddesSlot(int i) {
+    if (frIDs == null || i < 0 || i >= frIDs.length) return false;
+    FineRoot fr = getFineRootAt(i);
+    Soil soil = getSoilAt(i);
+    return fr != null && soil != null && !Double.isNaN(fr.fiRootProportion)
+        && !Double.isInfinite(fr.fiRootProportion) && fr.fiRootProportion > 0.0;
 }
 
 
@@ -1972,10 +2105,9 @@ double calcmeanAlpha() {
     meanSoilWaterPotential = 0.0;
 
     for (int i = 0; frIDs != null && i < frIDs.length; i++) {
-        FineRoot fr = getFineRootAt(i);
-        Soil soil = getSoilAt(i);
-
-        if (fr != null && soil != null) {
+        if (rootBearingFeddesSlot(i)) {
+            FineRoot fr = getFineRootAt(i);
+            Soil soil = getSoilAt(i);
             double alpha = calcAlpha(soil.waterPotential, soil.h1, soil.h2, soil.h3, soil.h4);
             weightedAlpha += alpha * fr.fiRootProportion;
             meanSoilWaterPotential += soil.waterPotential * fr.fiRootProportion;

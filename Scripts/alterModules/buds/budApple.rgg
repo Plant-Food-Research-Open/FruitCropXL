@@ -16,6 +16,8 @@ import static shoot.*;
 import static interfaces.*;
 import static phenology.*;
 import static budBase.*;
+import static diagnosticTables.*;
+import static developApple.*;
 import org.apache.commons.math3.distribution.*;
 import io.github.fruitcropxl.config.params.groups.*;
 import io.github.fruitcropxl.config.params.structures.*;
@@ -703,7 +705,8 @@ int clampInt(int x, int lo, int hi){ return (x<lo)?lo:((x>hi)?hi:x); }
  * @return total node count ≥ 1
  */
 int sampleTotalNodes_Gamma(double shape, double scale) {
-    GammaDistribution gd = new GammaDistribution(shape, scale);
+    // Seeded run stream (reset in main.resetModelRandomStreams()); was the clock-seeded default generator.
+    GammaDistribution gd = new GammaDistribution(budDistributionRng, shape, scale);
     int k = (int)Math.round(gd.sample());
     return clampInt(k, 1, MAX_TOTAL);
 }
@@ -1519,9 +1522,10 @@ int[] normalizeForAttachmentCapacity(int[] allocIn, int minGap, int startNode) {
 	boolean isTerminalBudByGraph(Internode itn) {
 		if (itn == null) {
 			return false;
-		} else {
-			return(itn.getChildInternodeCount() == 0);
 		}
+		Internode graphChild = first((* itn --> liveChild:Internode *));
+		if (graphChild != null) return false;
+		return !itn.hasLiveChildInternode();
 	}
 
 	/**
@@ -1813,8 +1817,25 @@ module ApexApple extends ApexService
 	public long parentAxisApexID = 0L;
 	/** Last external simulation step that emitted a phytomer from this apex (-). */
 	public int lastPhytomerEmissionStep = -1;
+	/** Last step/rank written to the optional bourse scheduling audit. */
+	public int lastPhytomerAuditStep = -1;
+	public int lastPhytomerAuditRank = -1;
 	/** External simulation step when this apex instance was created from a bud or parent apex. */
 	public int birthStep = -1;
+	/** True when this bourse apex uses explicit preformation/initiation/appearance state. */
+	public boolean explicitBourseDevelopment = false;
+	/** Bourse phytomer primordia already initiated before spring axis growth (-). */
+	public int preformedPhytomerCount = 0;
+	/** Total bourse phytomer primordia initiated so far, including preformed ranks (-). */
+	public int initiatedPhytomerCount = 0;
+	/** Total bourse phytomers emitted visibly into the graph so far (-). */
+	public int appearedPhytomerCount = 0;
+	private transient boolean pendingBourseInitiationDue = false;
+	private transient boolean pendingBoursePrimordiumExists = false;
+	private transient boolean pendingBourseAppearanceDue = false;
+	/** Originating mixed-bud ages retained across the parent-to-bourse handoff. */
+	public double originBudAgeBeforeBurst = Double.NaN;
+	public double originBudAgeAtBurst = Double.NaN;
 	
 	
 
@@ -1981,6 +2002,92 @@ module ApexApple extends ApexService
 	 */
 	public void markPhytomerProducedThisStep() {
 		this.lastPhytomerEmissionStep = step;
+		if ("bourseShoot".equals(this.shootType) && this.explicitBourseDevelopment) {
+			this.appearedPhytomerCount = Math.max(this.appearedPhytomerCount, this.rank);
+			writePhytomerScheduleAudit(phyllochron, safeShootGrowthDelay(),
+				this.pendingBourseInitiationDue, this.pendingBoursePrimordiumExists,
+				this.pendingBourseAppearanceDue, true, "emitted");
+		}
+	}
+
+	/** Configure developmental state without creating invisible graph organs. */
+	public void configureBourseDevelopmentState(boolean explicitMode, int configuredPreformedCount) {
+		this.explicitBourseDevelopment = explicitMode;
+		int cap = Math.max(1, this.phytomerNumber);
+		int safeCount = Math.max(0, configuredPreformedCount);
+		if (safeCount > cap) safeCount = cap;
+		this.preformedPhytomerCount = explicitMode ? safeCount : 0;
+		this.initiatedPhytomerCount = explicitMode ? safeCount : 0;
+		this.appearedPhytomerCount = 0;
+	}
+
+	/** Non-negative growth delay in the active thermal-age unit. */
+	public float safeShootGrowthDelay() {
+		return (Float.isNaN(this.shootGrowthDelay) || this.shootGrowthDelay < 0f)
+			? 0f : this.shootGrowthDelay;
+	}
+
+	/** Thermal development age since bourse activation and completion of growth delay. */
+	public double bourseDevelopmentAge() {
+		double elapsed = this.thermalTimeSinceBudBurst() - safeShootGrowthDelay();
+		if (Double.isNaN(elapsed) || Double.isInfinite(elapsed)) return 0.0;
+		return Math.max(0.0, elapsed);
+	}
+
+	/** Next neoformed-primordium initiation threshold, relative to spring growth start. */
+	public double nextBourseInitiationThreshold() {
+		if (!this.explicitBourseDevelopment) return Double.NaN;
+		int cap = Math.max(1, this.phytomerNumber);
+		if (this.initiatedPhytomerCount >= cap) return Double.NaN;
+		double cadence = Math.max(0.05, plastochron);
+		int nextNeoformedIndex = this.initiatedPhytomerCount - this.preformedPhytomerCount + 1;
+		if (nextNeoformedIndex < 1) nextNeoformedIndex = 1;
+		return nextNeoformedIndex * cadence;
+	}
+
+	/** Whether at least one not-yet-recorded neoformed primordium threshold is due. */
+	public boolean isBourseInitiationDue() {
+		double threshold = nextBourseInitiationThreshold();
+		return !Double.isNaN(threshold) && this.bourseDevelopmentAge() >= threshold;
+	}
+
+	/**
+	 * Advance neoformed primordium state arithmetically and cap it by the shoot plan.
+	 * No graph nodes are created here.
+	 */
+	public void updateBoursePrimordiumInitiation() {
+		if (!this.explicitBourseDevelopment || !"bourseShoot".equals(this.shootType)) return;
+		int cap = Math.max(1, this.phytomerNumber);
+		double cadence = Math.max(0.05, plastochron);
+		int neoformedDue = (int) Math.floor((this.bourseDevelopmentAge() + 1.0e-12) / cadence);
+		if (neoformedDue < 0) neoformedDue = 0;
+		int target = this.preformedPhytomerCount + neoformedDue;
+		if (target > cap) target = cap;
+		if (target > this.initiatedPhytomerCount) this.initiatedPhytomerCount = target;
+	}
+
+	/** Whether a primordium exists for the requested bourse rank. */
+	public boolean boursePrimordiumExistsForRank(int requestedRank) {
+		if (!this.explicitBourseDevelopment) return true;
+		return requestedRank > 0 && requestedRank <= this.initiatedPhytomerCount;
+	}
+
+	/** Whether the requested bourse rank has reached its visible-appearance threshold. */
+	public boolean bourseAppearanceDueForRank(int requestedRank) {
+		double cadence = Math.max(0.05, phyllochron);
+		return requestedRank > 0 && this.bourseDevelopmentAge() >= requestedRank * cadence;
+	}
+
+	/** Diagnostic/development class for one apple phytomer rank. */
+	public String appleDevelopmentClassForRank(int requestedRank) {
+		if (this.shouldProduceFlower) return "rosette";
+		if ("bourseShoot".equals(this.shootType)) {
+			if (!this.explicitBourseDevelopment) return "bourseLegacy";
+			return requestedRank <= this.preformedPhytomerCount
+				? "boursePreformed" : "bourseNeoformed";
+		}
+		if (requestedRank <= earlyVegetativeLeafCount) return "earlyVegetative";
+		return "normalVegetative";
 	}
     
 	
@@ -2036,6 +2143,22 @@ module ApexApple extends ApexService
 		loadParameters();
 		plantNumber = b.plantNumber;
 		border = b.border;
+		// The bud's graph attachment is the first shoot internode's hydraulic parent.
+		// Keep this separate from parentAxisApexID (architectural lineage only).
+		Internode attachment = null;
+		try {
+			attachment = parentInternodeForBud(b);
+		} catch (RuntimeException e) {
+			attachment = null;
+		}
+		if (attachment != null) {
+			attachment.getPlantBaseID();
+			this.bindApexInternodeOwner(attachment);
+		} else {
+			// Legacy detached buds retain unset ownership for explicit develop diagnostics.
+			this.plantBaseID = 0L;
+			this.clearApexInternodeOwner("Apple bud attachment unresolved");
+		}
 		//when initiating from bud, a new apex appears. 
 		//by default i use rank as the rank counting from the shoot it is growing
 		rank = 1;		
@@ -2087,7 +2210,10 @@ module ApexApple extends ApexService
 		this.mixedBudFlowerAppearanceAgeGdd = Double.NaN;
 		this.mixedBudBloomDelayAfterAppearance = Double.NaN;
 		this.parentAxisApexID = (b instanceof BudAppleService) ? ((BudAppleService) b).parentAxisApexID : 0L;
+		this.originBudAgeBeforeBurst = b.age_pre;
+		this.originBudAgeAtBurst = b.age;
 		this.lastPhytomerEmissionStep = -1;
+		this.configureBourseDevelopmentState(false, 0);
 		
 		if (printFlag) { 
 			println("shootType " + shootType + " shouldProduceFlower " + shouldProduceFlower);
@@ -2222,6 +2348,18 @@ module ApexApple extends ApexService
 		loadParameters();
 		plantNumber = a.plantNumber;
 		border = a.border;
+		// A bourse starts from the mixed-bud spur, not the parent apex ID. Resolve through the
+		// Apex owner accessor so a spur Internode pending graph indexing is not reported missing.
+		Organ parentAttachment = a.resolveLiveApexInternodeOwner();
+		if (parentAttachment instanceof Internode) {
+			Internode spur = (Internode) parentAttachment;
+			spur.getPlantBaseID();
+			this.bindApexInternodeOwner(spur);
+		} else {
+			// Legacy detached apices are diagnosed when their first organ is emitted.
+			this.plantBaseID = 0L;
+			this.clearApexInternodeOwner("Apple bourse attachment unresolved");
+		}
 		//when initiating from bud, a new apex appears. 
 		//by default i use rank as the rank counting from the shoot it is growing
 		//reset to 1 as I want the bourse shoot leaf to count from 1 to maxPhytomer
@@ -2253,6 +2391,10 @@ module ApexApple extends ApexService
 		this.mixedBudFlowerAppearanceAgeGdd = Double.NaN;
 		this.mixedBudBloomDelayAfterAppearance = Double.NaN;
 		this.parentAxisApexID = a.getId();
+		if (a instanceof ApexApple) {
+			this.originBudAgeBeforeBurst = ((ApexApple) a).originBudAgeBeforeBurst;
+			this.originBudAgeAtBurst = ((ApexApple) a).originBudAgeAtBurst;
+		}
 		this.lastPhytomerEmissionStep = -1;
 		this.totalNodes = safeChildPlan.totalNodes;
 		this.phytomerNumber = Math.max(1, safeChildPlan.mainNodesPlanned);
@@ -2265,6 +2407,12 @@ module ApexApple extends ApexService
 		this.nodeAllocation = AppleShootPlan.copyIntArray(safeChildPlan.nodeAllocation);
 		this.isSpur = safeChildPlan.isSpur;
 		this.potentialLength = safeChildPlan.potentialLength;
+		this.configureBourseDevelopmentState(
+			boursePreformedPhytomerCountConfigured, boursePreformedPhytomerCount);
+		if (this.explicitBourseDevelopment) {
+			// Explicit preformation replaces the historical one-plastochron age offset.
+			this.age = 0.0;
+		}
 		if (printFlag || debug) {
 			println("[mixed-bud][bourse] parentApex=" + a.getId()
 				+ " attachRank=" + attachRank
@@ -2309,6 +2457,7 @@ module ApexApple extends ApexService
 	{ 
 		plantNumber = pb.plantNumber;
 		border = pb.border;
+		this.cacheApexPlantBase(pb);
 		rank = i+1;
 		nodeNumber = k; 
 		cordonNumber = l;
@@ -2330,8 +2479,158 @@ module ApexApple extends ApexService
 	 *
 	 * @return {@code true} when the next phytomer should be produced now
 	 */
-	boolean shouldProducePhytomer() {
+	private void writePhytomerScheduleAudit(double nodeCadence, float delay,
+		boolean initiationDue, boolean primordiumExists, boolean appearanceDue,
+		boolean emitted, String decision) {
+		if (!outputAppleDevelopmentDiagnostics || !"bourseShoot".equals(this.shootType)) return;
+		if (this.lastPhytomerAuditStep == step && this.lastPhytomerAuditRank == this.rank) return;
+		this.lastPhytomerAuditStep = step;
+		this.lastPhytomerAuditRank = this.rank;
+
+		ApplePhytomerScheduleDiagnosticOutputData row = new ApplePhytomerScheduleDiagnosticOutputData();
+		row.step = step;
+		row.timestamp = timestamp;
+		row.year = year;
+		row.dayOfYear = dayOfYear;
+		row.hourOfDay = hourOfDay;
+		row.plantNumber = this.plantNumber;
+		row.fieldInstanceId = this.fieldInstanceId;
+		row.apexId = this.getId();
+		row.parentAxisApexId = this.parentAxisApexID;
+		row.shootType = this.shootType;
+		row.Ta = Ta;
+		row.WE_response = wangEngelTempFunction(Ta, MIN_TEMP, OPT_TEMP, MAX_TEMP, REFTMP);
+		row.deltaAge = row.WE_response * DT;
+		row.apexAge = this.age;
+		row.apexBirthAge = this.birthAge;
+		row.originBudAgeBeforeBurst = this.originBudAgeBeforeBurst;
+		row.originBudAgeAtBurst = this.originBudAgeAtBurst;
+		row.shootGrowthDelay = delay;
+		row.rank = this.rank;
+		row.nodeCadence = nodeCadence;
+		row.rankTimesNodeCadence = this.rank * nodeCadence;
+		row.due = primordiumExists && appearanceDue;
+		row.phytomerEmitted = emitted;
+		row.decision = decision;
+		row.developmentMode = this.explicitBourseDevelopment ? "explicit" : "legacyFallback";
+		row.bourseDevelopmentAge = this.explicitBourseDevelopment
+			? this.bourseDevelopmentAge() : Math.max(0.0, this.age - delay);
+		row.plastochron = plastochron;
+		row.phyllochron = phyllochron;
+		row.boursePreformedPhytomerCount = this.preformedPhytomerCount;
+		row.initiatedPhytomerCount = this.initiatedPhytomerCount;
+		row.appearedPhytomerCount = emitted
+			? Math.max(this.appearedPhytomerCount, this.rank) : this.appearedPhytomerCount;
+		row.plannedNodeCount = this.phytomerNumber;
+		row.nextInitiationThreshold = this.nextBourseInitiationThreshold();
+		row.nextAppearanceThreshold = this.rank * Math.max(0.05, phyllochron);
+		row.primordiumExistsForCurrentRank = primordiumExists;
+		row.initiationDue = initiationDue;
+		row.appearanceDue = appearanceDue;
+		row.developmentClass = this.appleDevelopmentClassForRank(this.rank);
+		DiagnosticTableCoordinator.writeApplePhytomerSchedule(row);
+	}
+
+	/** Expansion age at committed visible leaf birth, never axis/primordium age.
+	 * Keep the scheduler's existing rank thresholds (including legacy cadence).
+	 * A funding/queue delay does not age a leaf before it exists in the graph.
+	 * Only a threshold crossed during this thermal step contributes overshoot.
+	 */
+	public double visibleLeafAgeAtBirth() {
+		boolean bourse = "bourseShoot".equals(this.shootType);
+		double cadence = plastochron;
+		if (bourse && this.explicitBourseDevelopment) cadence = Math.max(0.05, phyllochron);
+		if (this.shouldProduceFlower || (!bourse && this.rank <= earlyVegetativeLeafCount)) {
+			double fastCadence = rosettePhyllochronFactor * phyllochron;
+			if (!(Double.isNaN(fastCadence) || Double.isInfinite(fastCadence) || fastCadence <= 0.0))
+				cadence = fastCadence;
+		}
+		cadence = Math.max(0.05, cadence);
+		double elapsed = this.age - safeShootGrowthDelay();
+		double threshold = this.rank * cadence;
+		if (bourse && this.explicitBourseDevelopment) {
+			elapsed = this.bourseDevelopmentAge();
+			// A neoformed leaf cannot appear before its primordium exists.
+			double initiationThreshold = Math.max(0, this.rank - this.preformedPhytomerCount)
+				* Math.max(0.05, plastochron);
+			threshold = Math.max(threshold, initiationThreshold);
+		}
+		return visibleLeafStepOvershoot(elapsed, threshold, this.age - this.age_pre);
+	}
+
+	/** Pure helper: old pending events start at actual appearance (age zero). */
+	public static double visibleLeafStepOvershoot(double elapsed, double threshold, double thermalStep) {
+		if (Double.isNaN(elapsed) || Double.isInfinite(elapsed)
+			|| Double.isNaN(threshold) || Double.isInfinite(threshold)
+			|| Double.isNaN(thermalStep) || Double.isInfinite(thermalStep) || thermalStep <= 0.0)
+			return 0.0;
+		double overshoot = elapsed - threshold;
+		if (overshoot < 0.0 || overshoot >= thermalStep) return 0.0;
+		return overshoot;
+	}
+
+	boolean shouldProducePhytomer() { return evaluatePhytomerDue(true); }
+
+    /** Read-only next-event description shared by funding and the birth scheduler. */
+    public double carbonBirthCadence() {
+        boolean bourse="bourseShoot".equals(this.shootType);
+        if (bourse && this.explicitBourseDevelopment) return Math.max(0.05,phyllochron);
+        if (this.shouldProduceFlower || (!bourse && this.rank<=earlyVegetativeLeafCount))
+            return Math.max(0.05,rosettePhyllochronFactor*phyllochron);
+        return Math.max(0.05,plastochron);
+    }
+    public boolean hasCarbonBirthEvent() {
+        int cap=this.shouldProduceFlower ? Math.max(this.phytomerNumber,this.floralRosetteLeafCount>0 ? this.floralRosetteLeafCount : 5) : this.phytomerNumber;
+        return this.rank>0 && this.rank<=cap;
+    }
+    private boolean peekCarbonBirthDue() {
+        if (!hasCarbonBirthEvent() || !this.canEmitPhytomerThisStep()) return false;
+        if (this.birthStep==step && this.rank<=1 && (this.sourceBudID>0L || this.parentAxisApexID>0L)) return false;
+        if ("bourseShoot".equals(this.shootType) && this.explicitBourseDevelopment) {
+            int computed=this.preformedPhytomerCount+(int)Math.floor((this.bourseDevelopmentAge()+1e-12)/Math.max(0.05,plastochron));
+            int available=Math.min(Math.max(1,this.phytomerNumber),Math.max(this.initiatedPhytomerCount,computed));
+            return this.rank<=available && this.bourseDevelopmentAge()>=this.rank*carbonBirthCadence();
+        }
+        return this.age-safeShootGrowthDelay()>=this.rank*carbonBirthCadence();
+    }
+
+	public boolean phytomerDueWithoutClaim() {
+        PassivePhytomerCarbon.requireFundingPolicy();
+        return peekCarbonBirthDue();
+    }
+	private boolean evaluatePhytomerDue(boolean claim) {
+        PassivePhytomerCarbon.requireFundingPolicy();
 		final int floralRosetteLeafCount = (this.floralRosetteLeafCount > 0) ? this.floralRosetteLeafCount : 5;
+		float delay = safeShootGrowthDelay();
+		double nodeCadence = plastochron;
+		boolean isBourseShoot = "bourseShoot".equals(this.shootType);
+		boolean isFloralRosette = this.shouldProduceFlower == true;
+		boolean initiationDue = false;
+		boolean primordiumExists = true;
+		boolean appearanceDue = false;
+		if (isBourseShoot && this.explicitBourseDevelopment) {
+			initiationDue = this.isBourseInitiationDue();
+			this.updateBoursePrimordiumInitiation();
+			nodeCadence = Math.max(0.05, phyllochron);
+			primordiumExists = this.boursePrimordiumExistsForRank(this.rank);
+			appearanceDue = this.bourseAppearanceDueForRank(this.rank);
+		}
+		if (isFloralRosette) {
+			double rosetteCadence = rosettePhyllochronFactor * phyllochron;
+			if (!(Double.isNaN(rosetteCadence) || Double.isInfinite(rosetteCadence) || rosetteCadence <= 0.0)) {
+				nodeCadence = rosetteCadence;
+			}
+		} else if (!isBourseShoot && this.rank <= earlyVegetativeLeafCount) {
+			double fastCadence = rosettePhyllochronFactor * phyllochron;
+			if (!(Double.isNaN(fastCadence) || Double.isInfinite(fastCadence) || fastCadence <= 0.0)) {
+				nodeCadence = fastCadence;
+			}
+		}
+		nodeCadence = Math.max(0.05, nodeCadence);
+		boolean due = (isBourseShoot && this.explicitBourseDevelopment)
+			? (primordiumExists && appearanceDue)
+			: (this.age - delay) >= (this.rank * nodeCadence);
+		if (!(isBourseShoot && this.explicitBourseDevelopment)) appearanceDue = due;
 
 		// 1) cap by planned nodes.
 		// For floral apexes (mixed buds), reuse the same rank scheduler to emit the
@@ -2342,12 +2641,16 @@ module ApexApple extends ApexService
 			effectivePhytomerCap = Math.max(effectivePhytomerCap, floralRosetteLeafCount);
 		}
 		if (this.rank > effectivePhytomerCap) {
+			writePhytomerScheduleAudit(nodeCadence, delay, initiationDue, primordiumExists,
+				appearanceDue, false, "planned-node-cap");
 			return false;
 		}
 		boolean freshAxisThisStep = (this.birthStep == step)
 			&& this.rank <= 1
 			&& (this.sourceBudID > 0L || this.parentAxisApexID > 0L);
 		if (freshAxisThisStep) {
+			writePhytomerScheduleAudit(nodeCadence, delay, initiationDue, primordiumExists,
+				appearanceDue, false, "birth-step-block");
 			resetAppleIdempotencyStatsIfNeeded();
 			phytomerBirthStepBlocks++;
 			if (printFlag || debug) {
@@ -2361,6 +2664,8 @@ module ApexApple extends ApexService
 			return false;
 		}
 		if (!this.canEmitPhytomerThisStep()) {
+			writePhytomerScheduleAudit(nodeCadence, delay, initiationDue, primordiumExists,
+				appearanceDue, false, "same-step-reentry-block");
 			resetAppleIdempotencyStatsIfNeeded();
 			phytomerClaimsBlocked++;
 			if (printFlag || debug) {
@@ -2374,28 +2679,17 @@ module ApexApple extends ApexService
 		}
 	
 		// 2) timing check (single rule, all ranks)
-		float delay = (Float.isNaN(this.shootGrowthDelay) || this.shootGrowthDelay < 0f)
-					  ? 0f : this.shootGrowthDelay;
-
-		double nodeCadence = plastochron;
-		boolean isBourseShoot = "bourseShoot".equals(this.shootType);
-		boolean isFloralRosette = this.shouldProduceFlower == true;
-		if (isFloralRosette) {
-			double rosetteCadence = rosettePhyllochronFactor * phyllochron;
-			if (!(Double.isNaN(rosetteCadence) || Double.isInfinite(rosetteCadence) || rosetteCadence <= 0.0)) {
-				nodeCadence = rosetteCadence;
-			}
-		} else if (!isBourseShoot && this.rank <= earlyVegetativeLeafCount) {
-			double fastCadence = rosettePhyllochronFactor * phyllochron;
-			if (!(Double.isNaN(fastCadence) || Double.isInfinite(fastCadence) || fastCadence <= 0.0)) {
-				nodeCadence = fastCadence;
-			}
+		if (!due) {
+			String reason = !primordiumExists ? "primordium-not-initiated" : "appearance-not-due";
+			writePhytomerScheduleAudit(nodeCadence, delay, initiationDue, primordiumExists,
+				appearanceDue, false, reason);
+			return false;
 		}
-		nodeCadence = Math.max(0.05, nodeCadence);
-
-		boolean due = (this.age - delay) >= (this.rank * nodeCadence);
-		if (!due) return false;
+		if (!claim) return true;
+		if (passivePhytomerBirth && !PassivePhytomerCarbon.funded(this)) return false;
 		if (!reservePhytomerEmissionThisStep(this)) {
+			writePhytomerScheduleAudit(nodeCadence, delay, initiationDue, primordiumExists,
+				appearanceDue, false, "claim-block");
 			if (printFlag || debug) {
 				println("[phytomer-reentry-block] step=" + step
 					+ " apexId=" + this.getId()
@@ -2407,6 +2701,13 @@ module ApexApple extends ApexService
 			return false;
 		}
 	
+		this.pendingBourseInitiationDue = initiationDue;
+		this.pendingBoursePrimordiumExists = primordiumExists;
+		this.pendingBourseAppearanceDue = appearanceDue;
+		if (!(isBourseShoot && this.explicitBourseDevelopment)) {
+			writePhytomerScheduleAudit(nodeCadence, delay, initiationDue, primordiumExists,
+				appearanceDue, true, "emitted");
+		}
 		if (printFlag) println("new shoot phytomer");
 		return true;
 	}
@@ -2516,13 +2817,33 @@ module ApexApple extends ApexService
 	 */
 	public void updateWaterPotential()
 	{
-		if(parent[0] == null) { this.parent[0] = first((*this (<--)+ Internode*));}
-		
-		if(parent[0] == null) {
+		// The stored owner is canonical. Graph ancestry (first match, not necessarily the
+		// nearest Internode) only binds an Apex that has no resolvable stored owner; it
+		// must not advance ownership, which belongs to the develop commit pass.
+		Internode owner = this.resolveLiveApexInternodeOwner();
+		if (owner == null) {
+			Internode topologyOwner = first((*this (<--)+ apexTopologyOwner:Internode*));
+			if (topologyOwner != null) {
+				this.bindApexInternodeOwner(topologyOwner);
+				owner = topologyOwner;
+			}
+		}
+		if(owner == null) {
 			this.waterPotential = inputWaterPotential;
 		} else {
-			this.waterPotential = parent[0].waterPotential;
-			this.order = parent[0].order;
+			this.waterPotential = owner.waterPotential;
+			this.order = owner.order;
+			if (outputAppleDevelopmentDiagnostics) {
+				println("[apex-ownership] species=apple apexId=" + this.getId()
+					+ " canonicalParentID=" + this.getCanonicalApexParentId()
+					+ " legacyParentID=" + this.getLegacyApexParentId()
+					+ " cachedParentID=" + owner.getId()
+					+ " plantBaseID=" + this.plantBaseID
+					+ " shootType=" + this.shootType
+					+ " parentAxisApexID=" + this.parentAxisApexID
+					+ " waterPotential=" + this.waterPotential
+					+ " parentWaterPotential=" + owner.waterPotential);
+			}
 		}
 	}
 	

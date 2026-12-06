@@ -431,6 +431,7 @@ public class ValidationRunner {
 		scenarioMap.put("dai-2012-3L", DAI2012With3LUnitTest.class);
 		scenarioMap.put("stormTest", StormValidationUnitTest.class);
 		scenarioMap.put("FOPS-satDryTest", FOPS_SatDryValidationUnitTest.class);
+		scenarioMap.put("tall-spindle-light", TallSpindleLightIntegrationValidationUnitTest.class);
 
 		return scenarioMap;
 	}

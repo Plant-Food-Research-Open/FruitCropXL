@@ -345,16 +345,36 @@ boolean shouldPrintInfo = false;
 	 * @param g0_leaf  Basal leaf conductance.
 	 * @return         Array containing Alim, GSWpm, and Rd.
 	 */
+    /** Molar density (mol m-3) used by the maintained potential-conductance law.
+     * gs (mol m-2 s-1) / C(T) is conductance in m s-1. Keep one double round trip
+     * and the original arithmetic order; invalid temperatures cannot qualify hydraulics.
+     */
+    public static double stomatalMolarDensity(double temperatureC) {
+        if (Double.isNaN(temperatureC) || Double.isInfinite(temperatureC) || temperatureC<=-273.0)
+            return Double.NaN;
+        return 0.53717/44/(273.0+temperatureC)*1000000;
+    }
+
 	static double[] calcAlim(float Iinc,  //Iinc is the amount of incident PAR on the leaf (?mol photons m-2 s-1) 
 			 float leafN, // total organic leaf nitrogen (g m-2)
 			 float temp,  // for the first iteraturation use air temperature instead, for second iteraturation use Tleaf
 			 float  RH,     // relative humidity
-			 float g0_leaf,
+			 double g0_leaf,
 			 float carbonInhibition,
 			 float jmaxCarbonSensitivity,
 			 String organType
 			 ) {
+        return calcAlim(Iinc,leafN,temp,RH,g0_leaf,carbonInhibition,jmaxCarbonSensitivity,organType,temp);
+    }
+    /** Metabolism may use an updated leaf temperature while conductances are compared
+     * at the explicitly accepted hydraulic reference. The eight-argument API keeps its
+     * original requested-temperature convention for callers without an accepted state. */
+    static double[] calcAlim(float Iinc,float leafN,float temp,float RH,double g0_leaf,
+            float carbonInhibition,float jmaxCarbonSensitivity,String organType,double conversionReferenceTemperatureC) {
 	double[] calcAlimResult = new double[3];
+    // This is the caller's physical thermal boundary. The legacy metabolism-only
+    // fallback below may use Ta/RH, but must not silently reinterpret molar conductance.
+    double conductanceConversion=stomatalMolarDensity(conversionReferenceTemperatureC);
 	
 	if ((Double.isNaN(Iinc) || Double.isNaN(leafN) || Double.isNaN(temp) || Double.isNaN(RH) || Double.isNaN(g0_leaf) ||
 		Iinc < 0 || leafN <= 0.1 || temp < -10 || RH < 0 || RH >1.2)) {
@@ -415,15 +435,15 @@ boolean shouldPrintInfo = false;
 	CI = CC + Alim / gm(temp);  // Intercellular CO2 concentration
 	
 	
-	float GS =(g0_leaf+(Alim + Rd(temp, leafN))*fvpd(temp, RH)/(CI-ci_asterisk(temp, leafN))); // stomatal conductance for CO2
+	double GS =(g0_leaf+(Alim + Rd(temp, leafN))*fvpd(temp, RH)/(CI-ci_asterisk(temp, leafN))); // stomatal conductance for CO2
 	//assign("GS", GS, envir = .GlobalEnv);
-	float GSW = (GS * 1.6); //stomatal conductance for water (GSW, in m2 s/mol),which is the stomatal
+	double GSW = (GS * 1.6); //stomatal conductance for water (GSW, in m2 s/mol),which is the stomatal
 	
 	//     conductance for CO2 (gs, eq. S3) � 1.6 to account for the faster diffusion of water vapour 
 	//     compared with CO2 in crossing stomata. Due to the fact that resistances are expressed in physical units (s m-1)
 	//     in eq. S30, and not molar units (m2 s mol-1), gsw had to be converted:
 	// assign("GSWpm", GSW/(0.53717/44/(273.0+temp)*1000000), envir = .GlobalEnv)  //make it easier to use in other equation
-	double GSWpm = GSW/(0.53717/44/(273.0+temp)*1000000);
+	double GSWpm = GSW/conductanceConversion;
 	
 	 /* if(1/GSWpm > 2000 ) {
 		 	 println("warning 1/GSWpm > 2000 " + "GSWpm " + GSWpm + " RSWpm " + 1/GSWpm + " Gs " + GS + 
@@ -490,9 +510,9 @@ boolean shouldPrintInfo = false;
 	* calculate EP based on the radiation and air temperature, and potential stomata conductance
 	* see detail description in the calcEP2, which includes Tleaf and actual stomata conductance
 	*/  
-	static double calcEP1(float absm2,float temp,float rh,float wind,float height,float width,float GSWpm, float ra) { // (mm s-1)
+	static double calcEP1(float absm2,float temp,float rh,float wind,float height,float width,double GSWpm, float ra) { // (mm s-1)
 				double EP =(tangent_satvap(temp) * RN(absm2, temp, temp, emissivity) + RHOCP * VPD(temp, rh)/(ra))/
-					(LAMBDA *(tangent_satvap(temp) + PSYCHRO*( 1 +(1/GSWpm)/ra)));
+					(LAMBDA *(tangent_satvap(temp) + PSYCHRO*( 1 +(1.0/GSWpm)/ra)));
 				if(Double.isNaN(EP)) EP = 1e-5;					
 				return EP;}
 	
@@ -534,7 +554,7 @@ boolean shouldPrintInfo = false;
 	 * </ul>
 	 */
 	static double calcEP2(float absm2, float Tleaf, float temp, float rh, float wind, 
-						 float height, float width, float GSWa, float ra) { // (mm s-1)
+						 float height, float width, double GSWa, float ra) { // (mm s-1)
 						 	 
 		double sValue = S(Tleaf, temp);
 		double rnValue = RN(absm2, Tleaf, temp, emissivity);
@@ -556,7 +576,26 @@ boolean shouldPrintInfo = false;
 		}
 	
 		double EP = (sValue * rnValue + RHOCP * vpdValue / raValue) /
-					(LAMBDA * (tangentSatVap + PSYCHRO * (1 + (1 / GSWa) / raValue)));
+					(LAMBDA * (tangentSatVap + PSYCHRO * (1 + (1.0 / GSWa) / raValue)));
+		if(Double.isNaN(EP)) EP = 1e-5;
+		return EP;
+	}
+
+	/**
+	 * calcEP2 with the stomatal conductance GSWa (m s-1) kept in double precision.
+	 * Same equation and NaN fallback; used only by the waterlogged stomatal solve so that
+	 * transpiration (mm s-1) is continuous in the solved opening factor instead of
+	 * stepping with float rounding of the conductance.
+	 */
+	static double calcEP2Conductance(float absm2, float Tleaf, float temp, float rh, float wind,
+						 float height, float width, double GSWa, float ra) { // (mm s-1)
+		double sValue = S(Tleaf, temp);
+		double rnValue = RN(absm2, Tleaf, temp, emissivity);
+		double vpdValue = VPD(temp, rh);
+		double tangentSatVap = tangent_satvap(temp);
+		double raValue = ra;
+		double EP = (sValue * rnValue + RHOCP * vpdValue / raValue) /
+					(LAMBDA * (tangentSatVap + PSYCHRO * (1 + (1.0 / GSWa) / raValue)));
 		if(Double.isNaN(EP)) EP = 1e-5;
 		return EP;
 	}
@@ -743,7 +782,8 @@ boolean shouldPrintInfo = false;
 	
 	/**
 	 * Calculates net absorbed radiation (PAR and NIR).
-	 * @param absm2 Absorbed solar radiation.
+	 * @param absm2 Absorbed PAR plus the broadband non-PAR proxy in the model's
+	 *               photon-flux-equivalent radiation unit.
 	 * @param Tleaf Leaf temperature.
 	 * @param Tair Air temperature.
 	 * @param emissivity Emissivity coefficient.
@@ -751,6 +791,8 @@ boolean shouldPrintInfo = false;
 	 */
 	static float RN(float absm2, float Tleaf, float Tair, float emissivity) {
 		double Rb = thermal(Tair, emissivity) - thermal(Tleaf, emissivity);
+		// Preserve the legacy model-wide conversion. A physically explicit NIR
+		// energy term would require wavelength-specific conversion and absorptance.
 		double Q = absm2 / WATT_TO_PPFD;
 		double RN = Q + Rb;
 		return RN;
@@ -781,7 +823,7 @@ boolean shouldPrintInfo = false;
     /*  static double calcEP1(float Iabs,float temp,float rh,float wind,float height,float width,float GSWpm) { // (mm s-1)
 				double EP =(tangent_satvap(temp) * RN(Iabs,temp) + RHOCP * VPD(temp, rh)/(rbh(wind,width)+rt(wind, height)))/
 					(LAMBDA *(tangent_satvap(temp) + PSYCHRO*((0.93*rbh(wind,width) +
-						rt(wind, height)+(1/GSWpm))/(rbh(wind,width)+rt(wind, height)))));
+						rt(wind, height)+(1.0/GSWpm))/(rbh(wind,width)+rt(wind, height)))));
 				return EP;}
 	
 	static double calcEP2(float Iabs,float Tleaf, float temp,float rh,float wind,float height,float width, float GSWa) { // (mm s-1)

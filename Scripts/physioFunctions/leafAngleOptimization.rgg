@@ -267,8 +267,12 @@ private static void initLeafSensors()
 // light absorbed by leafSensors
 private static void removeLeaves()
 [
-	pt:Petiole, (pt[rank] == optimizationRank) ==> ;	
-	l:Leaf, (l[rank] == optimizationRank) ==> ;
+	pt:Petiole, (pt[rank] == optimizationRank) ==>
+	{pt.unregisterVegetativeInternodeOwner();}
+	;
+	l:Leaf, (l[rank] == optimizationRank) ==>
+	{l.unregisterVegetativeInternodeOwner();}
+	;
 	jm:JMidrib, (jm.rank == optimizationRank) ==> ;
 ]
 

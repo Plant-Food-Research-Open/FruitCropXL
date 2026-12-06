@@ -7,6 +7,11 @@ import io.github.fruitcropxl.output.annotation.Unit;
 import java.io.Serializable;
 @JsonRootName("leaf-expansion-diagnostic")
 @JsonInclude(JsonInclude.Include.NON_NULL)
+/**
+ * One sampled leaf-expansion diagnostic row. Deduplication contract: under TempLimited
+ * growth the apple update applies GrowingOrgan.update() twice per step, so a
+ * (step, leafId) pair may be written twice; the last row is the end-of-step state.
+ */
 public class LeafExpansionDiagnosticOutputData implements Serializable {
 	private static final long serialVersionUID = 1L;
 
@@ -16,7 +21,7 @@ public class LeafExpansionDiagnosticOutputData implements Serializable {
 	public String timestamp;
 
 	@JsonProperty(value = "step", index = 1)
-	@JsonPropertyDescription("Simulation step at which the leaf diagnostic was sampled.")
+	@JsonPropertyDescription("Simulation step at which the leaf diagnostic was sampled. Under TempLimited (P) growth each leaf is updated twice per step, so a (step, leafId) pair can appear twice; keep the last row, which is the end-of-step state.")
 	@Tags("Timing")
 	public int step;
 
@@ -475,7 +480,7 @@ public class LeafExpansionDiagnosticOutputData implements Serializable {
 	public double leafStarchCarbonMgCPerGDM;
 
 	@JsonProperty(value = "leafMaintenanceDemandMgC", index = 82)
-	@JsonPropertyDescription("Total mature-leaf maintenance carbon demand during the step.")
+	@JsonPropertyDescription("Regulated explicit maintenance demand during the step in either leaf carbon mode; negative net assimilation already includes its share.")
 	@Unit("mg C")
 	@Tags("Carbon")
 	public double leafMaintenanceDemandMgC;
@@ -545,4 +550,129 @@ public class LeafExpansionDiagnosticOutputData implements Serializable {
 	@Unit("umol photons/m2/s")
 	@Tags("Environment")
 	public double globalRadiation;
+
+	@JsonProperty(value = "leafStructuralDryMass", index = 94)
+	@JsonPropertyDescription("Structural leaf dry mass derived from structural C and leaf C_CONTENT.")
+	@Unit("mg DM leaf-1")
+	@Tags("Carbon")
+	public double leafStructuralDryMass;
+
+	@JsonProperty(value = "leafTotalDryMassEquivalent", index = 95)
+	@JsonPropertyDescription("Legacy total leaf dry-mass equivalent; inherited biomass applies C_CONTENT to all C pools.")
+	@Unit("mg DM leaf-1")
+	@Tags("Carbon")
+	public double leafTotalDryMassEquivalent;
+
+	@JsonProperty(value = "leafNSCDryMassEquivalent", index = 96)
+	@JsonPropertyDescription("NSC mass equivalent under the legacy C_CONTENT convention; not measured carbohydrate dry mass.")
+	@Unit("mg DM leaf-1")
+	@Tags("Carbon")
+	public double leafNSCDryMassEquivalent;
+
+	@JsonProperty(value = "leafStructuralLMA", index = 97)
+	@JsonPropertyDescription("Current retained structural leaf dry mass per area.")
+	@Unit("g DM m-2")
+	@Tags("Carbon")
+	public double leafStructuralLMA;
+
+	@JsonProperty(value = "leafTotalLMA", index = 98)
+	@JsonPropertyDescription("Legacy total leaf dry-mass equivalent per area.")
+	@Unit("g DM m-2")
+	@Tags("Carbon")
+	public double leafTotalLMA;
+
+	@JsonProperty(value = "leafStructuralSLA", index = 99)
+	@JsonPropertyDescription("Leaf area per structural dry mass.")
+	@Unit("m2 kg-1")
+	@Tags("Carbon")
+	public double leafStructuralSLA;
+
+	@JsonProperty(value = "leafTotalSLA", index = 100)
+	@JsonPropertyDescription("Leaf area per legacy total dry-mass equivalent.")
+	@Unit("m2 kg-1")
+	@Tags("Carbon")
+	public double leafTotalSLA;
+
+	@JsonProperty(value = "leafOptionalNSCImportMgC", index = 101)
+	@JsonPropertyDescription("Accepted optional phloem carbon import into leaf NSC in this step.")
+	@Unit("mg C step-1")
+	@Tags("Carbon")
+	public double leafOptionalNSCImportMgC;
+
+	@JsonProperty(value = "leafRetainedStructuralCMgC", index = 102)
+	@JsonPropertyDescription("Gross construction allocation minus growth respiration in this step.")
+	@Unit("mg C step-1")
+	@Tags("Carbon")
+	public double leafRetainedStructuralCMgC;
+
+	@JsonProperty(value = "leafOptionalNSCCapacityMgC", index = 103)
+	@JsonPropertyDescription("Remaining nominal leaf reserve capacity under the existing maxRes rule; diagnostic only.")
+	@Unit("mg C")
+	@Tags("Carbon")
+	public double leafOptionalNSCCapacityMgC;
+
+	@JsonProperty(value = "leafAllocationCarbonClosureResidualMgC", index = 104)
+	@JsonPropertyDescription("Leaf pool update minus expected pre-update C plus retained structural and NSC changes.")
+	@Unit("mg C step-1")
+	@Tags("Carbon")
+	public double leafAllocationCarbonClosureResidualMgC;
+
+	@JsonProperty(value = "ppfdHistoryCount", index = 105)
+	@JsonPropertyDescription("Number of genuine valid daily PPFD observations in the rolling history.")
+	@Unit("d")
+	@Tags("Light")
+	public int ppfdHistoryCount;
+
+	@JsonProperty(value = "ppfdWorkingMean", index = 106)
+	@JsonPropertyDescription("Available-day mean PPFD used by the calibrated PPFD10-LMA relationship, or the neutral prior when count is zero.")
+	@Unit("mol/m2/d")
+	@Tags("Light")
+	public double ppfdWorkingMean;
+
+	@JsonProperty(value = "ppfdHistorySource", index = 107)
+	@JsonPropertyDescription("History provenance: fallback, predecessor, predecessor+own, or own.")
+	@Tags("Light")
+	public String ppfdHistorySource;
+
+	@JsonProperty(value = "morphologicalLMATarget", index = 108)
+	@JsonPropertyDescription("Current light-acclimated morphological LMA target, frozen after the existing lock condition.")
+	@Unit("g DM/m2")
+	@Tags("Carbon")
+	public double morphologicalLMATarget;
+
+	@JsonProperty(value = "constructionLMATarget", index = 109)
+	@JsonPropertyDescription("Model-assumption-derived non-storage construction LMA target using the configured initial structural fraction.")
+	@Unit("g DM/m2")
+	@Tags("Carbon")
+	public double constructionLMATarget;
+
+	@JsonProperty(value = "grossConstructionDemandMgC", index = 110)
+	@JsonPropertyDescription("Accepted gross structural construction allocation before growth respiration.")
+	@Unit("mg C step-1")
+	@Tags("Carbon")
+	public double grossConstructionDemandMgC;
+
+	@JsonProperty(value = "growthRespirationMgC", index = 111)
+	@JsonPropertyDescription("Construction respiration from gross allocation under the shared GROWTHRQ contract.")
+	@Unit("mg C step-1")
+	@Tags("Carbon")
+	public double growthRespirationMgC;
+
+	@JsonProperty(value = "morphologicalLMALocked", index = 112)
+	@JsonPropertyDescription("Whether the developmental LMA target has reached its existing lock condition.")
+	@Unit("-")
+	@Tags("Carbon")
+	public boolean morphologicalLMALocked;
+
+	@JsonProperty(value = "leafRealisedMaintenanceMgC", index = 113)
+	@JsonPropertyDescription("Committed explicit maintenance funded by local substrates and accepted phloem import. Negative net assimilation already contains its share; only the excess is an additional external loss.")
+	@Unit("mg C step-1")
+	@Tags("Carbon")
+	public double leafRealisedMaintenanceMgC;
+
+	@JsonProperty(value = "leafUnmetMaintenanceMgC", index = 114)
+	@JsonPropertyDescription("Regulated explicit maintenance demand minus realised maintenance. Unfunded demand is recorded without debiting or creating carbon.")
+	@Unit("mg C step-1")
+	@Tags("Carbon")
+	public double leafUnmetMaintenanceMgC;
 }

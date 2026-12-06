@@ -355,7 +355,7 @@ public class MeanFruitOutputData implements Serializable {
 
 	@JsonProperty(value = "fruitAbsorbedRadiation", index = 45)
 	@JsonPropertyDescription(
-		"Mean absorbed total radiation by fruit in the model radiation unit, measured per second."
+			"Mean fruit absorption of PAR plus the broadband non-PAR proxy in the model radiation unit per second."
 	)
 	@Unit("model_rad/s")
 	@Tags("Fruit Light Interception")
@@ -363,7 +363,7 @@ public class MeanFruitOutputData implements Serializable {
 
 	@JsonProperty(value = "fruitAbsorbedRadiation_m2", index = 46)
 	@JsonPropertyDescription(
-		"Mean absorbed total radiation by fruit per unit area in the model radiation unit."
+			"Mean fruit total radiation-equivalent absorption per unit area in the model radiation unit."
 	)
 	@Unit("model_rad/m^2/s")
 	@Tags("Fruit Light Interception")
@@ -537,25 +537,25 @@ public class MeanFruitOutputData implements Serializable {
 	public double fruitAbsorbedPAR_sum_4;
 
 	@JsonProperty(value = "fruitAbsorbedRadiation_sum_1", index = 74)
-	@JsonPropertyDescription("Sum of absorbed total fruit radiation in zone 1.")
+	@JsonPropertyDescription("Sum of absorbed fruit PAR plus broadband non-PAR proxy in zone 1.")
 	@Unit("model_rad/s")
 	@Tags("Fruit Light Interception")
 	public double fruitAbsorbedRadiation_sum_1;
 
 	@JsonProperty(value = "fruitAbsorbedRadiation_sum_2", index = 75)
-	@JsonPropertyDescription("Sum of absorbed total fruit radiation in zone 2.")
+	@JsonPropertyDescription("Sum of absorbed fruit PAR plus broadband non-PAR proxy in zone 2.")
 	@Unit("model_rad/s")
 	@Tags("Fruit Light Interception")
 	public double fruitAbsorbedRadiation_sum_2;
 
 	@JsonProperty(value = "fruitAbsorbedRadiation_sum_3", index = 76)
-	@JsonPropertyDescription("Sum of absorbed total fruit radiation in zone 3.")
+	@JsonPropertyDescription("Sum of absorbed fruit PAR plus broadband non-PAR proxy in zone 3.")
 	@Unit("model_rad/s")
 	@Tags("Fruit Light Interception")
 	public double fruitAbsorbedRadiation_sum_3;
 
 	@JsonProperty(value = "fruitAbsorbedRadiation_sum_4", index = 77)
-	@JsonPropertyDescription("Sum of absorbed total fruit radiation in zone 4.")
+	@JsonPropertyDescription("Sum of absorbed fruit PAR plus broadband non-PAR proxy in zone 4.")
 	@Unit("model_rad/s")
 	@Tags("Fruit Light Interception")
 	public double fruitAbsorbedRadiation_sum_4;

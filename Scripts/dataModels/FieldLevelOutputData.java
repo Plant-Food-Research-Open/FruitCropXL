@@ -101,32 +101,35 @@ public class FieldLevelOutputData implements Serializable {
 
   @JsonProperty(value = "fabsPlant", index = 19)
   @JsonPropertyDescription(
-    "Plant-level absorbed total-radiation fraction aggregated into the field-level output."
+    "Ground-area canopy absorbed PAR-plus-broadband-non-PAR-proxy index, normalized by incoming global radiation."
   )
   public double fabsPlant;
 
   @JsonProperty(value = "fparPlant", index = 20)
   @JsonPropertyDescription(
-    "Plant-level absorbed PAR fraction aggregated into the field-level output."
+    "Ground-area canopy absorbed-PAR index, normalized by above-canopy incoming PAR "
+      + "(environmental fPAR x globalRadiation). It can exceed one."
   )
   public double fparPlant;
   
   
   @JsonProperty(value = "fabsSoil", index = 21)
   @JsonPropertyDescription(
-    "Field-level light condition: fraction of global radiation absorbed by soil represented by the Tile module"
+    "Mean Tile absorbed PAR-plus-broadband-non-PAR-proxy fraction, normalized by incoming global radiation."
   )
   public double fabsSoil;
 
   @JsonProperty(value = "fparSoil", index = 22)
   @JsonPropertyDescription(
-    "Field-level light condition: fraction of PAR absorbed by soil represented by the Tile module"
+    "Mean Tile absorbed-PAR fraction, normalized by above-canopy incoming PAR "
+      + "(environmental fPAR x globalRadiation). This is soil absorption, not necessarily transmission."
   )
   public double fparSoil;
   
   @JsonProperty(value = "fparGround", index = 23)
   @JsonPropertyDescription(
-    "Fraction of PAR penetrated to the ground in the area defined by the row and plant distance. Similar to fparSoil. Depends on whether using shading factor. It is either using the fpar reached to the tile, or estimated by 1 - 1.06*fpar plant"
+    "Ground PAR-transmission estimate, normalized by above-canopy incoming PAR. With useShadingFactor=true "
+      + "it is estimated as 1 - 1.06*fparPlant; otherwise it is the absorbed-PAR fraction of the opaque Tile ground target."
   )
   public double fparGround;
   
@@ -138,29 +141,32 @@ public class FieldLevelOutputData implements Serializable {
 
   @JsonProperty(value = "k_ground", index = 25)
   @JsonPropertyDescription(
-    "Light extinction coefficient for Lambert-Beer equation based on field base LAI and fparGround"
+    "Beer-Lambert extinction coefficient derived as -ln(fparGround) / LAI when fparGround is a valid transmission estimate."
   )
   public double k_ground;
   
   @JsonProperty(value = "fPARLow", index = 26)
   @JsonPropertyDescription(
-    "Fraction of PAR penetrated to low layer leaves, trunk height to 1/3 of the plant height - trunk height."
+    "Mean leaf incident PAR in the lower canopy layer, normalized by above-canopy incoming PAR (environmental fPAR x globalRadiation)."
   )
   public double fPARLow;
 
   @JsonProperty(value = "fPARMid", index = 27)
   @JsonPropertyDescription(
-    "Fraction of PAR penetrated to mid layer leaves, 1/3 to 2/3 of the plant height - trunk height"
+    "Mean leaf incident PAR in the middle canopy layer, normalized by above-canopy incoming PAR (environmental fPAR x globalRadiation)."
   )
   public double fPARMid;
 
   @JsonProperty(value = "fPARUp", index = 28)
   @JsonPropertyDescription(
-    "Fraction of PAR penetrated to upper layer leaves, 2/3 of the canopy height. to the plant height."
+    "Mean leaf incident PAR in the upper canopy layer, normalized by above-canopy incoming PAR (environmental fPAR x globalRadiation)."
   )
   public double fPARUp;
 
   @JsonProperty(value = "fPARGlobal", index = 29)
+  @JsonPropertyDescription(
+    "Fraction of incoming global radiation represented by PAR; an environmental spectral fraction, not canopy PAR interception."
+  )
   public double fPARGlobal;
 
   @JsonProperty(value = "fDiffuseLight", index = 30)

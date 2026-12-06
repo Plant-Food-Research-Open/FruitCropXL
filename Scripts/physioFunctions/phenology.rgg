@@ -60,7 +60,7 @@ private static double[] BUDBURST_STANDARD_ERROR = {0.073439483597377,
 0.807342388112967, 0.182144893408495, 0.58059074899344,
 0.752322586321633, 0.54734478712361, 0.484463243210989};
 
-private static Random random = new Random();
+// Seeded run stream (globalParameters.phenologyRng, reset in main.resetModelRandomStreams()).
 
 // Changes bud dormancy stage if conditions for next stage have been met
 public static void updateBudStage(BudService bud)
@@ -84,7 +84,7 @@ public static void updateBudStage(BudService bud)
 			// Determine heat target for bud burst using mean and standard error for cane position of bud
 			bud.heatTarget = ECODORMANCY_TARGET;
 			if (bud.nodeNumber > 0 && bud.nodeNumber <= BUDBURST_CANE_DIFF.length) {
-				bud.heatTarget += random.nextGaussian() * BUDBURST_STANDARD_ERROR[bud.nodeNumber-1] + BUDBURST_CANE_DIFF[bud.nodeNumber-1];
+				bud.heatTarget += phenologyRng.nextGaussian() * BUDBURST_STANDARD_ERROR[bud.nodeNumber-1] + BUDBURST_CANE_DIFF[bud.nodeNumber-1];
 			}
 		}
 	} else if (bud.dormancyStage == ECODORMANCY) {
@@ -126,7 +126,7 @@ public static void defineBunchPositions(BudService bud)
 	// Generate random integer number of bunches using float of predicted number for probability
 	int bunchNo = (int) Math.floor(getBunchesPerShoot(bud));
 	float probExtraBunch = getBunchesPerShoot(bud) - bunchNo;
-	float r = random.nextFloat();
+	float r = phenologyRng.nextFloat();
 	if (probExtraBunch >= r) {
 		bunchNo++;
 	}

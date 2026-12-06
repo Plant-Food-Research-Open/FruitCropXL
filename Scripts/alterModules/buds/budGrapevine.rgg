@@ -16,9 +16,25 @@ import static interfaces.*;
 import static budBase.*;
 import static shootBase.*;
 import java.util.Arrays;
+import static developApple.*;
 
 import io.github.fruitcropxl.config.params.groups.*;
 import io.github.fruitcropxl.config.params.structures.*;
+
+/** Existing grapevine due rule plus an opt-in pending-event latch. No new developmental rates. */
+public class GrapevinePhytomerBirth {
+	public static boolean isDue(ApexGrapevine apex) {
+		PassivePhytomerCarbon.requireFundingPolicy();
+		boolean due = useTrophicCompetition ? apex.shouldProducePhytomer
+			: (apex.age >= apex.rank * plastochron && apex.rank <= MAX_PHYTOMER_NUM);
+		if (!passivePhytomerBirth) return due;
+		if (PassivePhytomerCarbon.grapevineEmissionClaimed(apex) || apex.shouldTerminate()) return false;
+		PassivePhytomerCarbon.Birth pending = PassivePhytomerCarbon.birth(apex);
+		// The trophic scheduler may clear its pulse after allocation. Keep a due
+		// event pending through shortage; do not draw a second developmental decision.
+		return due || PassivePhytomerCarbon.pendingDue(apex);
+	}
+}
 
 public module BudGrapevineService extends BudService {
 	
@@ -160,7 +176,7 @@ public module BudGrapevineService extends BudService {
 			gcDegreeDays = 0;
 			
 			// Determine whether bud should break in this growth cycle
-			float p = Math.random();
+			float p = grapevineDevelopmentRng.nextFloat(); // seeded run stream
 			if (p < probBudBreak) {
 				shouldBreak = true;
 			}
@@ -170,13 +186,14 @@ public module BudGrapevineService extends BudService {
 	// conditions for germinations
 	public boolean shouldBreak() {
 		if (useTrophicCompetition == true) {
-			return shouldBreak;
+			return shouldBreak && (!passivePhytomerBirth || PassivePhytomerCarbon.claimGrapevineBud(this));
 		} else {
 			//if(dormant == true && syllepticOrder ==0 && useStaticArc == false && dormancyStage == phenology.POST_ECODORMANCY) return age > this.germinationDelay;
 			//if(dormant == true && syllepticOrder == 0 && useStaticArc == false &&  age <2) return Math.random() >0.2; //control bud break of primary shoot
 			if(this.dormant == true && this.dormancyStage == phenology.POST_ECODORMANCY && 
 			   this.syllepticOrder == 0 && useStaticArc == false &&  this.age > budBurstDelay)  
 		   {	
+				if (passivePhytomerBirth && !PassivePhytomerCarbon.claimGrapevineBud(this)) return false;
 				this.dormant = false;
 				if (printFlag) { println("bud burst happens" + "this.syllepticOrder " + this.syllepticOrder); }
 				return true;
@@ -240,6 +257,7 @@ public module ApexGrapevine extends ApexService
 		loadParameters();
 		plantNumber = pb.plantNumber;
 		border = pb.border;
+		this.cacheApexPlantBase(pb);
 		rank = i+1;
 		nodeNumber = k; 
 		cordonNumber = l;
@@ -256,8 +274,22 @@ public module ApexGrapevine extends ApexService
 	public void initiate(BudService b)
 	{ 
 		loadParameters();
+		// Inherited stable source ID links opening stock even after this bud is removed.
+		this.sourceBudID = b.getId();
 		plantNumber = b.plantNumber;
 		border = b.border;
+		this.plantBaseID = b.plantBaseID;
+		Organ attachment = b.getParent();
+		// Scaffold buds may not have stored IDs. Capture their actual graph owner
+		// before the bud-burst rewrite removes the source bud.
+		if (attachment == null)
+			attachment = budApple.parentInternodeForBud(b);
+		if (attachment instanceof Internode) {
+			attachment.getPlantBaseID();
+			this.bindApexInternodeOwner((Internode) attachment);
+		} else {
+			this.clearApexInternodeOwner("grapevine bud attachment unresolved");
+		}
 		rank = b.rank+1;
 		cpn = b.cpn;
 		syllepticOrder = b.syllepticOrder;
@@ -317,7 +349,9 @@ public module ApexGrapevine extends ApexService
 	void initOrganogenesisParamsSecondary()
 	{
 		gcCounter = 0;
-		sb = first((* s:ShootBase, (s.isBaseOf(this))*));
+		ShootBase resolvedShootBase = first((* s:ShootBase, (s.isBaseOf(this))*));
+		if (resolvedShootBase != null) this.cacheApexShootBase(resolvedShootBase);
+		resolvedShootBase = this.resolveLiveApexShootBase();
 		
 		this.gcDuration = gcDurationGlobal;
 		gcDegreeDays = 0;
@@ -326,7 +360,7 @@ public module ApexGrapevine extends ApexService
 		
 		// Determine type of secondary axis - 2 if it was produced from a P0 phytomer, 3 if it was produced from P1-P2 phytomer
 		
-		if (sb == null || sb.getPhytomerType(insertionRank) == 0 ) {
+		if (resolvedShootBase == null || resolvedShootBase.getPhytomerType(insertionRank) == 0 ) {
 			shootType = "P0";
 		} else {
 			shootType = "P1";
@@ -346,15 +380,21 @@ public module ApexGrapevine extends ApexService
 	// Check if a new growth cycle should start, and if set shouldTerminate and shouldProducePhytomer
 	void updateOrganogenesisParams()
 	{
-		if(pb == null) {
-			pb = first((* p:PlantBase, (p.plantNumber == this.plantNumber)*));
-			
+		PlantBase resolvedPlantBase = this.resolveLiveApexPlantBase();
+		if(resolvedPlantBase == null) {
+			resolvedPlantBase = first((* p:PlantBase, (p.plantNumber == this.plantNumber)*));
+			if (resolvedPlantBase != null) this.cacheApexPlantBase(resolvedPlantBase);
 		}
-		if(sb == null) {
-			sb = first((* s:ShootBase, (s.isBaseOf(this))*));
-		}		
-		potentialBiomassDemandSum += pb.potentialBiomassDemand;
-		potentialBiomassSupplySum += pb.potentialBiomassSupply;
+		ShootBase resolvedShootBase = this.resolveLiveApexShootBase();
+		if(resolvedShootBase == null) {
+			resolvedShootBase = first((* s:ShootBase, (s.isBaseOf(this))*));
+			if (resolvedShootBase != null) this.cacheApexShootBase(resolvedShootBase);
+		}
+		if (resolvedPlantBase == null) {
+			throw new IllegalStateException("missing live PlantBase for grapevine Apex id=" + this.getId());
+		}
+		potentialBiomassDemandSum += resolvedPlantBase.potentialBiomassDemand;
+		potentialBiomassSupplySum += resolvedPlantBase.potentialBiomassSupply;
 		
 		gcDegreeDays += wangEngelTempFunction(Ta, MIN_TEMP, OPT_TEMP, MAX_TEMP,REFTMP)*DT;
 		
@@ -374,6 +414,7 @@ public module ApexGrapevine extends ApexService
 				setShouldProducePhytomerSecondary();
 			}
 		}
+        PassivePhytomerCarbon.latchDue(this,shouldProducePhytomer);
 	}
 	
 	// Calculate the duration and supply demand ratio for the new organogenesis growth cycle
@@ -418,7 +459,7 @@ public module ApexGrapevine extends ApexService
 	void setShouldTerminateSecondary()
 	{
 		calcTerminationProportion();
-		float p = Math.random();
+		float p = grapevineDevelopmentRng.nextFloat(); // seeded run stream
 		if (p < proportionTerminated) {
 			shouldTerminate = true;
 		}
@@ -467,7 +508,7 @@ public module ApexGrapevine extends ApexService
 		// Determine whether this apex should produce a phytomer
 		calcProbPhytomer();
 		if (gcCounter > phytomerProductionLag && shouldTerminate == false) {
-			float q = Math.random();
+			float q = grapevineDevelopmentRng.nextFloat(); // seeded run stream
 			if (q < probPhytomerProduction) {
 				shouldProducePhytomer = true;
 			}
@@ -477,13 +518,11 @@ public module ApexGrapevine extends ApexService
 	// conditions fot reproductive terminal phytomer production
 	boolean shouldProducePhytomer()
 	{
-		if (useTrophicCompetition == true) {
-			return shouldProducePhytomer;
-		} else {
-			if ((this.age >= this.rank * plastochron) && this.rank <= MAX_PHYTOMER_NUM)
-				
-			return true;
-		}
+		if (!GrapevinePhytomerBirth.isDue(this)) return false;
+		if (!passivePhytomerBirth) return true;
+		if (!PassivePhytomerCarbon.funded(this)
+				&& !PassivePhytomerCarbon.selectZeroCostGrapevineBirth(this)) return false;
+		return PassivePhytomerCarbon.claimGrapevineEmission(this);
 	}
 	
 	// produce a fruit at certain rank
@@ -532,16 +571,31 @@ public module ApexGrapevine extends ApexService
 	 */
 	public void updateWaterPotential()
 	{
-		if(parent[0] == null) { 
-			this.parent[0] = first((*this (<--)+ Internode*));
-			parentID = parent[0].nodeID;
+		// The stored owner is canonical. Graph ancestry (first match, not necessarily the
+		// nearest Internode) only binds an Apex that has no resolvable stored owner; it
+		// must not advance ownership, which belongs to the develop commit pass.
+		Internode owner = this.resolveLiveApexInternodeOwner();
+		if (owner == null) {
+			Internode topologyOwner = first((*this (<--)+ apexTopologyOwner:Internode*));
+			if (topologyOwner != null) {
+				this.bindApexInternodeOwner(topologyOwner);
+				owner = topologyOwner;
+			}
 		}
-		
-		if(parent[0] == null) {
+		if(owner == null) {
 			this.waterPotential = inputWaterPotential;
 		} else {
-			this.waterPotential = parent[0].waterPotential;
-			this.order = parent[0].order;
+			this.waterPotential = owner.waterPotential;
+			this.order = owner.order;
+			if (outputAppleDevelopmentDiagnostics) {
+				println("[apex-ownership] species=grapevine apexId=" + this.getId()
+					+ " canonicalParentID=" + this.getCanonicalApexParentId()
+					+ " legacyParentID=" + this.getLegacyApexParentId()
+					+ " cachedParentID=" + owner.getId()
+					+ " plantBaseID=" + this.plantBaseID
+					+ " waterPotential=" + this.waterPotential
+					+ " parentWaterPotential=" + owner.waterPotential);
+			}
 		}
 	}
 	

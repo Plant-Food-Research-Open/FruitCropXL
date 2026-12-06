@@ -787,22 +787,22 @@ private static void updateChart(int chart, DatasetRef dataset) {
 			a32 = (l16!=null)? l16.Ea : 0;
 		}	
 		if (chart == 27) {
-			a1 	= (l1!=null) ? l1.GSWa*UNIT_CONVERSION_STOMATA  : 0;
-			a2 	= (l2!=null) ? l2.GSWa*UNIT_CONVERSION_STOMATA  : 0;
-			a3 	= (l3!=null) ? l3.GSWa*UNIT_CONVERSION_STOMATA  : 0;
-			a4 	= (l4!=null) ? l4.GSWa*UNIT_CONVERSION_STOMATA  : 0;
-			a5 	= (l5!=null) ? l5.GSWa*UNIT_CONVERSION_STOMATA  : 0;
-			a6 	= (l6!=null) ? l6.GSWa*UNIT_CONVERSION_STOMATA  : 0;
-			a7 	= (l7!=null) ? l7.GSWa*UNIT_CONVERSION_STOMATA  : 0;
-			a8 	= (l8!=null) ? l8.GSWa*UNIT_CONVERSION_STOMATA  : 0;
-			a9 	= (l9!=null) ? l9.GSWa*UNIT_CONVERSION_STOMATA  : 0;
-			a10 = (l10!=null)? l10.GSWa*UNIT_CONVERSION_STOMATA : 0;
-			a11 = (l11!=null)? l11.GSWa*UNIT_CONVERSION_STOMATA : 0;
-			a12 = (l12!=null)? l12.GSWa*UNIT_CONVERSION_STOMATA : 0;
-			a13 = (l13!=null)? l13.GSWa*UNIT_CONVERSION_STOMATA : 0;
-			a14 = (l14!=null)? l14.GSWa*UNIT_CONVERSION_STOMATA : 0;
-			a15 = (l15!=null)? l15.GSWa*UNIT_CONVERSION_STOMATA : 0;
-			a16 = (l16!=null)? l16.GSWa*UNIT_CONVERSION_STOMATA : 0;
+			a1 	= (l1!=null) ? l1.getAcceptedStomatalConductanceForOutput()  : 0;
+			a2 	= (l2!=null) ? l2.getAcceptedStomatalConductanceForOutput()  : 0;
+			a3 	= (l3!=null) ? l3.getAcceptedStomatalConductanceForOutput()  : 0;
+			a4 	= (l4!=null) ? l4.getAcceptedStomatalConductanceForOutput()  : 0;
+			a5 	= (l5!=null) ? l5.getAcceptedStomatalConductanceForOutput()  : 0;
+			a6 	= (l6!=null) ? l6.getAcceptedStomatalConductanceForOutput()  : 0;
+			a7 	= (l7!=null) ? l7.getAcceptedStomatalConductanceForOutput()  : 0;
+			a8 	= (l8!=null) ? l8.getAcceptedStomatalConductanceForOutput()  : 0;
+			a9 	= (l9!=null) ? l9.getAcceptedStomatalConductanceForOutput()  : 0;
+			a10 = (l10!=null)? l10.getAcceptedStomatalConductanceForOutput() : 0;
+			a11 = (l11!=null)? l11.getAcceptedStomatalConductanceForOutput() : 0;
+			a12 = (l12!=null)? l12.getAcceptedStomatalConductanceForOutput() : 0;
+			a13 = (l13!=null)? l13.getAcceptedStomatalConductanceForOutput() : 0;
+			a14 = (l14!=null)? l14.getAcceptedStomatalConductanceForOutput() : 0;
+			a15 = (l15!=null)? l15.getAcceptedStomatalConductanceForOutput() : 0;
+			a16 = (l16!=null)? l16.getAcceptedStomatalConductanceForOutput() : 0;
 			FineRoot rt = first((* r:FineRoot, (r.plantNumber == INDI_ID_A && r.isReportable ) *) );
 		}
 		if (chart == 28) {

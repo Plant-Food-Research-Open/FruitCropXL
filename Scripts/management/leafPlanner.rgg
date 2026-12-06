@@ -176,7 +176,15 @@ import budReflectionUtils.*;
  */
 
 public class LeafPlanner {
-	
+
+  // Seeded stream for tie/random leaf-removal shuffles; reseeded per run by resetRandom().
+  static final java.util.Random _rng = new java.util.Random(12345L);
+
+  /** Reseed the planner shuffle stream at the start of a run (same seed => same removals). */
+  public static void resetRandom(long seed) {
+    _rng.setSeed(seed);
+  }
+
   // --------------------------------------------------------------------------
   // PRUNING STATS (T2 ONLY, NOT TWINNING)
   // --------------------------------------------------------------------------
@@ -192,21 +200,42 @@ public class LeafPlanner {
   static boolean recordPruneStats                    = false;
   // Minimum vertical span (m) for a root to be managed as an upright-region upright.
   static final double UPRIGHT_REGION_MIN_SPAN_M      = 2.0;
+  // Grid cells own their minimum/lower edge; internal boundaries belong to the
+  // upper/right cell; the outer maximum edge is included within this tolerance.
+  public static final double GRID_EDGE_TOLERANCE_M    = 1.0e-9;
+  static final double GRID_TARGET_ABS_TOLERANCE_M2    = 0.05;
+  // Experimental spatial thinning: midpoint neighbourhood and near-coincident
+  // blade-base AND blade-tip tolerances, all in metres. These are geometric
+  // selection heuristics, not proof of duplicated organs or polygon overlap.
+  public static final double SPATIAL_THINNING_RADIUS_M = 0.10;
+  public static final double SPATIAL_NEAR_COINCIDENT_M = 0.01;
   // --------------------------------------------------------------------------
   // CONFIG STRUCTURE
   // --------------------------------------------------------------------------
-  static final class Cfg {
-	  String targetMode;      // "none", "wholeTree", "gridBased", "uprightRegions"
+  public static final class Cfg {
+	  String targetMode;      // also opt-in "spatialThinning" and "spatialThenGrid"
 	  boolean uprightRegionMode; // true => bottom/middle/top upright-region LA reconciliation
 	  double targetLA;        // whole-tree target (T1 & twinning)
 	  double maxDeltaFrac;    // allowed deviation for whole-tree mode
 	  boolean gridMode;       // if true → use grid-based LA targets
 	  double[] uprightRegionTargets; // explicit per-upright x 3 targets (m2)
 	
-	  int gridNx, gridNz;
-	  double gridXmin, gridXmax;
-	  double gridZmin, gridZmax;
+	  public int gridNx, gridNz;
+	  public double gridXmin, gridXmax;
+	  public double gridZmin, gridZmax;
 	  double[] gridLATargets; // per-cell leaf-area targets
+	  int reconciliationStage;
+	  double initialWholeTreeLA;
+	  double initialInGridLA;
+	  double initialOutsideGridLA;
+	  double gridTargetSum;
+	  int gridLeavesRemoved;
+	  double gridLeafAreaRemoved;
+	  int gridLeavesScaled;
+	  boolean gridDryRun;
+	  java.util.Map initialGridCellByLeaf;
+	  java.util.Map initialLeafPositionByLeaf;
+	  double initialInternodeLengthM;
 	
 	  // T2 pruning
 	  double pruneFraction;   // fraction of leaves to remove (0–1)
@@ -214,6 +243,12 @@ public class LeafPlanner {
 	  int pruneDOY;           // DOY at which pruning is executed
 		  int pruneMode;          // 0 = Apply a fixed pruning intensity, 1 remove fraction based LA_afterVeg and pruneTargetLA
 		}
+
+  static final class GridLeafPosition {
+    double x;
+    double y;
+    double z;
+  }
 
 	  // Cached candidate for dense+rank leaf removal priority.
 	  static final class LeafCand {
@@ -290,7 +325,8 @@ public static void runFromProjectParams_T1(boolean dryRun) {
 
   // For logging: derive an aggregate "target total LA" if grid-based.
   double targetTotal = cfg.targetLA;
-  if (cfg.gridMode && cfg.gridLATargets != null) {
+  if (cfg.gridMode && cfg.gridLATargets != null
+      && !"spatialThenGrid".equals(cfg.targetMode)) {
     double sum = 0.0;
     for (int i = 0; i < cfg.gridLATargets.length; i++) {
       sum += cfg.gridLATargets[i];
@@ -306,9 +342,17 @@ public static void runFromProjectParams_T1(boolean dryRun) {
   println("  dryRun   = " + dryRun);
   println("==========================================================");
 
-  runTwinning_T1(dryRun);
-  
+  if ("spatialThinning".equals(cfg.targetMode) || "spatialThenGrid".equals(cfg.targetMode)) {
+    runSpatialThinning(cfg, dryRun);
+    return;
+  }
+  if (cfg.uprightRegionMode) runUprightRegion_T1(cfg, LA, dryRun, 1);
+  else if (!cfg.gridMode) runWholeTree_T1(cfg, LA, dryRun);
+  else runGridBased_T1(cfg, LA, dryRun);
+
   derive();
+  Organ.compactPendingVegetativeRegistriesAfterGraphFlush();
+  if (cfg.gridMode) reportGridLeafAreas(cfg, "after derive");
 }
 
 // --------------------------------------------------------------------------
@@ -324,7 +368,8 @@ public static void runFromProjectParams_T2(boolean dryRun) {
   double LA = computeLeafAreaAllLeaves();
 
   double targetTotal = cfg.targetLA;
-  if (cfg.gridMode && cfg.gridLATargets != null) {
+  if (cfg.gridMode && cfg.gridLATargets != null
+      && !"spatialThenGrid".equals(cfg.targetMode)) {
     double sum = 0.0;
     int i;
     for (i = 0; i < cfg.gridLATargets.length; i++) {
@@ -341,10 +386,19 @@ public static void runFromProjectParams_T2(boolean dryRun) {
   println("  dryRun   = " + dryRun);
   println("==========================================================");
 
-  runTwinning_T2(dryRun);
+  if ("spatialThinning".equals(cfg.targetMode) || "spatialThenGrid".equals(cfg.targetMode)) {
+    runSpatialThinning(cfg, dryRun);
+    return;
+  }
+  if (cfg.uprightRegionMode) runUprightRegion_T1(cfg, LA, dryRun, 2);
+  else if (!cfg.gridMode) runWholeTree_T1(cfg, LA, dryRun);
+  else runGridBased_T1(cfg, LA, dryRun);
 
   // geometry/derived updates after twinning
   derive();
+  Organ.compactPendingVegetativeRegistriesAfterGraphFlush();
+
+  if (cfg.gridMode) reportGridLeafAreas(cfg, "after derive");
 
   double LA_final = computeLeafAreaAllLeaves();
   println("[LeafPlanner/T2-twinning] END: LA≈" + round3(LA_final)
@@ -406,6 +460,7 @@ public static void runFromProjectParams_Prune(boolean dryRun) {
 
   
   derive();
+  Organ.compactPendingVegetativeRegistriesAfterGraphFlush();
 
   double LA_afterVeg = computeLeafAreaAllLeaves();
 
@@ -427,6 +482,7 @@ public static void runFromProjectParams_Prune(boolean dryRun) {
       removeFractionLeaves_T2(cfg.pruneFraction, false, cfg);
     }
     derive();
+    Organ.compactPendingVegetativeRegistriesAfterGraphFlush();
   }
 
   double LA_final = computeLeafAreaAllLeaves();
@@ -825,6 +881,7 @@ static boolean isVegetativeShootRoot(Internode itn) {
 
   static void removeInternode(Internode itn) {
     try {
+	  itn.unregisterVegetativeInternodeOwner();
       [ itn ==>> ; ];
     } catch (Throwable t) {}
   }
@@ -1149,7 +1206,8 @@ static void scaleOrgansWholeTree(double lengthFactor) {
 // ========================================================================
 static void runGridBased_T1(Cfg cfg, double LA, boolean dryRun) {
   if (useAutoFitTwinningGridBoundsMode()) {
-    autoFitGridBoundsToCurrentLeafCanopy(cfg, "[LeafPlanner/T1-grid]");
+    autoFitGridBoundsToCurrentLeafCanopy(cfg,
+        "[LeafPlanner/T" + cfg.reconciliationStage + "-grid]");
   }
 
   int cells = cfg.gridNx * cfg.gridNz;
@@ -1161,33 +1219,96 @@ static void runGridBased_T1(Cfg cfg, double LA, boolean dryRun) {
 
   double[] LA_by_cell             = new double[cells];
   java.util.List[] leaves_by_cell = new java.util.ArrayList[cells];
+  int[] count_by_cell             = new int[cells];
+  cfg.initialGridCellByLeaf = new java.util.HashMap();
+  cfg.initialLeafPositionByLeaf = new java.util.HashMap();
+  cfg.gridLeavesRemoved = 0;
+  cfg.gridLeafAreaRemoved = 0.0;
+  cfg.gridLeavesScaled = 0;
+  cfg.gridDryRun = dryRun;
+  cfg.gridTargetSum = 0.0;
+
+  for (int c = 0; c < cells; c++) {
+    double target = cfg.gridLATargets[c];
+    if (!isFiniteNonNegative(target)) {
+      println("[LeafPlanner/T" + cfg.reconciliationStage
+            + "] ERROR: invalid grid leaf-area target in cell " + c
+            + ": " + target);
+      return;
+    }
+    cfg.gridTargetSum += target;
+  }
 
   // --------------------------------------------------------------------
   // 1) Accumulate LA per grid cell and record which leaves live there
   // --------------------------------------------------------------------
+  cfg.initialWholeTreeLA = 0.0;
+  cfg.initialInGridLA = 0.0;
+  cfg.initialOutsideGridLA = 0.0;
+  cfg.initialInternodeLengthM = computeInternodeLengthAll();
   for (Leaf lf : (* l:Leaf, (l.plantNumber == 1) *)) {
     try { lf.update3D(); } catch (Throwable t) {}
 
     double xr = localXRow(lf);
     double zr = zBase(lf);
+    double area = safeLeafArea(lf);
+    cfg.initialWholeTreeLA += area;
 
     int c = gridIndex(cfg, xr, zr);
-    if (c < 0) continue;
+    cfg.initialGridCellByLeaf.put(lf, Integer.valueOf(c));
+    GridLeafPosition position = new GridLeafPosition();
+    try {
+      position.x = lf.x;
+      position.y = lf.y;
+      position.z = lf.z;
+    } catch (Throwable t) {
+      position.x = xr;
+      position.y = 0.0;
+      position.z = zr;
+    }
+    cfg.initialLeafPositionByLeaf.put(lf, position);
+    if (c < 0) {
+      cfg.initialOutsideGridLA += area;
+      continue;
+    }
 
     if (leaves_by_cell[c] == null) leaves_by_cell[c] = new java.util.ArrayList();
     leaves_by_cell[c].add(lf);
-    LA_by_cell[c] += Math.max(0.0, lf.area);
+    count_by_cell[c]++;
+    LA_by_cell[c] += area;
+    cfg.initialInGridLA += area;
   }
 
-  println("[LeafPlanner/T1] GRID REPORT (before scaling/removal):");
+  String boundsMode = "PREDEFINED";
+  try { boundsMode = twinningGridBoundsMode; } catch (Throwable t) {}
+  println("[LeafPlanner/T" + cfg.reconciliationStage + "] LeafPlanner grid reconciliation");
+  println("  Grid bounds mode: " + boundsMode);
+  println("  Resolved xMin: " + round3(cfg.gridXmin));
+  println("  Resolved xMax: " + round3(cfg.gridXmax));
+  println("  Resolved zMin: " + round3(cfg.gridZmin));
+  println("  Resolved zMax: " + round3(cfg.gridZmax));
+  println("  Grid nx: " + cfg.gridNx);
+  println("  Grid nz: " + cfg.gridNz);
+  println("  whole-tree leaf area (m2): " + round3(cfg.initialWholeTreeLA));
+  println("  leaf area inside resolved grid (m2): " + round3(cfg.initialInGridLA));
+  println("  leaf area outside resolved grid (m2): " + round3(cfg.initialOutsideGridLA));
+  println("  target whole-tree leaf area (m2): " + round3(cfg.targetLA));
+  println("  sum grid target LA (m2): " + round3(cfg.gridTargetSum));
+  reportGridCanopyGeometry("before grid reconciliation");
+
   for (int c = 0; c < cells; c++) {
     double targ = cfg.gridLATargets[c];
     double cur  = LA_by_cell[c];
-    double rel  = (targ > 0.0) ? ((targ - cur) / targ) : 0.0;
-    println("  cell " + c
-          + " LA_cur=" + round3(cur)
-          + " LA_targ=" + round3(targ)
-          + " relΔ=" + round3(rel));
+    String operation = "none";
+    if (cur < targ && cur > 0.0) operation = "scale leaf blades up";
+    else if (cur > targ) operation = "remove low-rank leaves, then correct retained leaf size";
+    else if (cur <= 0.0 && targ > 0.0) operation = "unachievable: empty cell; no leaves generated";
+    println("  cell=" + c
+          + " leafCount=" + count_by_cell[c]
+          + " LA_before=" + round3(cur)
+          + " LA_target=" + round3(targ)
+          + " requiredChange=" + round3(targ - cur)
+          + " operation=" + operation);
   }
 
   if (dryRun) {
@@ -1211,23 +1332,26 @@ static void runGridBased_T1(Cfg cfg, double LA, boolean dryRun) {
     double cur  = LA_by_cell[c];
 
     java.util.List list = leaves_by_cell[c];
-    if (targ <= 0.0) continue;        // no target in this cell
     if (list == null || list.isEmpty()) continue;
 
     double diff = targ - cur;         // >0 → want more LA, <0 → too much
 
     if (diff > 0.0 && cur > 0.0) {
-      double rel          = diff / targ;      // relative deviation
-      double lengthFactor = 1.0 + rel;        // > 1 because diff>0
-      if (lengthFactor < 1.0) lengthFactor = 1.0;
+      double lengthFactor = leafAreaLengthFactor(cur, targ);
+      if (!isFinitePositive(lengthFactor)) {
+        println("[LeafPlanner/T" + cfg.reconciliationStage
+              + "] ERROR: invalid scale-up factor for cell " + c
+              + " current=" + cur + " target=" + targ);
+        continue;
+      }
 
-      println("[LeafPlanner/T1] cell " + c
+      println("[LeafPlanner/T" + cfg.reconciliationStage + "] cell " + c
             + " LA_cur=" + round3(cur)
             + " < LA_targ=" + round3(targ)
             + " → scaleUP lengthFactor=" + round3(lengthFactor)
             + " (leaves=" + list.size() + ")");
 
-      scaleOrgansInGridCell(list, lengthFactor, c);
+      cfg.gridLeavesScaled += scaleOrgansInGridCell(list, lengthFactor, c);
     } else if (diff < 0.0) {
       CellExcess ce = new CellExcess();
       ce.cell = c;
@@ -1264,26 +1388,212 @@ static void runGridBased_T1(Cfg cfg, double LA, boolean dryRun) {
 
     for (int i = 0; i < excessCells.size(); i++) {
       CellExcess ce = (CellExcess) excessCells.get(i);
-      println("[LeafPlanner/T1] cell " + ce.cell
+      println("[LeafPlanner/T" + cfg.reconciliationStage + "] cell " + ce.cell
             + " LA_cur=" + round3(LA_by_cell[ce.cell])
             + " > LA_targ=" + round3(cfg.gridLATargets[ce.cell])
             + " → remove leaves, excessLA=" + round3(ce.excessArea)
             + " excessDens=" + round3(ce.excessDensity)
             + " (leaves=" + ce.leaves.size() + ")");
 
-      pruneLeavesInGridCell_DenseRank(ce.leaves, ce.excessArea, ce.cell);
+      java.util.Set removed = pruneLeavesInGridCell_DenseRank(
+          ce.leaves, ce.excessArea, ce.cell);
+      java.util.List retained = new java.util.ArrayList();
+      double removedArea = 0.0;
+      double retainedArea = 0.0;
+      for (int j = 0; j < ce.leaves.size(); j++) {
+        Leaf lf = (Leaf) ce.leaves.get(j);
+        double area = safeLeafArea(lf);
+        if (removed.contains(lf)) removedArea += area;
+        else {
+          retained.add(lf);
+          retainedArea += area;
+        }
+      }
+      cfg.gridLeavesRemoved += removed.size();
+      cfg.gridLeafAreaRemoved += removedArea;
+
+      double target = cfg.gridLATargets[ce.cell];
+      if (retainedArea > 0.0 && Math.abs(retainedArea - target) > 1.0e-12) {
+        double correctionFactor = leafAreaLengthFactor(retainedArea, target);
+        if (isFinitePositive(correctionFactor)) {
+          println("[LeafPlanner/T" + cfg.reconciliationStage + "] cell " + ce.cell
+                + " retained LA=" + round3(retainedArea)
+                + " → final leaf-blade correction factor=" + round3(correctionFactor));
+          cfg.gridLeavesScaled += scaleOrgansInGridCell(
+              retained, correctionFactor, ce.cell);
+        } else {
+          println("[LeafPlanner/T" + cfg.reconciliationStage
+                + "] ERROR: invalid retained-leaf correction factor for cell "
+                + ce.cell + " current=" + retainedArea + " target=" + target);
+        }
+      } else if (retainedArea <= 0.0 && target > 0.0) {
+        println("[LeafPlanner/T" + cfg.reconciliationStage + "] WARN: cell "
+              + ce.cell + " target " + round3(target)
+              + " m2 cannot be reached because discrete removal left no retained leaves.");
+      }
     }
   }
+
+}
+
+static void reportGridLeafAreas(Cfg cfg, String phase) {
+  if (cfg == null || cfg.gridNx <= 0 || cfg.gridNz <= 0) return;
+  int cells = cfg.gridNx * cfg.gridNz;
+  double[] achieved = new double[cells];
+  int[] leafCounts = new int[cells];
+  double wholeTree = 0.0;
+  double inGrid = 0.0;
+  double outsideGrid = 0.0;
+  int migrations = 0;
+  double maximumLeafBaseDisplacementM = 0.0;
+
+  for (Leaf lf : (* l:Leaf, (l.plantNumber == 1) *)) {
+    if (lf == null) continue;
+    try { lf.update3D(); } catch (Throwable t) {}
+    double xr = localXRow(lf);
+    double zr = zBase(lf);
+    double area = safeLeafArea(lf);
+    wholeTree += area;
+    int c = gridIndex(cfg, xr, zr);
+    if (c < 0) {
+      outsideGrid += area;
+    } else {
+      achieved[c] += area;
+      leafCounts[c]++;
+      inGrid += area;
+    }
+
+    if (cfg.initialGridCellByLeaf != null) {
+      Integer initialCell = (Integer) cfg.initialGridCellByLeaf.get(lf);
+      if (initialCell != null && initialCell.intValue() != c) migrations++;
+    }
+    if (cfg.initialLeafPositionByLeaf != null) {
+      GridLeafPosition initialPosition =
+          (GridLeafPosition) cfg.initialLeafPositionByLeaf.get(lf);
+      if (initialPosition != null) {
+        double xNow = xr;
+        double yNow = 0.0;
+        double zNow = zr;
+        try {
+          xNow = lf.x;
+          yNow = lf.y;
+          zNow = lf.z;
+        } catch (Throwable t) {}
+        double dxPosition = xNow - initialPosition.x;
+        double dyPosition = yNow - initialPosition.y;
+        double dzPosition = zNow - initialPosition.z;
+        double displacement = Math.sqrt(dxPosition * dxPosition
+            + dyPosition * dyPosition + dzPosition * dzPosition);
+        if (isFiniteNonNegative(displacement)
+            && displacement > maximumLeafBaseDisplacementM) {
+          maximumLeafBaseDisplacementM = displacement;
+        }
+      }
+    }
+  }
+
+  println("[LeafPlanner/T" + cfg.reconciliationStage
+        + "] GRID REPORT (" + phase + ", m2):");
+  for (int c = 0; c < cells; c++) {
+    double target = cfg.gridLATargets[c];
+    double absError = Math.abs(achieved[c] - target);
+    double relError = (target > 0.0) ? absError / target
+        : ((absError <= 1.0e-12) ? 0.0 : Double.POSITIVE_INFINITY);
+    String relErrorText = Double.isInfinite(relError)
+        ? "Inf" : String.valueOf(round3(relError));
+    println("  cell=" + c
+          + " leafCount=" + leafCounts[c]
+          + " LA_achieved=" + round3(achieved[c])
+          + " LA_target=" + round3(target)
+          + " absoluteError=" + round3(absError)
+          + " relativeError=" + relErrorText);
+  }
+
+  println("[LeafPlanner/T" + cfg.reconciliationStage + "] GRID SUMMARY:");
+  println("  initial whole-tree LA (m2): " + round3(cfg.initialWholeTreeLA));
+  println("  final whole-tree LA (m2): " + round3(wholeTree));
+  println("  target whole-tree LA (m2): " + round3(cfg.targetLA));
+  println("  grid target sum (m2): " + round3(cfg.gridTargetSum));
+  println("  sum achieved grid LA (m2): " + round3(inGrid));
+  println("  outside-grid LA (m2): " + round3(outsideGrid));
+  println("  leaves removed: " + cfg.gridLeavesRemoved);
+  println("  leaf area removed (m2): " + round3(cfg.gridLeafAreaRemoved));
+  println("  leaves scaled: " + cfg.gridLeavesScaled);
+  println("  unexpected cell migrations: " + migrations);
+  println("  max retained leaf-base displacement (m): "
+        + round3(maximumLeafBaseDisplacementM));
+  double finalInternodeLengthM = computeInternodeLengthAll();
+  println("  internode length change from reconciliation (m): "
+        + round3(finalInternodeLengthM - cfg.initialInternodeLengthM));
+
+  if (!cfg.gridDryRun && cfg.targetLA > 0.0) {
+    double targetAgreementTolerance = Math.min(GRID_TARGET_ABS_TOLERANCE_M2,
+        Math.max(1.0e-9, 0.01 * Math.abs(cfg.targetLA)));
+    if (Math.abs(cfg.gridTargetSum - cfg.targetLA) <= targetAgreementTolerance) {
+      double finalError = Math.abs(wholeTree - cfg.targetLA);
+      if (finalError > targetAgreementTolerance) {
+        println("[LeafPlanner/T" + cfg.reconciliationStage
+              + "] ERROR: final whole-tree LA differs from its target by "
+              + round3(finalError) + " m2 (tolerance="
+              + round3(targetAgreementTolerance) + " m2).");
+      }
+    } else {
+      println("[LeafPlanner/T" + cfg.reconciliationStage
+            + "] WARN: grid target sum and whole-tree target differ;"
+            + " gridSum=" + round3(cfg.gridTargetSum)
+            + " wholeTreeTarget=" + round3(cfg.targetLA));
+    }
+
+    if (cfg.reconciliationStage == 2
+        && !gridReductionIsMonotonic(
+            cfg.initialWholeTreeLA, cfg.targetLA, wholeTree)) {
+      println("[LeafPlanner/T2] ERROR: target was below initial LA,"
+            + " but reconciliation increased whole-tree LA.");
+    }
+  }
+}
+
+static void reportGridCanopyGeometry(String phase) {
+  int leaves = 0;
+  double leafArea = 0.0;
+  double minZ = Double.POSITIVE_INFINITY;
+  double maxZ = Double.NEGATIVE_INFINITY;
+  double minX = Double.POSITIVE_INFINITY;
+  double maxX = Double.NEGATIVE_INFINITY;
+  double maxRadius = 0.0;
+  for (Leaf lf : (* l:Leaf, (l.plantNumber == 1) *)) {
+    if (lf == null) continue;
+    try { lf.update3D(); } catch (Throwable t) {}
+    leaves++;
+    leafArea += Math.max(0.0, lf.area);
+    if (lf.z < minZ) minZ = lf.z;
+    if (lf.endZ > maxZ) maxZ = lf.endZ;
+    double xr = localXRow(lf);
+    if (xr < minX) minX = xr;
+    if (xr > maxX) maxX = xr;
+    double dx = lf.x - tx;
+    double dy = lf.y - ty;
+    double radius = Math.sqrt(dx * dx + dy * dy);
+    if (radius > maxRadius) maxRadius = radius;
+  }
+  println("[LeafPlanner] CANOPY GEOMETRY (" + phase + "):"
+      + " leafCount=" + leaves
+      + " rawLeafArea_m2=" + round3(leafArea)
+      + " foliageBase_m=" + round3(minZ)
+      + " foliageTop_m=" + round3(maxZ)
+      + " localRowWidth_m=" + round3(maxX - minX)
+      + " maxHorizontalRadius_m=" + round3(maxRadius));
 }
 
 // ------------------------------------------------------------------------
 // Helper: prune leaves in a grid cell until 'excessArea' is removed
 // ------------------------------------------------------------------------
-static void pruneLeavesInGridCell_DenseRank(java.util.List leavesInCell,
-                                            double excessArea,
-                                            int cellIndex) {
-  if (leavesInCell == null || leavesInCell.isEmpty()) return;
-  if (excessArea <= 0.0) return;
+static java.util.Set pruneLeavesInGridCell_DenseRank(java.util.List leavesInCell,
+                                                     double excessArea,
+                                                     int cellIndex) {
+  java.util.Set removed = new java.util.HashSet();
+  if (leavesInCell == null || leavesInCell.isEmpty()) return removed;
+  if (excessArea <= 0.0) return removed;
 
   java.util.List typed = new java.util.ArrayList();
   int i;
@@ -1291,7 +1601,7 @@ static void pruneLeavesInGridCell_DenseRank(java.util.List leavesInCell,
     Object o = leavesInCell.get(i);
     if (o instanceof Leaf) typed.add((Leaf) o);
   }
-  if (typed.isEmpty()) return;
+  if (typed.isEmpty()) return removed;
 
   // Cell density is constant within a cell, so rank ASC then area DESC.
   java.util.Collections.sort(typed, new java.util.Comparator() {
@@ -1335,6 +1645,7 @@ static void pruneLeavesInGridCell_DenseRank(java.util.List leavesInCell,
 
     removedLA += a;
     removedCount++;
+    removed.add(lf);
     removeLeaf(lf);
   }
 
@@ -1343,37 +1654,32 @@ static void pruneLeavesInGridCell_DenseRank(java.util.List leavesInCell,
         + " removedLA=" + round3(removedLA)
         + " requestedExcess=" + round3(excessArea)
         + " using lowRank-first priority.");
+  return removed;
 }
 
 // ------------------------------------------------------------------
-// Scale leaf + petiole + internode geometry for one grid cell.
+// Scale leaf-blade geometry for one leaf-area target cell.
 //
 // - leavesInCell: all Leaf instances that were assigned to cell c
 //                 (e.g. leaves_by_cell[c]).
 // - lengthFactor: scale factor for lengths (L' = L * lengthFactor).
-//                 Leaf area/biomass are scaled ~ lengthFactor².
+//                 Leaf area is scaled by lengthFactor²; supporting-organ
+//                 geometry and biomass are intentionally unchanged.
 // - cellIndex   : just for logging.
 // ------------------------------------------------------------------
-static void scaleOrgansInGridCell(java.util.List leavesInCell,
-                                  double lengthFactor,
-                                  int cellIndex) {
-  if (leavesInCell == null || leavesInCell.isEmpty()) return;
-  if (lengthFactor <= 0.0) {
-    println("[LeafPlanner/T1] scaleOrgansInGridCell: lengthFactor<=0 → skip (cell "
+static int scaleOrgansInGridCell(java.util.List leavesInCell,
+                                double lengthFactor,
+                                int cellIndex) {
+  if (leavesInCell == null || leavesInCell.isEmpty()) return 0;
+  if (!isFinitePositive(lengthFactor)) {
+    println("[LeafPlanner/grid] scaleOrgansInGridCell: invalid lengthFactor → skip (cell "
           + cellIndex + ")");
-    return;
+    return 0;
   }
 
   double areaFactor = lengthFactor * lengthFactor;
 
-  // Make sure we don't scale the same petiole / internode multiple times
-  // if several leaves in this cell are attached to the same organs.
-  java.util.Set seenPet = new java.util.HashSet();   // Set<Petiole>
-  java.util.Set seenItn = new java.util.HashSet();   // Set<Internode>
-
   int nLeaves = 0;
-  int nPet    = 0;
-  int nItn    = 0;
 
   int i;
   for (i = 0; i < leavesInCell.size(); i++) {
@@ -1393,62 +1699,13 @@ static void scaleOrgansInGridCell(java.util.List leavesInCell,
     try { lf.area    *= areaFactor; }    catch (Throwable t) {}
 
     nLeaves++;
-
-    // ----------------- PETIOLE SCALING ------------------------------
-    try {
-      Petiole pt = null;
-      try {
-        // any upstream petiole on the same axis will do
-        pt = first((* lf (<--)+ p:Petiole *));
-      } catch (Throwable t2) {
-        pt = null;
-      }
-
-      if (pt != null && !seenPet.contains(pt)) {
-        seenPet.add(pt);
-
-        try { pt.length  *= lengthFactor; } catch (Throwable t2) {}
-        try { pt.width   *= lengthFactor; } catch (Throwable t2) {}
-        // If you maintain biomass/area on petioles, you can treat them
-        // like slender rods: biomass ∝ length.
-        nPet++;
-      }
-    } catch (Throwable t) {
-      // be robust across species where Petiole may differ
-    }
-
-    // ----------------- INTERNODE SCALING ----------------------------
-    try {
-      Internode itn = null;
-      try {
-        // go upstream from the leaf to its supporting internode
-        //The last object in the query is the query target
-        itn = first((* lf (<--)+ Internode *));
-      } catch (Throwable t2) {
-        itn = null;
-      }
-
-      if (itn != null && !seenItn.contains(itn)) {
-        seenItn.add(itn);
-
-        try { itn.length   *= lengthFactor; } catch (Throwable t2) {}
-        try { itn.diameter *= lengthFactor; } catch (Throwable t2) {}
-
-        // Very rough: biomass scales ~ length for a fixed diameter,
-        //leave biomass for the organ update itself. 
-
-        nItn++;
-      }
-    } catch (Throwable t) {
-      // ignore if Internode / biomass fields differ across architectures
-    }
   }
 
-  println("[LeafPlanner/T1] scaleOrgansInGridCell cell=" + cellIndex
+  println("[LeafPlanner/grid] scaleOrgansInGridCell cell=" + cellIndex
         + " factor=" + round3(lengthFactor)
         + " leaves=" + nLeaves
-        + " petioles=" + nPet
-        + " internodes=" + nItn);
+        + " petioles=0 internodes=0 (leaf blades only)");
+  return nLeaves;
 }
 
 
@@ -1463,6 +1720,10 @@ public static void runTwinning_T1(boolean dryRun) {
     return;
   }
   double LA = computeLeafAreaAllLeaves();
+  if ("spatialThinning".equals(cfg.targetMode) || "spatialThenGrid".equals(cfg.targetMode)) {
+    runSpatialThinning(cfg, dryRun);
+    return;
+  }
   if (cfg.uprightRegionMode) runUprightRegion_T1(cfg, LA, dryRun, 1);
   else if (!cfg.gridMode) runWholeTree_T1(cfg, LA, dryRun);
   else runGridBased_T1(cfg, LA, dryRun);
@@ -1476,16 +1737,517 @@ public static void runTwinning_T2(boolean dryRun) {
     return;
   }
   double LA = computeLeafAreaAllLeaves();
+  if ("spatialThinning".equals(cfg.targetMode) || "spatialThenGrid".equals(cfg.targetMode)) {
+    runSpatialThinning(cfg, dryRun);
+    return;
+  }
   if (cfg.uprightRegionMode) runUprightRegion_T1(cfg, LA, dryRun, 2);
   else if (!cfg.gridMode) runWholeTree_T1(cfg, LA, dryRun);  // same logic is fine
   else runGridBased_T1(cfg, LA, dryRun);
 }
 
+  /** Pure selection result; leaf areas and neighbour-area sums have units m2. */
+  public static final class SpatialThinningPlan {
+    public boolean[] removed;
+    public int[] removalOrder;
+    public int removedCount;
+    public double initialArea;
+    public double finalArea;
+    public double lastRemovedArea;
+    public long nearPairsBefore;
+    public long nearPairsAfter;
+    public double meanNeighbourAreaBefore;
+    public double meanNeighbourAreaAfter;
+    public double maxNeighbourAreaBefore;
+    public double maxNeighbourAreaAfter;
+    public int spatialRemovedCount;
+    public int gridRemovedCount;
+    public double areaAfterSpatial;
+    public double spatialDensityCutoff;
+    public long nearPairsAfterSpatial;
+    public double gridWeightSum;
+    public double outsideAreaAfterSpatial;
+    public double[] gridAreasAfterSpatial;
+    public double[] effectiveGridTargets;
+    public double[] finalGridAreas;
+    public boolean gridSkippedTargetReached;
+  }
+
+  /** Squared distance between two row triples; rows are in metres. */
+  static double spatialDistanceSquared(double[] a, int ai, double[] b, int bi) {
+    double dx = a[ai] - b[bi];
+    double dy = a[ai + 1] - b[bi + 1];
+    double dz = a[ai + 2] - b[bi + 2];
+    return dx * dx + dy * dy + dz * dz;
+  }
+
+  /**
+   * Select whole blades to remove, without touching the graph or the input rows.
+   * Each row is base x/y/z, tip x/y/z (m), blade area (m2). Near-coincident
+   * endpoints get first priority; otherwise choose the greatest remaining
+   * neighbour area within 0.10 m of the blade midpoint. Equal scores use stable
+   * graph IDs. Neighbour areas are decremented after each selected removal.
+   * The final area is at or below target (1e-12 m2 roundoff allowance), by
+   * less than the last removed blade.
+   */
+  public static SpatialThinningPlan selectSpatialThinning(double[][] geometry,
+                                                          long[] stableIds,
+                                                          double targetArea) {
+    return selectSpatialThinningCore(geometry, stableIds, targetArea, null, null);
+  }
+
+  /** Combined removal-only plan. Cell -1 denotes a blade outside the frozen grid. */
+  public static SpatialThinningPlan selectSpatialThenGrid(double[][] geometry,
+                                                         long[] stableIds,
+                                                         double targetArea,
+                                                         int[] cells,
+                                                         double[] gridWeights) {
+    if (cells == null || gridWeights == null) {
+      throw new IllegalArgumentException("Combined thinning requires frozen cells and grid weights");
+    }
+    return selectSpatialThinningCore(geometry, stableIds, targetArea, cells, gridWeights);
+  }
+
+  /**
+   * Allocate feasible cell targets as min(available, lambda * weight), in m2.
+   * Empty/deficient cells are capped; their share is redistributed among cells
+   * that still have capacity. Zero weights stay zero, never invented or replaced.
+   */
+  public static double[] removalOnlyGridTargets(double[] available,
+                                                double[] weights,
+                                                double budget) {
+    if (available == null || weights == null || available.length != weights.length
+        || !isFiniteNonNegative(budget)) {
+      throw new IllegalArgumentException("Invalid removal-only grid budget or arrays");
+    }
+    int n = available.length;
+    double weightSum = 0.0;
+    double capacity = 0.0;
+    boolean[] active = new boolean[n];
+    double[] targets = new double[n];
+    int i;
+    for (i = 0; i < n; i++) {
+      if (!isFiniteNonNegative(available[i]) || !isFiniteNonNegative(weights[i])) {
+        throw new IllegalArgumentException("Invalid grid area or weight in cell " + i);
+      }
+      weightSum += weights[i];
+      active[i] = weights[i] > 0.0;
+      if (active[i]) capacity += available[i];
+    }
+    if (!isFinitePositive(weightSum) || !isFiniteNonNegative(capacity)) {
+      throw new IllegalArgumentException("Grid weights must have a finite positive sum");
+    }
+    if (capacity + 1.0e-12 < budget) {
+      throw new IllegalArgumentException("Positive-weight grid capacity " + capacity
+          + " m2 cannot supply the retained-area budget " + budget + " m2");
+    }
+    double remaining = Math.min(budget, capacity);
+    double remainingWeights = weightSum;
+    for (int pass = 0; pass <= n && remaining > 1.0e-12; pass++) {
+      if (remainingWeights <= 0.0) break;
+      double lambda = remaining / remainingWeights;
+      boolean capped = false;
+      for (i = 0; i < n; i++) {
+        if (active[i] && available[i] < lambda * weights[i] - 1.0e-12) {
+          targets[i] = available[i];
+          remaining -= targets[i];
+          remainingWeights -= weights[i];
+          active[i] = false;
+          capped = true;
+        }
+      }
+      if (!capped) {
+        for (i = 0; i < n; i++) {
+          if (active[i]) targets[i] = Math.min(available[i], lambda * weights[i]);
+        }
+        remaining = 0.0;
+      }
+    }
+    double achieved = 0.0;
+    for (i = 0; i < n; i++) achieved += targets[i];
+    if (Math.abs(achieved - budget) > 1.0e-9) {
+      throw new IllegalArgumentException("Removal-only grid allocation did not close its area budget");
+    }
+    return targets;
+  }
+
+  static boolean spatialCandidatePreferred(int candidate, int chosen,
+                                            int[] nearCount, double[] neighbourArea,
+                                            long[] stableIds) {
+    if (chosen < 0) return true;
+    boolean hasNearPair = nearCount[candidate] > 0;
+    boolean chosenHasNearPair = nearCount[chosen] > 0;
+    if (hasNearPair != chosenHasNearPair) return hasNearPair;
+    double difference = neighbourArea[candidate] - neighbourArea[chosen];
+    return difference > 1.0e-12
+        || (Math.abs(difference) <= 1.0e-12 && stableIds[candidate] < stableIds[chosen]);
+  }
+
+  static void selectSpatialCandidate(SpatialThinningPlan plan, int chosen,
+                                     double[][] geometry, java.util.BitSet[] neighbours,
+                                     java.util.BitSet[] nearPairs, double[] neighbourArea,
+                                     int[] nearCount) {
+    plan.removed[chosen] = true;
+    plan.removalOrder[plan.removedCount] = chosen;
+    plan.removedCount++;
+    plan.lastRemovedArea = geometry[chosen][6];
+    plan.finalArea = Math.max(0.0, plan.finalArea - plan.lastRemovedArea);
+    for (int j = neighbours[chosen].nextSetBit(0); j >= 0;
+         j = neighbours[chosen].nextSetBit(j + 1)) {
+      if (!plan.removed[j]) {
+        neighbourArea[j] = Math.max(0.0, neighbourArea[j] - plan.lastRemovedArea);
+      }
+    }
+    for (int j = nearPairs[chosen].nextSetBit(0); j >= 0;
+         j = nearPairs[chosen].nextSetBit(j + 1)) {
+      if (!plan.removed[j]) {
+        nearCount[j]--;
+        plan.nearPairsAfter--;
+      }
+    }
+  }
+
+  static SpatialThinningPlan selectSpatialThinningCore(double[][] geometry,
+                                                       long[] stableIds,
+                                                       double targetArea,
+                                                       int[] cells,
+                                                       double[] gridWeights) {
+    if (geometry == null || stableIds == null || geometry.length != stableIds.length
+        || !isFiniteNonNegative(targetArea)) {
+      throw new IllegalArgumentException("Invalid spatial thinning arrays or target area");
+    }
+    int n = geometry.length;
+    boolean combined = cells != null;
+    if (combined && cells.length != n) {
+      throw new IllegalArgumentException("Frozen grid cell count differs from leaf count");
+    }
+    SpatialThinningPlan plan = new SpatialThinningPlan();
+    if (combined) {
+      // Validate weights even when no thinning is needed. A zero budget checks
+      // definitions without imposing the later, post-spatial capacity constraint.
+      removalOnlyGridTargets(new double[gridWeights.length], gridWeights, 0.0);
+      for (int c = 0; c < gridWeights.length; c++) plan.gridWeightSum += gridWeights[c];
+      for (int c = 0; c < n; c++) {
+        if (cells[c] < -1 || cells[c] >= gridWeights.length) {
+          throw new IllegalArgumentException("Invalid frozen grid cell at leaf " + c);
+        }
+      }
+    }
+    plan.removed = new boolean[n];
+    plan.removalOrder = new int[n];
+    double[][] midpoints = new double[n][3];
+    java.util.BitSet[] neighbours = new java.util.BitSet[n];
+    java.util.BitSet[] nearPairs = new java.util.BitSet[n];
+    double[] neighbourArea = new double[n];
+    int[] nearCount = new int[n];
+    int i, j;
+    for (i = 0; i < n; i++) {
+      double[] g = geometry[i];
+      if (g == null || g.length != 7 || !isFinitePositive(g[6])) {
+        throw new IllegalArgumentException("Invalid blade area or row at index " + i);
+      }
+      for (j = 0; j < 6; j++) {
+        if (Double.isNaN(g[j]) || Double.isInfinite(g[j])) {
+          throw new IllegalArgumentException("Invalid blade coordinate at index " + i);
+        }
+      }
+      for (j = 0; j < 3; j++) midpoints[i][j] = 0.5 * g[j] + 0.5 * g[j + 3];
+      neighbours[i] = new java.util.BitSet(n);
+      nearPairs[i] = new java.util.BitSet(n);
+      plan.initialArea += g[6];
+    }
+    if (!isFiniteNonNegative(plan.initialArea)) {
+      throw new IllegalArgumentException("Non-finite total blade area");
+    }
+
+    double radiusSquared = SPATIAL_THINNING_RADIUS_M * SPATIAL_THINNING_RADIUS_M;
+    double nearSquared = SPATIAL_NEAR_COINCIDENT_M * SPATIAL_NEAR_COINCIDENT_M;
+    for (i = 0; i < n; i++) {
+      for (j = i + 1; j < n; j++) {
+        if (spatialDistanceSquared(midpoints[i], 0, midpoints[j], 0) <= radiusSquared) {
+          neighbours[i].set(j);
+          neighbours[j].set(i);
+          neighbourArea[i] += geometry[j][6];
+          neighbourArea[j] += geometry[i][6];
+        }
+        if (spatialDistanceSquared(geometry[i], 0, geometry[j], 0) <= nearSquared
+            && spatialDistanceSquared(geometry[i], 3, geometry[j], 3) <= nearSquared) {
+          nearPairs[i].set(j);
+          nearPairs[j].set(i);
+          nearCount[i]++;
+          nearCount[j]++;
+          plan.nearPairsBefore++;
+        }
+      }
+    }
+    for (i = 0; i < n; i++) {
+      plan.meanNeighbourAreaBefore += neighbourArea[i];
+      plan.maxNeighbourAreaBefore = Math.max(plan.maxNeighbourAreaBefore, neighbourArea[i]);
+    }
+    if (n > 0) plan.meanNeighbourAreaBefore /= n;
+    plan.finalArea = plan.initialArea;
+    plan.nearPairsAfter = plan.nearPairsBefore;
+    if (combined && n > 0) {
+      double[] sortedDensity = (double[]) neighbourArea.clone();
+      java.util.Arrays.sort(sortedDensity);
+      int percentileIndex = Math.max(0, (int) Math.ceil(0.95 * n) - 1);
+      plan.spatialDensityCutoff = sortedDensity[percentileIndex];
+    }
+
+    // Area controls how many leaves are removed; near-pair and density scores
+    // only determine their order. No blade resizing or new geometry is allowed.
+    // A 1e-12 m2 allowance prevents subtraction roundoff selecting an extra leaf.
+    while (plan.finalArea > targetArea + 1.0e-12 && plan.removedCount < n) {
+      int chosen = -1;
+      for (i = 0; i < n; i++) {
+        if (plan.removed[i]) continue;
+        if (combined && nearCount[i] <= 0
+            && neighbourArea[i] <= plan.spatialDensityCutoff + 1.0e-12) continue;
+        if (spatialCandidatePreferred(i, chosen, nearCount, neighbourArea, stableIds)) {
+          chosen = i;
+        }
+      }
+      if (chosen < 0) break;
+      selectSpatialCandidate(plan, chosen, geometry, neighbours, nearPairs, neighbourArea, nearCount);
+    }
+    plan.spatialRemovedCount = plan.removedCount;
+    plan.areaAfterSpatial = plan.finalArea;
+    plan.nearPairsAfterSpatial = plan.nearPairsAfter;
+
+    if (combined) {
+      int cellCount = gridWeights.length;
+      plan.gridAreasAfterSpatial = new double[cellCount];
+      for (i = 0; i < n; i++) {
+        if (plan.removed[i]) continue;
+        if (cells[i] < 0) plan.outsideAreaAfterSpatial += geometry[i][6];
+        else plan.gridAreasAfterSpatial[cells[i]] += geometry[i][6];
+      }
+      if (plan.outsideAreaAfterSpatial > targetArea + 1.0e-12) {
+        throw new IllegalArgumentException("Outside-grid area after spatial cleanup "
+            + plan.outsideAreaAfterSpatial + " m2 exceeds whole-tree target " + targetArea
+            + " m2; grid removal cannot reach the target");
+      }
+      plan.finalGridAreas = (double[]) plan.gridAreasAfterSpatial.clone();
+      plan.gridSkippedTargetReached = plan.finalArea <= targetArea + 1.0e-12;
+      if (plan.gridSkippedTargetReached) {
+        // The spatial pass exhausted the removal budget; no further cell quota
+        // can be enforced without removing beyond the whole-tree target.
+        plan.effectiveGridTargets = (double[]) plan.gridAreasAfterSpatial.clone();
+      } else {
+        plan.effectiveGridTargets = removalOnlyGridTargets(plan.gridAreasAfterSpatial,
+            gridWeights, Math.max(0.0, targetArea - plan.outsideAreaAfterSpatial));
+        while (plan.finalArea > targetArea + 1.0e-12 && plan.removedCount < n) {
+          int chosenCell = -1;
+          double largestSurplus = 1.0e-12;
+          for (int c = 0; c < cellCount; c++) {
+            double surplus = plan.finalGridAreas[c] - plan.effectiveGridTargets[c];
+            if (surplus > largestSurplus) { largestSurplus = surplus; chosenCell = c; }
+          }
+          if (chosenCell < 0) {
+            throw new IllegalArgumentException("No grid surplus remains above the whole-tree target");
+          }
+          int chosen = -1;
+          for (i = 0; i < n; i++) {
+            if (plan.removed[i] || cells[i] != chosenCell) continue;
+            if (spatialCandidatePreferred(i, chosen, nearCount, neighbourArea, stableIds)) chosen = i;
+          }
+          if (chosen < 0) throw new IllegalArgumentException("Grid surplus cell has no removable blade");
+          selectSpatialCandidate(plan, chosen, geometry, neighbours, nearPairs, neighbourArea, nearCount);
+          plan.finalGridAreas[chosenCell] = Math.max(0.0,
+              plan.finalGridAreas[chosenCell] - geometry[chosen][6]);
+        }
+      }
+      plan.gridRemovedCount = plan.removedCount - plan.spatialRemovedCount;
+    }
+    // Sum retained blades directly to avoid reporting accumulated subtraction
+    // error as a biological change in total leaf area.
+    plan.finalArea = 0.0;
+    int remaining = 0;
+    for (i = 0; i < n; i++) {
+      if (plan.removed[i]) continue;
+      plan.finalArea += geometry[i][6];
+      plan.meanNeighbourAreaAfter += neighbourArea[i];
+      plan.maxNeighbourAreaAfter = Math.max(plan.maxNeighbourAreaAfter, neighbourArea[i]);
+      remaining++;
+    }
+    if (remaining > 0) plan.meanNeighbourAreaAfter /= remaining;
+    return plan;
+  }
+
+  /** Opt-in whole-blade thinning on focal plant 1; existing modes are unchanged. */
+  static void runSpatialThinning(Cfg cfg, boolean dryRun) {
+    boolean combined = "spatialThenGrid".equals(cfg.targetMode);
+    String label = "[LeafPlanner/T" + cfg.reconciliationStage + "-" + cfg.targetMode + "]";
+    java.util.List leaves = new java.util.ArrayList();
+    for (Leaf lf : (* l:Leaf, (l.plantNumber == 1) *)) leaves.add(lf);
+    int n = leaves.size();
+    double[][] geometry = new double[n][7];
+    long[] stableIds = new long[n];
+    int i;
+    // Fail the entire selection before issuing removals when optional/legacy
+    // geometry access fails; unknown positions must not look like dense origin leaves.
+    try {
+      for (i = 0; i < n; i++) {
+        Leaf lf = (Leaf) leaves.get(i);
+        lf.update3D();
+        geometry[i][0] = lf.x;
+        geometry[i][1] = lf.y;
+        geometry[i][2] = lf.z;
+        geometry[i][3] = lf.endX;
+        geometry[i][4] = lf.endY;
+        geometry[i][5] = lf.endZ;
+        geometry[i][6] = lf.area;
+        stableIds[i] = lf.getId();
+      }
+    } catch (Throwable t) {
+      println(label + " ERROR: cannot read complete leaf geometry; no leaves removed: " + t);
+      return;
+    }
+    int[] frozenCells = null;
+    if (combined) {
+      if (cfg.gridNx <= 0 || cfg.gridNz <= 0 || cfg.gridLATargets == null
+          || cfg.gridLATargets.length != cfg.gridNx * cfg.gridNz
+          || !isFinitePositive(cfg.targetLA)) {
+        println(label + " ERROR: invalid grid dimensions, targets, or whole-tree target; no leaves removed.");
+        return;
+      }
+      if (useAutoFitTwinningGridBoundsMode()) autoFitGridBoundsToCurrentLeafCanopy(cfg, label);
+      if (!isFinitePositive(cfg.gridXmax - cfg.gridXmin)
+          || !isFinitePositive(cfg.gridZmax - cfg.gridZmin)) {
+        println(label + " ERROR: invalid frozen grid bounds; no leaves removed.");
+        return;
+      }
+      frozenCells = new int[n];
+      for (i = 0; i < n; i++) {
+        Leaf lf = (Leaf) leaves.get(i);
+        frozenCells[i] = gridIndex(cfg, localXRow(lf), zBase(lf));
+      }
+      println(label + " frozen grid: nx=" + cfg.gridNx + " nz=" + cfg.gridNz
+          + " xMin=" + cfg.gridXmin + " xMax=" + cfg.gridXmax
+          + " zMin=" + cfg.gridZmin + " zMax=" + cfg.gridZmax);
+    }
+    SpatialThinningPlan plan;
+    try {
+      if (combined) {
+        plan = selectSpatialThenGrid(geometry, stableIds, cfg.targetLA, frozenCells, cfg.gridLATargets);
+      } else {
+        plan = selectSpatialThinning(geometry, stableIds, cfg.targetLA);
+      }
+    } catch (IllegalArgumentException e) {
+      println(label + " ERROR: invalid spatial thinning input; no leaves removed: " + e);
+      return;
+    }
+    println(label + " selection: dryRun=" + dryRun
+        + " initialLeaves=" + n + " selectedLeaves=" + plan.removedCount
+        + " initialLA_m2=" + plan.initialArea + " targetLA_m2=" + cfg.targetLA
+        + " estimatedFinalLA_m2=" + plan.finalArea
+        + " lastRemovedLeafLA_m2=" + plan.lastRemovedArea);
+    println(label + " geometric proxies: radius_m=" + SPATIAL_THINNING_RADIUS_M
+        + " baseAndTipTolerance_m=" + SPATIAL_NEAR_COINCIDENT_M
+        + " nearPairsBefore=" + plan.nearPairsBefore + " nearPairsAfter=" + plan.nearPairsAfter
+        + " meanNeighbourAreaBefore_m2=" + plan.meanNeighbourAreaBefore
+        + " meanNeighbourAreaAfter_m2=" + plan.meanNeighbourAreaAfter
+        + " maxNeighbourAreaBefore_m2=" + plan.maxNeighbourAreaBefore
+        + " maxNeighbourAreaAfter_m2=" + plan.maxNeighbourAreaAfter);
+    if (combined) {
+      println(label + " phases: spatialRemoved=" + plan.spatialRemovedCount
+          + " areaAfterSpatial_m2=" + plan.areaAfterSpatial
+          + " initialP95NeighbourArea_m2=" + plan.spatialDensityCutoff
+          + " nearPairsAfterSpatial=" + plan.nearPairsAfterSpatial
+          + " gridRemoved=" + plan.gridRemovedCount
+          + " gridSkippedTargetReached=" + plan.gridSkippedTargetReached
+          + " gridRawWeightSum=" + plan.gridWeightSum
+          + " outsideAreaRetainedByGrid_m2=" + plan.outsideAreaAfterSpatial);
+      for (int c = 0; c < cfg.gridLATargets.length; c++) {
+        println(label + " grid plan: cell=" + c + " configuredWeight=" + cfg.gridLATargets[c]
+            + " availableAfterSpatial_m2=" + plan.gridAreasAfterSpatial[c]
+            + " effectiveTarget_m2=" + plan.effectiveGridTargets[c]
+            + " plannedFinal_m2=" + plan.finalGridAreas[c]);
+      }
+    }
+    if (dryRun || plan.removedCount == 0) {
+      println(label + " no graph changes; actualLA_m2=" + computeLeafAreaAllLeaves());
+      return;
+    }
+
+    double internodeLengthBefore = computeInternodeLengthAll();
+    long internodesBefore = count((* itn:Internode, (itn.plantNumber == 1) *));
+    for (i = 0; i < plan.removedCount; i++) {
+      removeLeaf((Leaf) leaves.get(plan.removalOrder[i]));
+    }
+    derive();
+    Organ.compactPendingVegetativeRegistriesAfterGraphFlush();
+
+    java.util.Set actualLeaves = new java.util.HashSet();
+    double actualArea = 0.0;
+    for (Leaf lf : (* l:Leaf, (l.plantNumber == 1) *)) {
+      actualLeaves.add(lf);
+      actualArea += safeLeafArea(lf);
+    }
+    int selectionMismatch = 0;
+    double maxPositionChange = 0.0;
+    double maxAreaChange = 0.0;
+    double[] actualGridAreas = combined ? new double[cfg.gridLATargets.length] : null;
+    double actualOutsideArea = 0.0;
+    for (i = 0; i < n; i++) {
+      Leaf lf = (Leaf) leaves.get(i);
+      boolean present = actualLeaves.contains(lf);
+      if (present == plan.removed[i]) selectionMismatch++;
+      if (plan.removed[i] || !present) continue;
+      try {
+        lf.update3D();
+        double[] now = new double[] { lf.x, lf.y, lf.z, lf.endX, lf.endY, lf.endZ, lf.area };
+        maxPositionChange = Math.max(maxPositionChange,
+            Math.sqrt(spatialDistanceSquared(geometry[i], 0, now, 0)));
+        maxPositionChange = Math.max(maxPositionChange,
+            Math.sqrt(spatialDistanceSquared(geometry[i], 3, now, 3)));
+        maxAreaChange = Math.max(maxAreaChange, Math.abs(lf.area - geometry[i][6]));
+        if (combined) {
+          int actualCell = gridIndex(cfg, localXRow(lf), zBase(lf));
+          if (actualCell != frozenCells[i]) selectionMismatch++;
+          if (actualCell < 0) actualOutsideArea += lf.area;
+          else actualGridAreas[actualCell] += lf.area;
+        }
+      } catch (Throwable t) {
+        selectionMismatch++;
+      }
+    }
+    long internodesAfter = count((* itn:Internode, (itn.plantNumber == 1) *));
+    double internodeLengthChange = computeInternodeLengthAll() - internodeLengthBefore;
+    if (combined) {
+      for (int c = 0; c < actualGridAreas.length; c++) {
+        println(label + " grid actual: cell=" + c
+            + " effectiveTarget_m2=" + plan.effectiveGridTargets[c]
+            + " achieved_m2=" + actualGridAreas[c]
+            + " residual_m2=" + (actualGridAreas[c] - plan.effectiveGridTargets[c]));
+        if (Math.abs(actualGridAreas[c] - plan.finalGridAreas[c]) > 1.0e-7) selectionMismatch++;
+      }
+      println(label + " outside-grid actualLA_m2=" + actualOutsideArea);
+      if (Math.abs(actualOutsideArea - plan.outsideAreaAfterSpatial) > 1.0e-7) selectionMismatch++;
+    }
+    println(label + " actual: remainingLeaves=" + actualLeaves.size()
+        + " actualLA_m2=" + actualArea + " selectionMismatch=" + selectionMismatch
+        + " maxRetainedEndpointChange_m=" + maxPositionChange
+        + " maxRetainedLeafAreaChange_m2=" + maxAreaChange
+        + " internodeCountChange=" + (internodesAfter - internodesBefore)
+        + " internodeLengthChange_m=" + internodeLengthChange);
+    if (selectionMismatch != 0 || actualLeaves.size() != n - plan.removedCount
+        || Math.abs(actualArea - plan.finalArea) > 1.0e-7
+        || actualArea > cfg.targetLA + 1.0e-7
+        || cfg.targetLA - actualArea > plan.lastRemovedArea + 1.0e-7
+        || maxPositionChange > 1.0e-7 || maxAreaChange > 1.0e-9
+        || internodesAfter != internodesBefore || Math.abs(internodeLengthChange) > 1.0e-7) {
+      println(label + " ERROR: actual thinning failed area, selection, or retained-geometry checks.");
+    }
+  }
+
 static Cfg loadConfig_Twinning(int stage) {
   Cfg cfg = new Cfg();
 
+  cfg.reconciliationStage = stage;
   cfg.targetMode = normalizeLeafTargetMode(modelOptions.leafTargetMode);
-  cfg.gridMode = "gridBased".equalsIgnoreCase(cfg.targetMode);
+  cfg.gridMode = "gridBased".equalsIgnoreCase(cfg.targetMode)
+      || "spatialThenGrid".equals(cfg.targetMode);
   cfg.uprightRegionMode = "uprightRegions".equalsIgnoreCase(cfg.targetMode);
   cfg.maxDeltaFrac = 0.30;
 
@@ -1524,13 +2286,17 @@ static Cfg loadConfig_Twinning(int stage) {
 
     // NEW: stage-specific grid targets after naming refactor
     if (stage == 1) {
+      cfg.targetLA = modelOptions.leafAreaTargetPerTree_T1;
       cfg.gridLATargets = leafAreaTargetsGrid_T1;
     } else {
+      cfg.targetLA = modelOptions.leafAreaTargetPerTree_T2;
       cfg.gridLATargets = leafAreaTargetsGrid_T2;
     }
 
-    if (cfg.gridLATargets == null || cfg.gridLATargets.length == 0) {
-      // nothing to do for grid mode
+    if ((cfg.gridLATargets == null || cfg.gridLATargets.length == 0)
+        && !"spatialThenGrid".equals(cfg.targetMode)) {
+      // Combined mode validates before mutation; do not let an invalid T1 grid
+      // fall through loadConfig_T1() into its legacy whole-tree scaling fallback.
       return null;
     }
   }
@@ -1552,6 +2318,12 @@ static String normalizeLeafTargetMode(String modeRaw) {
       || "upright-regions".equalsIgnoreCase(mode) || "uprightRegions".equalsIgnoreCase(mode)) return "uprightRegions";
   if ("wholeTree".equalsIgnoreCase(mode) || "whole_tree".equalsIgnoreCase(mode)
       || "whole-tree".equalsIgnoreCase(mode)) return "wholeTree";
+  if ("spatialThinning".equalsIgnoreCase(mode)
+      || "spatial_thinning".equalsIgnoreCase(mode)
+      || "spatial-thinning".equalsIgnoreCase(mode)) return "spatialThinning";
+  if ("spatialThenGrid".equalsIgnoreCase(mode)
+      || "spatial_then_grid".equalsIgnoreCase(mode)
+      || "spatial-then-grid".equalsIgnoreCase(mode)) return "spatialThenGrid";
   if ("none".equalsIgnoreCase(mode)) return "none";
   return mode;
 }
@@ -1783,7 +2555,10 @@ static String normalizeLeafTargetMode(String modeRaw) {
         }
       }
     }
-    if (!dryRun) derive();
+    if (!dryRun) {
+      derive();
+      Organ.compactPendingVegetativeRegistriesAfterGraphFlush();
+    }
     java.util.List after = computeUprightRegionLA(cfg.targetLA, cfg.uprightRegionTargets);
     println("[LeafPlanner/T" + stage + "] uprightRegions: regions=" + regs.size()
           + " removedLeaves=" + removedLeaves + " scaledRegions=" + scaledRegs);
@@ -1961,7 +2736,7 @@ static String normalizeLeafTargetMode(String modeRaw) {
     if (cfg.gridNx <= 0 || cfg.gridNz <= 0) return;
 
     double xmin = 1e30, xmax = -1e30;
-    double zmax = -1e30;
+    double zmin = 1e30, zmax = -1e30;
     int seen = 0;
 
     for (Leaf lf : (* l:Leaf, (l.plantNumber == 1) *)) {
@@ -1972,6 +2747,7 @@ static String normalizeLeafTargetMode(String modeRaw) {
       if (Double.isNaN(zr) || Double.isInfinite(zr)) continue;
       if (xr < xmin) xmin = xr;
       if (xr > xmax) xmax = xr;
+      if (zr < zmin) zmin = zr;
       if (zr > zmax) zmax = zr;
       seen++;
     }
@@ -1985,6 +2761,7 @@ static String normalizeLeafTargetMode(String modeRaw) {
         if (Double.isNaN(zr) || Double.isInfinite(zr)) continue;
         if (xr < xmin) xmin = xr;
         if (xr > xmax) xmax = xr;
+        if (zr < zmin) zmin = zr;
         if (zr > zmax) zmax = zr;
         seen++;
       }
@@ -1992,19 +2769,19 @@ static String normalizeLeafTargetMode(String modeRaw) {
 
     if (seen == 0) return;
     if (xmin > xmax) { xmin = -0.5; xmax = 0.5; }
-    if (zmax < 0.0) zmax = 0.5;
+    if (zmin > zmax) { zmin = 0.0; zmax = 0.5; }
 
     double oldXmin = cfg.gridXmin;
     double oldXmax = cfg.gridXmax;
     double oldZmin = cfg.gridZmin;
     double oldZmax = cfg.gridZmax;
 
-    double xPad = 0.05;
-    double zPad = 0.05;
-    cfg.gridXmin = xmin - xPad;
-    cfg.gridXmax = xmax + xPad;
-    cfg.gridZmin = 0.0;
-    cfg.gridZmax = zmax + zPad;
+    // Resolve once from the same leaf-base coordinates used by gridIndex().
+    // The canonical maximum-edge rule below includes the extrema without padding.
+    cfg.gridXmin = xmin;
+    cfg.gridXmax = xmax;
+    cfg.gridZmin = zmin;
+    cfg.gridZmax = zmax;
 
     if (cfg.gridXmax <= cfg.gridXmin) cfg.gridXmax = cfg.gridXmin + 0.1;
     if (cfg.gridZmax <= cfg.gridZmin) cfg.gridZmax = cfg.gridZmin + 0.1;
@@ -2018,6 +2795,7 @@ static String normalizeLeafTargetMode(String modeRaw) {
             + " z=[" + round3(cfg.gridZmin) + "," + round3(cfg.gridZmax) + "]"
             + " fromCanopyMinX=" + round3(xmin)
             + " maxX=" + round3(xmax)
+            + " minZ=" + round3(zmin)
             + " maxZ=" + round3(zmax)
             + " n=" + seen);
     }
@@ -2083,7 +2861,7 @@ static String normalizeLeafTargetMode(String modeRaw) {
         java.util.List block = new java.util.ArrayList();
         int k;
         for (k = i; k < j; k++) block.add(cands.get(k));
-        try { java.util.Collections.shuffle(block, new java.util.Random()); } catch (Throwable t) {}
+        try { java.util.Collections.shuffle(block, _rng); } catch (Throwable t) {}
         for (k = i; k < j; k++) cands.set(k, block.get(k - i));
       }
       i = j;
@@ -2180,7 +2958,7 @@ static String normalizeLeafTargetMode(String modeRaw) {
   static void removeLeavesRandom(java.util.List L, int nRemove,
                                  boolean dryRun, String label){
     if (L == null || L.isEmpty() || nRemove <= 0) return;
-    try { java.util.Collections.shuffle(L, new java.util.Random()); } catch(Throwable t){}
+    try { java.util.Collections.shuffle(L, _rng); } catch(Throwable t){}
 
     int removed = 0;
     int i;
@@ -2222,8 +3000,8 @@ static String normalizeLeafTargetMode(String modeRaw) {
       else                             others.add(lf);
     }
 
-    try { java.util.Collections.shuffle(veg,    new java.util.Random()); } catch(Throwable t){}
-    try { java.util.Collections.shuffle(others, new java.util.Random()); } catch(Throwable t){}
+    try { java.util.Collections.shuffle(veg, _rng); } catch(Throwable t){}
+    try { java.util.Collections.shuffle(others, _rng); } catch(Throwable t){}
 
     int removed = 0;
 
@@ -2250,6 +3028,9 @@ static String normalizeLeafTargetMode(String modeRaw) {
 
   static void removeLeaf(Leaf lf) {
     try { 
+	  Petiole petioleNode = first((* lf (<--)+ pNode:Petiole *));
+	  if (petioleNode != null) petioleNode.unregisterVegetativeInternodeOwner();
+	  lf.unregisterVegetativeInternodeOwner();
       [ Petiole (-->)+ lf ==>> ; ];
       
     } catch(Throwable t){}
@@ -2300,20 +3081,85 @@ static double localXRow(Organ obj){
 }
 
 
-  static int gridIndex(Cfg cfg, double xr, double zr){
-    if (xr < cfg.gridXmin || xr > cfg.gridXmax) return -1;
-    if (zr < cfg.gridZmin || zr > cfg.gridZmax) return -1;
+  /**
+   * Canonical leaf-to-cell assignment used by reconciliation and reporting.
+   * Minimum edges are inclusive, internal edges belong to the upper/right cell,
+   * and the outer maximum edges are included within GRID_EDGE_TOLERANCE_M.
+   */
+  public static int gridIndex(Cfg cfg, double xr, double zr){
+    if (cfg == null || cfg.gridNx <= 0 || cfg.gridNz <= 0) return -1;
+    if (Double.isNaN(xr) || Double.isInfinite(xr)) return -1;
+    if (Double.isNaN(zr) || Double.isInfinite(zr)) return -1;
 
-    double dx = (cfg.gridXmax - cfg.gridXmin)/cfg.gridNx;
-    double dz = (cfg.gridZmax - cfg.gridZmin)/cfg.gridNz;
+    double xspan = cfg.gridXmax - cfg.gridXmin;
+    double zspan = cfg.gridZmax - cfg.gridZmin;
+    if (!isFinitePositive(xspan) || !isFinitePositive(zspan)) return -1;
 
-    int ix = (int)((xr - cfg.gridXmin)/dx);
-    int iz = (int)((zr - cfg.gridZmin)/dz);
+    double tol = GRID_EDGE_TOLERANCE_M;
+    if (xr < cfg.gridXmin - tol || xr > cfg.gridXmax + tol) return -1;
+    if (zr < cfg.gridZmin - tol || zr > cfg.gridZmax + tol) return -1;
 
-    if (ix<0 || ix>=cfg.gridNx) return -1;
-    if (iz<0 || iz>=cfg.gridNz) return -1;
+    int ix;
+    int iz;
+    if (xr <= cfg.gridXmin) ix = 0;
+    else if (xr >= cfg.gridXmax) ix = cfg.gridNx - 1;
+    else ix = (int)((xr - cfg.gridXmin) / (xspan / cfg.gridNx));
 
-    return iz*cfg.gridNx + ix;
+    if (zr <= cfg.gridZmin) iz = 0;
+    else if (zr >= cfg.gridZmax) iz = cfg.gridNz - 1;
+    else iz = (int)((zr - cfg.gridZmin) / (zspan / cfg.gridNz));
+
+    if (ix < 0 || ix >= cfg.gridNx) return -1;
+    if (iz < 0 || iz >= cfg.gridNz) return -1;
+    return iz * cfg.gridNx + ix;
+  }
+
+  static boolean isFinitePositive(double value) {
+    return !Double.isNaN(value) && !Double.isInfinite(value) && value > 0.0;
+  }
+
+  static boolean isFiniteNonNegative(double value) {
+    return !Double.isNaN(value) && !Double.isInfinite(value) && value >= 0.0;
+  }
+
+  static double safeLeafArea(Leaf lf) {
+    if (lf == null) return 0.0;
+    double area = 0.0;
+    try { area = lf.area; } catch (Throwable t) { return 0.0; }
+    return isFiniteNonNegative(area) ? area : 0.0;
+  }
+
+  static double computeInternodeLengthAll() {
+    double total = 0.0;
+    for (Internode itn : (* i:Internode, (i.plantNumber == 1) *)) {
+      if (itn == null) continue;
+      double length = 0.0;
+      try { length = itn.length; } catch (Throwable t) { length = 0.0; }
+      if (isFiniteNonNegative(length)) total += length;
+    }
+    return total;
+  }
+
+  /** Linear blade scale required when area changes with length * width. */
+  public static double leafAreaLengthFactor(double currentArea, double targetArea) {
+    if (!isFinitePositive(currentArea) || !isFinitePositive(targetArea)) {
+      return Double.NaN;
+    }
+    double ratio = targetArea / currentArea;
+    if (!isFinitePositive(ratio)) return Double.NaN;
+    double factor = Math.sqrt(ratio);
+    return isFinitePositive(factor) ? factor : Double.NaN;
+  }
+
+  public static boolean gridReductionIsMonotonic(double initialArea,
+                                                  double targetArea,
+                                                  double finalArea) {
+    if (!isFiniteNonNegative(initialArea) || !isFiniteNonNegative(targetArea)
+        || !isFiniteNonNegative(finalArea)) return false;
+    double tolerance = Math.min(GRID_TARGET_ABS_TOLERANCE_M2,
+        Math.max(1.0e-9, 0.01 * Math.abs(targetArea)));
+    return !(initialArea > targetArea + tolerance
+        && finalArea > initialArea + tolerance);
   }
   static double round3(double v) {
     return Math.round(v * 1000.0) / 1000.0;

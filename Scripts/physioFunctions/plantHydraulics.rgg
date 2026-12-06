@@ -17,7 +17,10 @@ import static environment.*;
 import static extraTools.*;
 import static rootSystem.*;
 import static leaf.*;
+import static fruitBase.*;
 import static shoot.*;
+import static fineRoot.*;
+import static soil.*;
 
 /**
  * Whole-plant hydraulic process service.
@@ -26,15 +29,250 @@ import static shoot.*;
  * {@link PlantBase}; this service performs graph-wide calculations only.
  */
 
+/**
+ * Freeze the lagged fruit water load once per plant and step (before any hydraulic trial).
+ *
+ * With fruitWaterCouplingMode = laggedPrevious, each active fruit service contributes the
+ * water it drew from the plant over the immediately preceding accepted hour (xylem plus
+ * phloem uptake, signed, including multiplicity; see FruitService.laggedWaterExchangeMgPerS).
+ * A fruit without such a record (new, pending, skipped or failed hour, restart) is a
+ * bootstrap fruit and contributes zero. The load is a known input to every trial of the
+ * solve; it is never multiplied by the leaf reduction factor. mg H2O plant-1 s-1.
+ */
+public static void freezeFruitWaterLoad(PlantBase pb) {
+	pb.fruitWaterLoad = 0.0;
+	pb.fruitWaterLoadFruitCount = 0;
+	pb.fruitWaterBootstrapCount = 0;
+	pb.fruitWaterUnassignedLoad = 0.0;
+	if (pb.fruitWaterLoadByOwner == null) pb.fruitWaterLoadByOwner = new HashMap();
+	pb.fruitWaterLoadByOwner.clear();
+	if (!"laggedPrevious".equals(fruitWaterCouplingMode)) return;
+	for (FruitService fruitWater : (* fw:FruitService, (fw.plantNumber == pb.plantNumber && fw.age >= 0 && !fw.fruitServicePending) *)) {
+		double load = fruitWater.laggedWaterExchangeMgPerS(step);
+		if (Double.isNaN(load) || Double.isInfinite(load)) { pb.fruitWaterBootstrapCount++; continue; }
+		pb.fruitWaterLoad += load;
+		pb.fruitWaterLoadFruitCount++;
+		Long ownerKey = Long.valueOf(fruitWater.parentID);
+		Double previous = (Double) pb.fruitWaterLoadByOwner.get(ownerKey);
+		pb.fruitWaterLoadByOwner.put(ownerKey, Double.valueOf((previous == null ? 0.0 : previous.doubleValue()) + load));
+	}
+}
+
+/** Layer split for total root flux (mg/s): a resolved current-hour balance,
+ * or the explicitly selected previous-gradient policy. A zero-flow compatibility
+ * split is allowed; unresolved positive current-hour flow must not qualify by fallback. */
+private static double[] rootLayerFractions(RootBase rb, double rootWaterFlux) {
+	if ("currentHourBalance".equals(rootUptakeAllocationMode)) {
+		double[] fractions = rb.currentHourFluxFractions(rootWaterFlux);
+		if (fractions != null && rb.f_flux != null && fractions.length == rb.f_flux.length) return fractions;
+        // A positive-flow current-hour solve that cannot resolve its paths is unknown.
+        // Do not silently replace it with the previous split and qualify the result.
+        if (rootWaterFlux>0.0) return null;
+	}
+	return rb.f_flux;
+}
+
+/** Install the split for the committed root flux in rb.f_flux (read by the root commit,
+ * soil uptake export and nitrogen uptake). */
+private static void commitRootLayerFractions(RootBase rb, double rootWaterFlux) {
+	double[] fractions = rootLayerFractions(rb, rootWaterFlux);
+	if (fractions != null && fractions != rb.f_flux) System.arraycopy(fractions, 0, rb.f_flux, 0, fractions.length);
+}
+
+/** Total root uptake for a canopy flow: canopy (leaf) flow plus the frozen fruit load, mg H2O s-1.
+ * Never negative; the canopy flow itself keeps its own potential cap and leaf meaning. */
+private static double totalRootWaterFlux(PlantBase pb, double canopyWaterFlux) {
+	return rootWaterFluxFor(canopyWaterFlux, pb.fruitWaterLoad);
+}
+
+/** A residual that can say why its last trial was invalid, so a trial beyond the root
+ * supply limit (outside the admissible subdomain) is told apart from invalid model input. */
+public interface AdmissibleDomainResidual {
+    String lastInvalidReason();
+    void clearInvalidReason();
+}
+
+/** Numerical result only. Non-ACCEPTED states never authorize a hydraulic commit. */
+public class WaterFluxSolveResult {
+    public String status="INVALID_INPUT";
+    public double flux=Double.NaN, residual=Double.NaN;
+    public int evaluations=0, recoveryEvaluations=0;
+    // Final bisection bracket, retained even when a fresh flux proposal recovers closure.
+    public double bracketLower=Double.NaN, bracketUpper=Double.NaN;
+    public double bracketLowerResidual=Double.NaN, bracketUpperResidual=Double.NaN;
+}
+public class WaterFluxClosureException extends IllegalStateException {
+    public final String status;
+    public WaterFluxClosureException(String reason) { super(reason); status=reason; }
+}
+
+/** Forward-roundoff allowance for summing nonnegative represented leaf fluxes and
+ * adding/subtracting the already frozen Q. Not a physiology or scientific gate tolerance.
+ * 8(n+2) ulps conservatively bounds those arithmetic operations for n <= 1e6.
+ * Kernel approximations, float-state jumps and fruit-history aggregation are NOT covered.
+ */
+public static double waterFluxRoundoffBound(double L, double E, double Q, long n) {
+    double J=L+Q;
+    if (n<0 || n>1000000 || !finiteWaterValue(L) || !finiteWaterValue(E)
+        || !finiteWaterValue(Q) || !finiteWaterValue(J) || L<0 || E<0) return Double.NaN;
+    double scale=Math.max(Math.max(Math.abs(L),Math.abs(E)),Math.max(Math.abs(Q),Math.abs(J)));
+    return 8.0*(n+2)*Math.ulp(scale);
+}
+private static boolean finiteWaterValue(double x) { return !Double.isNaN(x) && !Double.isInfinite(x); }
+public static boolean closesWaterFlux(double L, double E, double Q, long n) {
+    double allowance=waterFluxRoundoffBound(L,E,Q,n);
+    if (!finiteWaterValue(allowance) || L+Q<0.0) return false;
+    return Math.abs(L-E)<=waterFluxRoundoffBound(L,E,0.0,n) && Math.abs(rootWaterFluxFor(L,Q)-E-Q)<=allowance;
+}
+
+/** A represented dry leaf response can jump across an adjacent-double bracket while
+ * another admissible fixed point remains outside that narrowed bracket. At stagnation,
+ * use each endpoint's evaluated E=x-R(x) only as a NEW trial coordinate, never as an
+ * accepted flow or replacement leaf sum. Every proposal is evaluated afresh and must
+ * pass exactly the ordinary closure gate. Cycles/gaps/invalid states remain failures.
+ * This bounded fallback changes no previously accepted bisection trajectory, physiology,
+ * cap, signed fruit load, or tolerance; the normal 100-evaluation budget still applies.
+ */
+private static boolean recoverWaterFluxAtStagnation(UnivariateFunction residual,
+        WaterFluxSolveResult out,double domainLower,double domainUpper,double Q,int leafTerms,
+        double lower,double a,double upper,double b) {
+    double[] proposals=new double[] {lower-a,upper-b};
+    boolean[] done=new boolean[] {false,false};
+    HashSet seen=new HashSet();
+    seen.add(Double.valueOf(lower));seen.add(Double.valueOf(upper));
+    // Interleave the two seeds so one chain cannot consume the other's remaining budget.
+    for(int k=0;k<12 && out.evaluations<100;k++) {
+        for(int seed=0;seed<proposals.length && out.evaluations<100;seed++) {
+            if(done[seed]) continue;
+            double x=proposals[seed];
+            if(!finiteWaterValue(x) || x<domainLower || x>domainUpper || !seen.add(Double.valueOf(x))) {
+                done[seed]=true;continue;
+            }
+            double y=residual.value(x);out.evaluations++;out.recoveryEvaluations++;
+            out.flux=x;out.residual=y;
+            if(!finiteWaterValue(y)) {out.status="INVALID_CANDIDATE";return false;}
+            if(closesWaterFlux(x,x-y,Q,leafTerms)) {out.status="ACCEPTED";return true;}
+            proposals[seed]=x-y;
+        }
+        if(done[0] && done[1]) break;
+    }
+    return false;
+}
+
+/** Search only the permitted canopy domain. A prescribed Feddes target is an equality,
+ * not a new supply ceiling. Unbracketed is unknown, not proof no interior root exists.
+ * Refine to arithmetic closure, not merely a coordinate-width stopping criterion.
+ */
+public static WaterFluxSolveResult solveBoundedWaterFlux(UnivariateFunction residual,
+        double potential, double Q, int leafTerms, boolean prescribed, double target) {
+    WaterFluxSolveResult out=new WaterFluxSolveResult();
+    if (!finiteWaterValue(potential) || potential<0 || !finiteWaterValue(Q)
+        || leafTerms<0 || leafTerms>1000000) return out;
+    double lower=Math.max(0.0,-Q), upper=potential;
+    if (lower>upper) {out.status="INFEASIBLE_SIGNED_LOAD";return out;}
+    if (prescribed) {
+        if (!finiteWaterValue(target) || target<lower || target>upper) {
+            out.status="INFEASIBLE_PRESCRIBED_TARGET";return out;
+        }
+        out.flux=target;out.residual=residual.value(target);out.evaluations++;
+        if (!finiteWaterValue(out.residual)) out.status="INVALID_CANDIDATE";
+        else out.status=closesWaterFlux(target,target-out.residual,Q,leafTerms)
+            ? "ACCEPTED" : "INCONSISTENT_PRESCRIBED_TARGET";
+        return out;
+    }
+    double a=residual.value(lower);out.evaluations++;
+    double b=residual.value(upper);out.evaluations++;
+    boolean supplyLimited=false;
+    if (finiteWaterValue(a) && !finiteWaterValue(b) && residual instanceof AdmissibleDomainResidual
+        && "ROOT_SUPPLY_LIMIT".equals(((AdmissibleDomainResidual)residual).lastInvalidReason())) {
+        // A trial beyond the root supply limit is outside the admissible subdomain, not invalid
+        // input: locate the largest admissible upper end before bracketing (separate budget).
+        double invalidUpper=upper, validLower=lower, validB=a;
+        for (int k=0;k<60;k++) {
+            double mid=validLower+0.5*(invalidUpper-validLower);
+            if (mid==validLower || mid==invalidUpper) break;
+            ((AdmissibleDomainResidual)residual).clearInvalidReason();
+            double y=residual.value(mid);
+            if (finiteWaterValue(y)) {validLower=mid;validB=y;}
+            else if ("ROOT_SUPPLY_LIMIT".equals(((AdmissibleDomainResidual)residual).lastInvalidReason())) invalidUpper=mid;
+            else {out.status="INVALID_CANDIDATE";return out;}
+        }
+        upper=validLower;b=validB;supplyLimited=true;
+    }
+    if (!finiteWaterValue(a) || !finiteWaterValue(b)) {out.status="INVALID_CANDIDATE";return out;}
+    if (closesWaterFlux(lower,lower-a,Q,leafTerms)) {out.flux=lower;out.residual=a;out.status="ACCEPTED";return out;}
+    if (closesWaterFlux(upper,upper-b,Q,leafTerms)) {out.flux=upper;out.residual=b;out.status="ACCEPTED";return out;}
+    out.flux=Math.abs(a)<Math.abs(b) ? lower : upper;out.residual=Math.abs(a)<Math.abs(b) ? a : b;
+    if ((a<0)==(b<0)) {out.status=supplyLimited ? "ROOT_SUPPLY_LIMIT" : "UNBRACKETED_CONSTRAINED";return out;}
+    double domainLower=lower, domainUpper=upper;
+    while (out.evaluations<100) {
+        double mid=lower+0.5*(upper-lower);
+        if (mid==lower || mid==upper) {
+            out.bracketLower=lower;out.bracketUpper=upper;
+            out.bracketLowerResidual=a;out.bracketUpperResidual=b;
+            out.status="NUMERICAL_STAGNATION";
+            recoverWaterFluxAtStagnation(residual,out,domainLower,domainUpper,Q,leafTerms,lower,a,upper,b);
+            return out;
+        }
+        double y=residual.value(mid);out.evaluations++;
+        if (!finiteWaterValue(y)) {out.status="INVALID_CANDIDATE";return out;}
+        out.flux=mid;out.residual=y;
+        if (closesWaterFlux(mid,mid-y,Q,leafTerms)) {out.status="ACCEPTED";return out;}
+        if ((a<0)==(y<0)) {lower=mid;a=y;} else {upper=mid;b=y;}
+    }
+    out.bracketLower=lower;out.bracketUpper=upper;
+    out.bracketLowerResidual=a;out.bracketUpperResidual=b;
+    out.status="NUMERICAL_NONCONVERGENCE";return out;
+}
+private static void rejectWaterFlux(PlantBase pb, String reason) {
+    pb.waterFluxSolverAccepted=0;
+    continueRunning=false;
+    println("[water-flux-rejected] step="+step+" plant="+pb.plantNumber+" reason="+reason
+        +" lower_mgPerS="+pb.waterFluxSolverLowerBound+" upper_mgPerS="+pb.waterFluxSolverUpperBound
+        +" leafSum_mgPerS="+pb.waterFluxSolverLeafSum+" residual_mgPerS="+pb.waterFluxSolverResidual);
+    throw new WaterFluxClosureException(reason);
+}
+
+/** Clear per-hour solver observations without changing physiological state.
+ * Zero fields with accepted=0 and evalCount=0 mean no solve this hour, not closure.
+ * Also used by direct solver callers so diagnostic freshness does not rely on update order.
+ */
+public static void resetWaterSolverDiagnostics(PlantBase pb) {
+	pb.waterFluxSolverResidual = 0.0;
+	pb.waterFluxSolverLowerBound = 0.0;
+	pb.waterFluxSolverUpperBound = 0.0;
+	pb.waterFluxSolverLeafSum = 0.0;
+	pb.waterFluxSolverRepeatedResidualDelta = 0.0;
+	pb.waterFluxSolverEvalCount = 0;
+	pb.waterFluxSolverFallbackUsed = 0;
+	pb.waterFluxSolverAccepted = 0;
+	pb.meanLeafWaterPotential_solver = 0.0;
+	pb.minLeafWaterPotential_solver = 0.0;
+	pb.maxLeafWaterPotential_solver = 0.0;
+	pb.meanPLC_leaf_solver = 0.0;
+	pb.meanGs_solver = 0.0;
+	pb.waterLoggingStomatalFactor = Double.NaN;
+	pb.feddesTargetMgPerS = Double.NaN;
+	pb.feddesDeviationMgPerS = Double.NaN;
+	pb.feddesContinuationReason = "";
+}
+
+/** Hydraulic daytime dispatch honors the active light schedule and flux threshold. */
+public static boolean isDaytimeWaterFlux() {
+    return globalRadiation > LIGHT_THRESHOLD && isCurrentLightEligible();
+}
+
 public static double updateWaterFlux(PlantBase pb)
 	{	
-		
+		resetWaterSolverDiagnostics(pb);
+        pb.waterFluxCommittedThisStep=false;
+		freezeFruitWaterLoad(pb);
 		if(pb.getRootBase().isWaterLogging()) {
 			pb.waterLogging = true;
 		} else {
 			pb.waterLogging = false;
 		}
-		if(globalRadiation > LIGHT_THRESHOLD) {
+		if (isDaytimeWaterFlux()) {
 			//waterFlux = sum((* v:PhotosynthateOrgan, (v.plantNumber == pb.plantNumber) *)[waterFlux]);
 			pb.waterFluxPotential = sum((* v:PhotosynthateOrgan, (v.plantNumber == pb.plantNumber) *)[waterFluxPotential]);
 			if(isLeafHydraulicBypassTestScenario()) {
@@ -56,17 +294,57 @@ public static double updateWaterFlux(PlantBase pb)
 				pb.waterFluxPotential = sum((* v:PhotosynthateOrgan, (v.plantNumber == pb.plantNumber) *)[waterFluxPotential]);
 				pb.waterFlux_optimized = sum((* v:PhotosynthateOrgan, (v.plantNumber == pb.plantNumber) *)[waterFlux]);
 				
+				String nightFeddes = "";
+				double nightTarget = Double.NaN;
 				if(pb.getRootBase().isWaterLogging() && !isLeafHydraulicBypassTestScenario()) {
 					pb.waterLogging = true;
-					pb.f_waterFlux = pb.getRootBase().calcmeanAlpha();
-					pb.waterFlux_optimized = pb.f_waterFlux * pb.waterFluxPotential;
+					double nightAlpha = pb.getRootBase().calcmeanAlpha();
+					nightTarget = nightAlpha * pb.waterFluxPotential;
+					pb.feddesTargetMgPerS = nightTarget;
+					long wetTerms=count((* wt:PhotosynthateOrgan, (wt.plantNumber==pb.plantNumber) *));
+					if (!closesWaterFlux(nightTarget,pb.waterFlux_optimized,pb.fruitWaterLoad,wetTerms)
+						&& "bounded".equals(waterloggingContinuationPolicy)) {
+						// Keep the native night law min(NIGHT_TRANSPIRATION*(1-PLC), Ea_min) per leaf;
+						// canopy flow stays their sum and the departure from alpha*P is recorded.
+						nightFeddes = "ADJUSTED_NIGHT_DEMAND";
+					} else {
+						// Unchanged prescribed target; the closure check below rejects a mismatch.
+						if (closesWaterFlux(nightTarget,pb.waterFlux_optimized,pb.fruitWaterLoad,wetTerms)) nightFeddes = "EXACT";
+						pb.f_waterFlux = nightAlpha;
+						pb.waterFlux_optimized = nightTarget;
+					}
 					pb.waterFluxMMol = pb.waterFlux_optimized/pb.leafArea/18;  //mmol/m2/s
 				} 
 				
-				if(!isLeafHydraulicBypassTestScenario()) {
-					pb.getRootBase().calcXylemWaterPotential(pb.waterFlux_optimized, pb.getRootBase().f_flux);
+                if(!isLeafHydraulicBypassTestScenario()) {
+                    double nightLeaves=sum((* nl:PhotosynthateOrgan, (nl.plantNumber==pb.plantNumber) *)[waterFlux]);
+                    long nightTerms=count((* nt:PhotosynthateOrgan, (nt.plantNumber==pb.plantNumber) *));
+                    if (!closesWaterFlux(pb.waterFlux_optimized,nightLeaves,pb.fruitWaterLoad,nightTerms))
+                        rejectWaterFlux(pb,"INCONSISTENT_NIGHT_TARGET");
+                    double nightRoot=totalRootWaterFlux(pb,pb.waterFlux_optimized);
+                    RootBase nightBase=pb.getRootBase();
+                    double[] nightFractions=rootLayerFractions(nightBase,nightRoot);
+                    if (nightFractions==null) rejectWaterFlux(pb,"UNRESOLVED_NIGHT_ROOT_ALLOCATION");
+                    if (!completeRootFractions(nightBase,nightFractions)) {
+                        double total=0.0;if(nightFractions!=null) for(int i=0;i<nightFractions.length;i++) total+=nightFractions[i];
+                        println("[night-root-coverage] sum="+total+" requested_mgPerS="+nightRoot
+                            +" fractions="+java.util.Arrays.toString(nightFractions)
+                            +" rootIds="+java.util.Arrays.toString(nightBase.frIDs)
+                            +" declaredShares="+java.util.Arrays.toString(nightBase.fiRootProportion));
+                        rejectWaterFlux(pb,"INCOMPLETE_NIGHT_ROOT_FRACTIONS");
+                    }
+                    RootWaterCandidate nightCandidate=nightBase.evalXylemWaterPotentialCandidate(nightRoot,nightFractions);
+                    if (!nightCandidate.valid || nightCandidate.clampedLayers>0) rejectWaterFlux(pb,"INVALID_NIGHT_ROOT_CANDIDATE");
+                    pb.rootWaterFluxCommitted=nightRoot;
+                    System.arraycopy(nightFractions,0,nightBase.f_flux,0,nightFractions.length);
+					pb.getRootBase().calcXylemWaterPotential(pb.rootWaterFluxCommitted, pb.getRootBase().f_flux);
 
-					pb.getRootBase().updateWaterUptake(pb.waterFlux_optimized,  pb.getRootBase().f_flux);
+					pb.getRootBase().updateWaterUptake(pb.rootWaterFluxCommitted,  pb.getRootBase().f_flux);
+                    validateCommittedRootUptake(pb);
+                    pb.waterFluxCommittedThisStep=true;
+                    if ("ADJUSTED_NIGHT_DEMAND".equals(nightFeddes))
+                        pb.f_waterFlux = pb.waterFluxPotential > 0.0 ? pb.waterFlux_optimized/pb.waterFluxPotential : 0.0;
+                    if (nightFeddes.length()>0) recordFeddesOutcome(pb,nightTarget,pb.waterFlux_optimized,nightFeddes);
 					//if(hourOfDay <= sunsetTime + 1 && hourOfDay > sunriseTime ) {
 					updatePlantWaterPotential(pb);
 					//}
@@ -154,6 +432,20 @@ class WaterHydraulicTestResult {
 	public double[] waterFlux;
 	public int[] foldCount;
 	public int[] unfoldCount;
+	/** Fruit load (mg water s-1) whose owner is not a segment: carried by the root boundary only. */
+	public double unassignedFruitLoad;
+}
+
+/** Axial flow of one shoot segment, mg water s-1: the leaf subtree demand reduced by the canopy
+ * factor plus the known (lagged) fruit flow of the subtree, which is not reduced again. */
+public static double shootSegmentWaterFlux(double fWaterFlux, double leafSubtreePotential, double fruitSubtreeFlow) {
+	return fWaterFlux * leafSubtreePotential + fruitSubtreeFlow;
+}
+
+/** Total root uptake for a canopy flow and a frozen fruit load, mg water s-1 (never negative). */
+public static double rootWaterFluxFor(double canopyWaterFlux, double fruitWaterLoad) {
+	double total = canopyWaterFlux + fruitWaterLoad;
+	return total > 0.0 ? total : 0.0;
 }
 
 private static double mapDouble(HashMap values, Long key) {
@@ -400,28 +692,50 @@ private static void reportInvalidWaterTopology(PlantBase pb, WaterShootTopology 
 }
 
 private static void foldShootWaterFlux(PlantBase pb, WaterShootTopology topology) {
+	// Lagged fruit load (mg water s-1) is carried along its owner internode path as a known
+	// flow, separate from the leaf potential fold above (and its conservation check).
+	HashMap fruitSubtree = new HashMap();
+	HashMap actualByInternode = new HashMap();
+	double actualLeafSum = 0.0;
+	pb.fruitWaterUnassignedLoad = pb.fruitWaterLoad;
 	for (int orderIndex = 0; orderIndex < topology.postOrder.size(); orderIndex++) {
 		Long segmentKey = (Long) topology.postOrder.get(orderIndex);
 		double subtree = mapDouble(topology.localLeafPotential, segmentKey);
+		double fruitFlow = pb.fruitWaterLoadByOwner == null ? 0.0 : mapDouble(pb.fruitWaterLoadByOwner, segmentKey);
+		pb.fruitWaterUnassignedLoad -= fruitFlow;
 		ArrayList children = (ArrayList) topology.childrenByInternode.get(segmentKey);
 		for (int childIndex = 0; childIndex < children.size(); childIndex++) {
 			Long childKey = (Long) children.get(childIndex);
 			subtree += mapDouble(topology.subtreePotential, childKey);
+			fruitFlow += mapDouble(fruitSubtree, childKey);
 		}
 		topology.subtreePotential.put(segmentKey, Double.valueOf(subtree));
+		fruitSubtree.put(segmentKey, Double.valueOf(fruitFlow));
+		double actualSubtree = 0.0;
+		ArrayList localLeaves = (ArrayList) topology.leavesByInternode.get(segmentKey);
+		for (int leafIndex = 0; leafIndex < localLeaves.size(); leafIndex++) {
+			actualSubtree += ((Leaf) localLeaves.get(leafIndex)).waterFlux;
+			actualLeafSum += ((Leaf) localLeaves.get(leafIndex)).waterFlux;
+		}
+		for (int childIndex = 0; childIndex < children.size(); childIndex++) {
+			actualSubtree += mapDouble(actualByInternode, (Long) children.get(childIndex));
+		}
+		actualByInternode.put(segmentKey, Double.valueOf(actualSubtree));
 		Internode segment = (Internode) topology.internodesById.get(segmentKey);
-		segment.waterFlux = pb.f_waterFlux * subtree; // mg water s-1
+		// Committed (night) leaf flows, not the last daytime factor times potential demand.
+		segment.waterFlux = actualSubtree + fruitFlow; // mg water s-1
 		topology.foldedCount++;
 	}
 
+	double basalActual = 0.0;
 	for (int basalIndex = 0; basalIndex < topology.basalInternodes.size(); basalIndex++) {
 		Long basalKey = (Long) topology.basalInternodes.get(basalIndex);
 		topology.basalFoldedPotential += mapDouble(topology.subtreePotential, basalKey);
+		basalActual += mapDouble(actualByInternode, basalKey);
 	}
-	double expectedActual = pb.f_waterFlux * pb.waterFluxPotential;
-	double basalActual = pb.f_waterFlux * topology.basalFoldedPotential;
 	if (!closeHydraulicFlux(topology.basalFoldedPotential, pb.waterFluxPotential)
-			|| !closeHydraulicFlux(basalActual, expectedActual)) {
+			|| !closeHydraulicFlux(basalActual, actualLeafSum)
+			|| !closeHydraulicFlux(basalActual, pb.waterFlux_optimized)) {
 		topology.invalidate("shoot hydraulic flux conservation failed");
 		reportInvalidWaterTopology(pb, topology);
 		throw new IllegalStateException(topology.error);
@@ -464,6 +778,15 @@ private static void unfoldShootWaterPotential(PlantBase pb, WaterShootTopology t
 public static WaterHydraulicTestResult testWaterHydraulicFold(
 		long[] ids, long[] parentIds, long[] basalIds,
 		long[] leafParentIds, double[] leafPotentials, double fWaterFlux) {
+	return testWaterHydraulicFold(ids, parentIds, basalIds, leafParentIds,
+		leafPotentials, fWaterFlux, new long[0], new double[0]);
+}
+
+/** As above, with a frozen fruit load (mg water s-1) per owner internode id. */
+public static WaterHydraulicTestResult testWaterHydraulicFold(
+		long[] ids, long[] parentIds, long[] basalIds,
+		long[] leafParentIds, double[] leafPotentials, double fWaterFlux,
+		long[] fruitOwnerIds, double[] fruitLoads) {
 	WaterHydraulicTestResult result = new WaterHydraulicTestResult();
 	int count = (ids == null) ? 0 : ids.length;
 	result.subtreePotential = new double[count];
@@ -483,6 +806,9 @@ public static WaterHydraulicTestResult testWaterHydraulicFold(
 	HashMap children = new HashMap();
 	HashMap local = new HashMap();
 	HashMap subtree = new HashMap();
+	HashMap fruitLocal = new HashMap();
+	HashMap fruitFolded = new HashMap();
+	double fruitTotal = 0.0;
 	HashSet basalSet = new HashSet();
 	ArrayList basal = new ArrayList();
 	ArrayList post = new ArrayList();
@@ -548,6 +874,12 @@ public static WaterHydraulicTestResult testWaterHydraulicFold(
 		local.put(parentKey, Double.valueOf(
 			mapDouble(local, parentKey) + leafPotentials[i]));
 	}
+	for (int i = 0; fruitOwnerIds != null && fruitLoads != null && i < fruitOwnerIds.length && i < fruitLoads.length; i++) {
+		Long ownerKey = Long.valueOf(fruitOwnerIds[i]);
+		fruitTotal += fruitLoads[i];
+		fruitLocal.put(ownerKey, Double.valueOf(mapDouble(fruitLocal, ownerKey) + fruitLoads[i]));
+	}
+	result.unassignedFruitLoad = fruitTotal;
 	String[] orderError = new String[] { "" };
 	if (!generateWaterTraversalOrders(nodes, parents, children, basal,
 			post, pre, orderError)) {
@@ -563,9 +895,15 @@ public static WaterHydraulicTestResult testWaterHydraulicFold(
 			folded += mapDouble(subtree, (Long) childIds.get(c));
 		}
 		subtree.put(key, Double.valueOf(folded));
+		double fruitFlow = mapDouble(fruitLocal, key);
+		if (nodes.containsKey(key)) result.unassignedFruitLoad -= fruitFlow;
+		for (int c = 0; c < childIds.size(); c++) {
+			fruitFlow += mapDouble(fruitFolded, (Long) childIds.get(c));
+		}
+		fruitFolded.put(key, Double.valueOf(fruitFlow));
 		int inputIndex = ((Integer) nodes.get(key)).intValue();
 		result.subtreePotential[inputIndex] = folded;
-		result.waterFlux[inputIndex] = fWaterFlux * folded;
+		result.waterFlux[inputIndex] = shootSegmentWaterFlux(fWaterFlux, folded, fruitFlow);
 		result.foldCount[inputIndex]++;
 	}
 	for (int i = 0; i < pre.size(); i++) {
@@ -640,6 +978,124 @@ public static void updatePlantWaterPotential(PlantBase pb) {
 
 
 
+/** Current shoot state for a trial: same fold/two-pass axial law, no hydraulic state writes.
+ * calcGravityHead refreshes derived geometry coordinates; physiological state is not committed. */
+private class ShootWaterCandidate {
+    WaterShootTopology topology;
+    HashMap flux=new HashMap(), psi=new HashMap(), boundary=new HashMap(), ka=new HashMap();
+    double unassignedFruit;
+    boolean valid;
+}
+private static ShootWaterCandidate evalShootWaterCandidate(PlantBase pb,double f,double rootPsi) {
+    return evalShootWaterCandidate(pb,f,rootPsi,null);
+}
+/** leafFlows (Long leaf id -> Double mg water s-1), when given, replaces f*P_i: each segment then
+ * carries the sum of its descendant leaves' own actual flows plus its signed fruit load.
+ * Leaves absent from the map carry zero (the caller has proven they have no current flux). */
+private static ShootWaterCandidate evalShootWaterCandidate(PlantBase pb,double f,double rootPsi,HashMap leafFlows) {
+    ShootWaterCandidate out=new ShootWaterCandidate();
+    WaterShootTopology t=buildWaterShootTopology(pb,
+        array((* ts:Internode, (ts.plantNumber==pb.plantNumber) *)),
+        array((* tl:Leaf, (tl.plantNumber==pb.plantNumber) *)));
+    out.topology=t;if (!t.valid) return out;
+    HashMap fruits=new HashMap(), actual=new HashMap();out.unassignedFruit=pb.fruitWaterLoad;
+    int matchedLeaves=0;
+    for(int i=0;i<t.postOrder.size();i++) {
+        Long key=(Long)t.postOrder.get(i);
+        double potential=mapDouble(t.localLeafPotential,key);
+        double leafFlow=0.0;
+        if (leafFlows!=null) {
+            ArrayList local=(ArrayList)t.leavesByInternode.get(key);
+            for(int j=0;j<local.size();j++) {
+                Long leafKey=Long.valueOf(((Leaf)local.get(j)).getId());
+                if (leafFlows.containsKey(leafKey)) {leafFlow+=mapDouble(leafFlows,leafKey);matchedLeaves++;}
+            }
+        }
+        double q=pb.fruitWaterLoadByOwner==null ? 0.0 : mapDouble(pb.fruitWaterLoadByOwner,key);
+        out.unassignedFruit-=q;
+        ArrayList children=(ArrayList)t.childrenByInternode.get(key);
+        for(int j=0;j<children.size();j++) {
+            Long child=(Long)children.get(j);potential+=mapDouble(t.subtreePotential,child);q+=mapDouble(fruits,child);
+            leafFlow+=mapDouble(actual,child);
+        }
+        t.subtreePotential.put(key,Double.valueOf(potential));fruits.put(key,Double.valueOf(q));
+        actual.put(key,Double.valueOf(leafFlow));
+        out.flux.put(key,Double.valueOf(leafFlows==null ? shootSegmentWaterFlux(f,potential,q) : leafFlow+q));
+    }
+    double basalPotential=0, basalActual=0, suppliedActual=0;
+    for(int i=0;i<t.basalInternodes.size();i++) {
+        Long basal=(Long)t.basalInternodes.get(i);
+        basalPotential+=mapDouble(t.subtreePotential,basal);basalActual+=mapDouble(actual,basal);
+    }
+    if (!closeHydraulicFlux(basalPotential,pb.waterFluxPotential)) return out;
+    if (leafFlows!=null) {
+        for(Object v : leafFlows.values()) suppliedActual+=((Double)v).doubleValue();
+        if (matchedLeaves!=leafFlows.size() || !closeHydraulicFlux(basalActual,suppliedActual)) return out;
+    }
+    for(int i=0;i<t.preOrder.size();i++) {
+        Long key=(Long)t.preOrder.get(i), parent=(Long)t.parentByInternode.get(key);
+        Internode organ=(Internode)t.internodesById.get(key);
+        double boundary=parent==null ? rootPsi : Math.min(mapDouble(out.psi,parent),rootPsi);
+        double flux=mapDouble(out.flux,key), gravity=organ.calcGravityHead();
+        double first=boundary-flux/organ.Ka-gravity;
+        if (Double.isNaN(first)) first=inputWaterPotential;
+        double ka=organ.evalKa(first), psi=boundary-flux/ka-gravity;
+        if (Double.isNaN(psi)) psi=inputWaterPotential;
+        if (!finiteWaterValue(psi) || !finiteWaterValue(ka) || ka<=0.0) return out;
+        out.psi.put(key,Double.valueOf(psi));out.boundary.put(key,Double.valueOf(boundary));out.ka.put(key,Double.valueOf(ka));
+    }
+    out.valid=true;return out;
+}
+private static void commitShootWaterCandidate(PlantBase pb,ShootWaterCandidate c) {
+    for(int i=0;i<c.topology.preOrder.size();i++) {
+        Long key=(Long)c.topology.preOrder.get(i);
+        Internode organ=(Internode)c.topology.internodesById.get(key);
+        organ.waterFlux=mapDouble(c.flux,key);organ.waterPotential_b=mapDouble(c.boundary,key);
+        organ.Ka=mapDouble(c.ka,key);organ.waterPotential=mapDouble(c.psi,key);
+    }
+    pb.fruitWaterUnassignedLoad=c.unassignedFruit;
+}
+/** Initialised root grids may retain a soil-only slot with no declared fine-root share. */
+private static boolean inactiveRootSlot(RootBase rb,int i,double fraction) {
+    return fraction==0.0 && rb.frIDs[i]==0 && rb.fiRootProportion!=null
+        && i<rb.fiRootProportion.length && rb.fiRootProportion[i]==0.0;
+}
+private static boolean completeRootFractions(RootBase rb,double[] fractions) {
+    if (fractions==null || rb.frIDs==null || fractions.length!=rb.frIDs.length || fractions.length==0
+        || rb.waterUptake_mm==null || rb.waterUptake_mm.length!=fractions.length) return false;
+    double total=0.0;HashSet ids=new HashSet();
+    for(int i=0;i<fractions.length;i++) {
+        if (!finiteWaterValue(fractions[i]) || fractions[i]<0.0) return false;
+        FineRoot root=rb.getFineRootAt(i);Soil soil=rb.getSoilAt(i);
+        if (inactiveRootSlot(rb,i,fractions[i])) {
+            if (rb.waterUptake_mm[i]!=0.0) return false;
+            continue;
+        }
+        if (root==null || soil==null || !ids.add(Long.valueOf(root.getId()))
+            || !finiteWaterValue(soil.waterPotential) || !finiteWaterValue(soil.volume) || !finiteWaterValue(soil.length)
+            || soil.volume<=0.0 || soil.length<=0.0 || !finiteWaterValue(soil.volume/soil.length)
+            || soil.volume/soil.length<=0.0) return false;
+        total+=fractions[i];
+    }
+    return Math.abs(total-1.0)<=8.0*(fractions.length+2)*Math.ulp(1.0);
+}
+private static void validateCommittedRootUptake(PlantBase pb) {
+    RootBase rb=resolveRootBaseForWaterFlux(pb);
+    if (rb==null || !completeRootFractions(rb,rb.f_flux)) rejectWaterFlux(pb,"INCOMPLETE_ROOT_UPTAKE");
+    double actual=0.0, soilDebit=0.0;
+    for(int i=0;i<rb.frIDs.length;i++) {
+        FineRoot root=rb.getFineRootAt(i);Soil soil=rb.getSoilAt(i);
+        if (inactiveRootSlot(rb,i,rb.f_flux[i])) continue; // completeRootFractions proved zero export
+        if (!finiteWaterValue(root.waterFlux) || root.waterFlux<0.0 || !finiteWaterValue(rb.waterUptake_mm[i])
+            || rb.waterUptake_mm[i]<0.0) rejectWaterFlux(pb,"INVALID_ROOT_UPTAKE");
+        actual+=root.waterFlux;soilDebit+=rb.waterUptake_mm[i]*(soil.volume/soil.length)*1e6/3600.0;
+    }
+    double J=pb.rootWaterFluxCommitted, allowance=8.0*(rb.frIDs.length+4)*Math.ulp(Math.abs(J));
+    if (!finiteWaterValue(J) || !finiteWaterValue(actual) || !finiteWaterValue(soilDebit)
+        || !finiteWaterValue(allowance) || Math.abs(J-actual)>allowance || Math.abs(J-soilDebit)>allowance)
+        rejectWaterFlux(pb,"ROOT_SOIL_DEBIT_MISMATCH");
+}
+
 /**
  * Plant-scale actual water-flux solver.
  *
@@ -652,14 +1108,14 @@ public static void updatePlantWaterPotential(PlantBase pb) {
  * 3. Ask active leaves to evaluate actual transpiration under that candidate state.
  * 4. Compute the residual:
  *    `requestedPlantWaterFlux - summedLeafWaterFlux`
- * 5. Accept a candidate from the numerical solver or fallback path.
+ * 5. Require bounded arithmetic closure before hydraulic commit.
  * 6. Commit the accepted candidate to plant, root, and leaf state.
  *
  * A residual near zero means the requested whole-plant flux is internally
  * consistent with the summed actual transpiration of the active leaves.
  * Candidate evaluation should remain side-effect free as far as practical;
  * permanent hydraulic state updates belong in `commitPlantWaterCandidate(pb)`.
- * The final committed flux is always clamped to `[0, pb.waterFluxPotential]`.
+ * Search and commit stay inside `[0, pb.waterFluxPotential]`; no post-solve clamp is used.
  */
 
 /**
@@ -689,15 +1145,19 @@ public static void updatePlantWaterPotential(PlantBase pb) {
  * checks debug diagnostics, rejects negative candidate fluxes with
  * `PlantWaterFluxCandidateException`, and returns `c.residual`.
  */
-	private class PlantWaterFluxResidualFunction implements UnivariateFunction {
+	private class PlantWaterFluxResidualFunction implements UnivariateFunction, AdmissibleDomainResidual {
 		   private PlantBase pb;
+           String invalidReason="INVALID_CANDIDATE";
+           public String lastInvalidReason() {return invalidReason;}
+           public void clearInvalidReason() {invalidReason="INVALID_CANDIDATE";}
 		   PlantWaterFluxResidualFunction(PlantBase pb) {
 			  this.pb = pb;
 		   }
 		   public double value(double waterFlux_optimize) {
 			  PlantWaterCandidate c = evalPlantWaterFluxCandidate(pb, waterFlux_optimize);
 			  pb.waterFluxSolverEvalCount++;
-			  double y = c.residual;
+			  double y = c.valid ? c.residual : Double.NaN;
+              if (!c.valid) invalidReason=c.invalidReason;
 			  if(debug) {
 			  	  checkForNaN(printFlag,
 			  	  "waterFlux_optimize", waterFlux_optimize,
@@ -716,7 +1176,7 @@ public static void updatePlantWaterPotential(PlantBase pb) {
 	 * Instances of this class are used during candidate evaluation, fallback
 	 * comparison, and final commit selection.
 	 */
-	private class PlantWaterCandidate {
+	public class PlantWaterCandidate {
 		/** Candidate whole-plant water flux currently being tested. */
 		double requestedPlantWaterFlux;
 		/** Candidate flux fraction relative to `pb.waterFluxPotential`. */
@@ -742,8 +1202,225 @@ public static void updatePlantWaterPotential(PlantBase pb) {
 		/** Number of valid active leaves contributing to this candidate. */
 		int leafCount;
 		/** True when the candidate contains finite, usable plant/leaf results. */
-		boolean valid;
-	}
+        boolean valid;
+        ShootWaterCandidate shoot;
+        String invalidReason="INVALID_CANDIDATE";
+        double[] rootFractions;
+        double rootCollarPotential;
+        java.util.ArrayList leafNodes=new java.util.ArrayList();
+        java.util.ArrayList leafStates=new java.util.ArrayList();
+        /** Waterlogged hours: solved canopy-common stomatal opening factor (dimensionless), else NaN. */
+        double stomatalFactor=Double.NaN;
+        /** Waterlogged hours: canopy-kernel evaluations used by the stomatal solve. */
+        int stomatalEvaluations=0;
+        /** Waterlogged hours: prepared leaves and their stage-1 candidates (same order). */
+        java.util.ArrayList prepLeaves, prepStates;
+        /** Waterlogged hours: Feddes target alpha*P (mg s-1) and how the committed flow relates to it. */
+        double feddesTarget=Double.NaN;
+        String continuation="";
+    }
+
+    /** Root side of a trial for canopy flow L: current-hour split of J=L+Q, then root xylem
+     * potential and ABA. Unchanged from the former inline code; sets invalidReason on failure. */
+    private static boolean evalCandidateRootBoundary(PlantBase pb,RootBase rb,PlantWaterCandidate c,double canopyFlux) {
+		// The root carries the canopy trial flow plus the frozen fruit load; the leaf
+		// reduction factor remains based on the canopy flow alone.
+		double rootWaterFlux = totalRootWaterFlux(pb, canopyFlux);
+		double previousCollar=rb.lastCollarPotential;
+        try {
+            double[] fractions=rootLayerFractions(rb,rootWaterFlux);
+            c.rootFractions=fractions==null ? null : (double[])fractions.clone();
+            c.rootCollarPotential=rb.lastCollarPotential;
+        } finally {rb.lastCollarPotential=previousCollar;}
+        if (c.rootFractions==null) {c.invalidReason="UNRESOLVED_ROOT_ALLOCATION";return false;}
+        if (!completeRootFractions(rb,c.rootFractions)) {c.invalidReason="INCOMPLETE_ROOT_FRACTIONS";return false;}
+        RootWaterCandidate rootCandidate = rb.evalXylemWaterPotentialCandidate(rootWaterFlux,c.rootFractions);
+		if (rootCandidate != null && rootCandidate.valid && rootCandidate.clampedLayers==0) {
+			c.xylemWaterPotential = rootCandidate.xylemWaterPotential;
+            // Candidate and persisted signal retain the same binary64 root ABA representation.
+			c.ABA = rootCandidate.ABA;
+            return true;
+		}
+        c.invalidReason=rootCandidate!=null && rootCandidate.clampedLayers>0 ? "ROOT_SUPPLY_LIMIT" : "INVALID_ROOT_STATE";
+        return false;
+    }
+
+    /** Unsupported non-source flux cannot disappear from the evaluated boundary. */
+    private static boolean hasUncoveredNonSourceFlux(PlantBase pb) {
+        for(PhotosynthateOrgan other : (* po:PhotosynthateOrgan, (po.plantNumber==pb.plantNumber) *)) {
+            boolean covered=other instanceof Leaf && ((Leaf)other).shouldContributeToActualWaterFlux();
+            double futureNightFlux=other instanceof Leaf
+                ? 1e6*Math.min(NIGHT_TRANSPIRATION*(1-((Leaf)other).PLC_leaf),((Leaf)other).Ea_min)*other.area : 0.0;
+            if (!covered && (other.waterFlux!=0.0 || futureNightFlux!=0.0)) return true;
+        }
+        return false;
+    }
+
+    /** Canopy transpiration (mg water s-1) at stomatal factor phi, summed in fixed leaf order. */
+    private static double waterloggedCanopyFlux(java.util.ArrayList leaves,java.util.ArrayList states,double phi) {
+        double sum=0.0;
+        for(int i=0;i<leaves.size();i++)
+            sum+=((Leaf)leaves.get(i)).evalWaterloggedTranspiration((LeafWaterCandidate)states.get(i),phi);
+        return sum;
+    }
+
+    /** Waterlogged stage 1 at canopy flow L (mg s-1): roots at J=L+Q, proportional estimate
+     * shoot, and each active leaf's lagged hydraulic state (PLC, g0_leaf, eq1_alpha at f=L/P).
+     * On success prepLeaves/prepStates are set; the candidate is not yet valid. */
+    private static PlantWaterCandidate prepareWaterloggedCandidate(PlantBase pb,RootBase rb,double L) {
+        PlantWaterCandidate c=new PlantWaterCandidate();
+        c.requestedPlantWaterFlux=L;
+        c.fWaterFlux=pb.waterFluxPotential>0.0 ? L/pb.waterFluxPotential : 0.0;
+        c.residual=L;c.valid=false;
+        c.minLeafWaterPotential=Double.POSITIVE_INFINITY;c.maxLeafWaterPotential=Double.NEGATIVE_INFINITY;
+        if (isLeafHydraulicBypassTestScenario() || isLeafGasExchangeTestScenario()) {
+            // Imposed-leaf scenarios have no hydraulic leaf state for the stomatal solve.
+            c.invalidReason="WATERLOGGED_SOLVE_UNSUPPORTED_SCENARIO";return c;
+        }
+        if (!finiteWaterValue(L) || L<Math.max(0.0,-pb.fruitWaterLoad) || L>pb.waterFluxPotential) {
+            c.invalidReason="INFEASIBLE_PRESCRIBED_TARGET";return c;
+        }
+        if (!evalCandidateRootBoundary(pb,rb,c,L)) return c;
+        ShootWaterCandidate estimate=evalShootWaterCandidate(pb,c.fWaterFlux,c.xylemWaterPotential);
+        if (!estimate.valid) {c.invalidReason="INVALID_SHOOT_CANDIDATE";return c;}
+        if (hasUncoveredNonSourceFlux(pb)) {c.invalidReason="UNCOVERED_NON_SOURCE_FLUX";return c;}
+        java.util.ArrayList leaves=new java.util.ArrayList(), states=new java.util.ArrayList();
+        for (Leaf l : (* wl:Leaf, (wl.shouldContributeToActualWaterFlux() && wl.plantNumber == pb.plantNumber) *)) {
+            if (!l.hasCurrentHydraulicThermalReference()) {c.invalidReason="MISSING_OR_STALE_THERMAL_REFERENCE";return c;}
+            LeafWaterCandidate lc=l.prepareWaterloggedTranspirationCandidate(c.fWaterFlux,c.xylemWaterPotential,c.ABA,
+                mapDouble(estimate.psi,Long.valueOf(l.parentID)));
+            if (lc==null || !lc.valid) {c.invalidReason="INVALID_LEAF_STATE";return c;}
+            leaves.add(l);states.add(lc);
+        }
+        if (leaves.size()==0 && pb.waterFluxPotential>0.0) {c.invalidReason="INVALID_LEAF_STATE";return c;}
+        c.prepLeaves=leaves;c.prepStates=states;
+        return c;
+    }
+
+    /** Waterlogged stage 3 at a chosen phi: leaves' own flows, actual-flow shoot fold, each
+     * leaf's drop at its own flow. Valid only if sum(E_i) closes with the prepared flow L. */
+    private static PlantWaterCandidate finishWaterloggedCandidate(PlantBase pb,PlantWaterCandidate c,double phi) {
+        java.util.ArrayList leaves=c.prepLeaves, states=c.prepStates;int n=leaves.size();
+        c.stomatalFactor=phi;
+        HashMap leafFlows=new HashMap();double[] flows=new double[n];c.summedLeafWaterFlux=0.0;
+        for(int i=0;i<n;i++) {
+            Leaf l=(Leaf)leaves.get(i);
+            flows[i]=l.evalWaterloggedTranspiration((LeafWaterCandidate)states.get(i),phi);
+            c.summedLeafWaterFlux+=flows[i];
+            leafFlows.put(Long.valueOf(l.getId()),Double.valueOf(flows[i]));
+        }
+        c.shoot=evalShootWaterCandidate(pb,c.fWaterFlux,c.xylemWaterPotential,leafFlows);
+        if (!c.shoot.valid) {c.invalidReason="INVALID_SHOOT_CANDIDATE";return c;}
+        for(int i=0;i<n;i++) {
+            Leaf l=(Leaf)leaves.get(i);LeafWaterCandidate lc=(LeafWaterCandidate)states.get(i);
+            l.finalizeWaterloggedTranspirationCandidate(lc,phi,flows[i],mapDouble(c.shoot.psi,Long.valueOf(l.parentID)));
+            if (!lc.valid) {c.invalidReason="INVALID_LEAF_STATE";return c;}
+            c.leafNodes.add(l);c.leafStates.add(lc);
+            c.meanLeafWaterPotential+=lc.waterPotential;
+            c.minLeafWaterPotential=Math.min(c.minLeafWaterPotential,lc.waterPotential);
+            c.maxLeafWaterPotential=Math.max(c.maxLeafWaterPotential,lc.waterPotential);
+            c.meanPLC_leaf+=lc.PLC_leaf;c.meanGs+=lc.gs;c.leafCount++;
+        }
+        if (c.leafCount>0) {
+            c.meanLeafWaterPotential/=c.leafCount;c.meanPLC_leaf/=c.leafCount;c.meanGs/=c.leafCount;
+        } else {c.minLeafWaterPotential=0.0;c.maxLeafWaterPotential=0.0;}
+        c.residual=c.requestedPlantWaterFlux-c.summedLeafWaterFlux;
+        c.valid=finiteWaterValue(c.residual)
+            && closesWaterFlux(c.requestedPlantWaterFlux,c.summedLeafWaterFlux,pb.fruitWaterLoad,n);
+        if (!c.valid) c.invalidReason="INCONSISTENT_PRESCRIBED_TARGET";
+        return c;
+    }
+
+    /**
+     * Waterlogged daytime candidate. Feddes gives the desired canopy flux T = alpha*P (inside
+     * [max(0,-Q), P]); root uptake is J = L + Q. Stomata reach T through the native
+     * transpiration kernel: gs_i = 1.6*g0_leaf_i + phi*eq1_alpha_i with one canopy-common
+     * phi in [0,1], solved so sum(E_i) = T to arithmetic closure (continuation EXACT). phi=0
+     * keeps basal conductance. Under strict policy a T below basal or above fully open
+     * transpiration rejects. Under bounded policy the nearest attainable complete state is
+     * used instead (boundedWaterloggedEndpoint), and its departure from T is recorded.
+     * Every leaf's hydraulic drop and every shoot segment use the leaves' own E_i.
+     */
+    private static PlantWaterCandidate evalWaterloggedCandidate(PlantBase pb,RootBase rb,double alpha,boolean bounded) {
+        double target=alpha*pb.waterFluxPotential;
+        PlantWaterCandidate c=prepareWaterloggedCandidate(pb,rb,target);
+        c.feddesTarget=target;
+        if (c.prepLeaves==null) return c;
+        java.util.ArrayList leaves=c.prepLeaves, states=c.prepStates;
+        int n=leaves.size();double Q=pb.fruitWaterLoad;
+        // Stage 2: bounded monotone solve for phi. E_i(phi) is nondecreasing (floored kernel).
+        double phi=Double.NaN;
+        double eLow=waterloggedCanopyFlux(leaves,states,0.0);c.stomatalEvaluations++;
+        if (!finiteWaterValue(eLow)) {c.invalidReason="INVALID_LEAF_STATE";return c;}
+        if (closesWaterFlux(target,eLow,Q,n)) phi=0.0;
+        else if (eLow>target) {
+            if (bounded) return boundedWaterloggedEndpoint(pb,rb,target,0.0,"BASAL_FLOOR",eLow,c.stomatalEvaluations);
+            c.summedLeafWaterFlux=eLow;c.residual=target-eLow;c.stomatalFactor=0.0;
+            c.invalidReason="INFEASIBLE_WATERLOGGED_BASAL_DEMAND";return c;
+        }
+        if (Double.isNaN(phi)) {
+            double eHigh=waterloggedCanopyFlux(leaves,states,1.0);c.stomatalEvaluations++;
+            if (!finiteWaterValue(eHigh)) {c.invalidReason="INVALID_LEAF_STATE";return c;}
+            if (closesWaterFlux(target,eHigh,Q,n)) phi=1.0;
+            else if (eHigh<target) {
+                if (bounded) {
+                    // Label only: a shortfall within float/floor representation of P is not a stomatal limit.
+                    String why=(target-eHigh)<=1e-6*pb.waterFluxPotential ? "OPEN_REPRESENTATION_GAP" : "OPEN_CEILING";
+                    return boundedWaterloggedEndpoint(pb,rb,target,1.0,why,eHigh,c.stomatalEvaluations);
+                }
+                c.summedLeafWaterFlux=eHigh;c.residual=target-eHigh;c.stomatalFactor=1.0;
+                c.invalidReason="INFEASIBLE_WATERLOGGED_OPEN_STOMATA";return c;
+            }
+        }
+        double lo=0.0, hi=1.0;
+        while (Double.isNaN(phi)) {
+            double mid=lo+0.5*(hi-lo);
+            if (mid==lo || mid==hi || c.stomatalEvaluations>=200) {
+                c.stomatalFactor=mid;c.invalidReason="WATERLOGGED_STOMATAL_STAGNATION";return c;
+            }
+            double e=waterloggedCanopyFlux(leaves,states,mid);c.stomatalEvaluations++;
+            if (!finiteWaterValue(e)) {c.invalidReason="INVALID_LEAF_STATE";return c;}
+            c.summedLeafWaterFlux=e;c.residual=target-e;
+            if (closesWaterFlux(target,e,Q,n)) phi=mid;
+            else if (e<target) lo=mid; else hi=mid;
+        }
+        c.continuation="EXACT";
+        return finishWaterloggedCandidate(pb,c,phi);
+    }
+
+    /**
+     * Bounded continuation at a stomatal endpoint phi (0 basal, 1 fully open). The committed
+     * canopy flow L must equal sum(E_i) of a state prepared AT L (roots, ABA, PLC/g0, shoot),
+     * so the prepared flow is iterated to its fixed point L = sum E_i(phi | prepared at L);
+     * roots are never reused from the Feddes target. No supply is fabricated: an invalid
+     * root/shoot/leaf state, the hard cap P or the signed-load floor rejects, as does a
+     * fixed point that no longer lies beyond T (the target would then be reachable).
+     */
+    private static PlantWaterCandidate boundedWaterloggedEndpoint(PlantBase pb,RootBase rb,double target,
+            double phi,String reason,double firstFlux,int evaluations) {
+        double L=firstFlux;
+        PlantWaterCandidate c=null;
+        for (int k=0;k<12;k++) {
+            c=prepareWaterloggedCandidate(pb,rb,L);
+            c.feddesTarget=target;c.stomatalFactor=phi;c.stomatalEvaluations=evaluations;
+            if (c.prepLeaves==null) {
+                if ("INFEASIBLE_PRESCRIBED_TARGET".equals(c.invalidReason)) c.invalidReason="INFEASIBLE_WATERLOGGED_BOUNDED_STATE";
+                return c;
+            }
+            double e=waterloggedCanopyFlux(c.prepLeaves,c.prepStates,phi);c.stomatalEvaluations++;evaluations++;
+            if (!finiteWaterValue(e)) {c.invalidReason="INVALID_LEAF_STATE";return c;}
+            if (closesWaterFlux(L,e,pb.fruitWaterLoad,c.prepLeaves.size())) {
+                if ((phi==0.0 && !(e>target)) || (phi==1.0 && !(e<target))) {
+                    c.invalidReason="WATERLOGGED_BOUNDED_INCONSISTENT";return c;
+                }
+                c.continuation=reason;
+                return finishWaterloggedCandidate(pb,c,phi);
+            }
+            L=e;
+        }
+        c.invalidReason="WATERLOGGED_BOUNDED_NONCONVERGENCE";
+        return c;
+    }
 
 	/**
 	 * Resolves the `RootBase` used by the plant water-flux solver.
@@ -793,7 +1470,7 @@ public static void updatePlantWaterPotential(PlantBase pb) {
 	 * @param waterFluxCandidate Candidate whole-plant water flux to evaluate.
 	 * @return Temporary candidate state and residual information for that flux.
 	 */
-	private static PlantWaterCandidate evalPlantWaterFluxCandidate(PlantBase pb, double waterFluxCandidate) {
+	public static PlantWaterCandidate evalPlantWaterFluxCandidate(PlantBase pb, double waterFluxCandidate) {
 		PlantWaterCandidate c = new PlantWaterCandidate();
 		c.requestedPlantWaterFlux = waterFluxCandidate;
 		c.fWaterFlux = (pb.waterFluxPotential > 0.0) ? waterFluxCandidate / pb.waterFluxPotential : 0.0;
@@ -814,19 +1491,27 @@ public static void updatePlantWaterPotential(PlantBase pb) {
 			c.residual = waterFluxCandidate;
 			return c;
 		}
+        if (pb.waterLogging && !isLeafHydraulicBypassTestScenario()) {
+            // Waterlogged hours have their own stomatal solve; a fixed-flow trial is not admissible.
+            c.invalidReason="WATERLOGGED_HOUR_REQUIRES_STOMATAL_SOLVE";return c;
+        }
 
-		RootWaterCandidate rootCandidate = rb.evalXylemWaterPotentialCandidate(waterFluxCandidate, rb.f_flux);
-		if (rootCandidate != null && rootCandidate.valid) {
-			c.xylemWaterPotential = rootCandidate.xylemWaterPotential;
-			c.ABA = rootCandidate.ABA;
-		} else {
+		if (!evalCandidateRootBoundary(pb,rb,c,waterFluxCandidate)) {
 			c.residual = waterFluxCandidate;
 			return c;
 		}
 
+        c.shoot=evalShootWaterCandidate(pb,c.fWaterFlux,c.xylemWaterPotential);
+        if (!c.shoot.valid) {c.invalidReason="INVALID_SHOOT_CANDIDATE";return c;}
+        if (hasUncoveredNonSourceFlux(pb)) {c.invalidReason="UNCOVERED_NON_SOURCE_FLUX";return c;}
 		for (Leaf l : (* lf:Leaf, (lf.shouldContributeToActualWaterFlux() && lf.plantNumber == pb.plantNumber) *)) {
-			LeafWaterCandidate lc = l.evalActualTranspirationCandidate(c.fWaterFlux, c.xylemWaterPotential, c.ABA);
-			if (lc == null || !lc.valid) continue;
+            if(!isLeafHydraulicBypassTestScenario() && !l.hasCurrentHydraulicThermalReference()) {
+                c.invalidReason="MISSING_OR_STALE_THERMAL_REFERENCE";return c;
+            }
+			LeafWaterCandidate lc = l.evalActualTranspirationCandidate(c.fWaterFlux,c.xylemWaterPotential,c.ABA,
+                mapDouble(c.shoot.psi,Long.valueOf(l.parentID)));
+			if (lc == null || !lc.valid || lc.waterFlux<0.0) {c.invalidReason="INVALID_LEAF_STATE";return c;}
+            c.leafNodes.add(l);c.leafStates.add(lc);
 			c.summedLeafWaterFlux += lc.waterFlux;
 			c.meanLeafWaterPotential += lc.waterPotential;
 			c.minLeafWaterPotential = Math.min(c.minLeafWaterPotential, lc.waterPotential);
@@ -846,7 +1531,7 @@ public static void updatePlantWaterPotential(PlantBase pb) {
 		}
 
 		c.residual = waterFluxCandidate - c.summedLeafWaterFlux;
-		c.valid = c.leafCount > 0
+		c.valid = (c.leafCount > 0 || pb.waterFluxPotential==0.0)
 			&& !Double.isNaN(c.residual) && !Double.isInfinite(c.residual)
 			&& !Double.isNaN(c.summedLeafWaterFlux) && !Double.isInfinite(c.summedLeafWaterFlux);
 		return c;
@@ -871,118 +1556,50 @@ public static void updatePlantWaterPotential(PlantBase pb) {
 		pb.meanGs_solver = c.meanGs;
 	}
 
-	/**
-	 * Chooses the better of two fallback candidates by absolute residual.
-	 *
-	 * Invalid or null candidates are ignored. When both candidates are valid, the
-	 * candidate with the smaller absolute residual is returned. This is mainly
-	 * used by the fallback selector after solver failure.
-	 */
-	private static PlantWaterCandidate bestWaterFluxCandidate(PlantWaterCandidate a, PlantWaterCandidate b) {
-		if (b == null || !b.valid) return (a != null && a.valid) ? a : null;
-		if (a == null || !a.valid) return b;
-		return (Math.abs(b.residual) < Math.abs(a.residual)) ? b : a;
-	}
-
-	/**
-	 * Bounds one fallback trial flux to a finite, safe search interval.
-	 *
-	 * Bounds are first clamped to `[0, pb.waterFluxPotential]`. Non-finite candidate
-	 * values are replaced with zero before the value is clamped into that interval.
-	 *
-	 * @return Finite fallback flux value inside the bounded interval.
-	 */
-	private static double boundedFallbackFluxValue(PlantBase pb, double value, double lowerBound, double upperBound) {
-		double lower = Math.max(0.0, Math.min(lowerBound, pb.waterFluxPotential));
-		double upper = Math.max(lower, Math.min(upperBound, pb.waterFluxPotential));
-		double v = value;
-		if (Double.isNaN(v) || Double.isInfinite(v)) v = 0.0;
-		return Math.max(lower, Math.min(upper, v));
-	}
-
-	/**
-	 * Selects a best-residual fallback water-flux candidate.
-	 *
-	 * This path is used when numerical root finding cannot bracket or solve a
-	 * valid whole-plant residual. It marks `pb.waterFluxSolverFallbackUsed = 1` and
-	 * `pb.waterFluxSolverAccepted = 0`, then evaluates a fixed sequence of fallback
-	 * candidates: previous flux, lower bound, upper bound, midpoint, bounded
-	 * previous value, and finally zero flux. The valid candidate with the
-	 * smallest absolute residual is returned so the model can continue even when
-	 * a strict numerical root is unavailable.
-	 */
-	private static PlantWaterCandidate fallbackWaterFluxCandidate(PlantBase pb, double lowerBound, double upperBound) {
-		pb.waterFluxSolverFallbackUsed = 1;
-		pb.waterFluxSolverAccepted = 0;
-
-		double lower = Math.max(0.0, Math.min(lowerBound, pb.waterFluxPotential));
-		double upper = Math.max(lower, Math.min(upperBound, pb.waterFluxPotential));
-		double prev = boundedFallbackFluxValue(pb, pb.waterFlux_optimized_pre, lower, upper);
-		double mid = 0.5 * (lower + upper);
-
-		PlantWaterCandidate best = null;
-		best = bestWaterFluxCandidate(best, evalPlantWaterFluxCandidate(pb, prev));
-		best = bestWaterFluxCandidate(best, evalPlantWaterFluxCandidate(pb, lower));
-		best = bestWaterFluxCandidate(best, evalPlantWaterFluxCandidate(pb, upper));
-		best = bestWaterFluxCandidate(best, evalPlantWaterFluxCandidate(pb, mid));
-		if (best == null) {
-			double boundedPrevious = pb.waterFlux_optimized_pre;
-			if (Double.isNaN(boundedPrevious) || Double.isInfinite(boundedPrevious)) boundedPrevious = 0.0;
-			boundedPrevious = Math.max(0.0, Math.min(pb.waterFluxPotential, boundedPrevious));
-			best = evalPlantWaterFluxCandidate(pb, boundedPrevious);
-		}
-		if (best == null || !best.valid
-			|| Double.isNaN(best.requestedPlantWaterFlux) || Double.isInfinite(best.requestedPlantWaterFlux)) {
-			best = evalPlantWaterFluxCandidate(pb, 0.0);
-		}
-		return best;
-	}
-
-	/**
-	 * Commits an accepted whole-plant water-flux candidate to model state.
-	 *
-	 * This is the side-effecting commit phase. If `accepted` is `null`, the method
-	 * evaluates a zero-flux candidate and uses that instead. The committed
-	 * `pb.waterFlux_optimized` value is clamped to `[0, pb.waterFluxPotential]`.
-	 *
-	 * During commit the method updates:
-	 * - `pb.f_waterFlux`
-	 * - `pb.xylemWaterPotential`
-	 * - `pb.ABA`
-	 * - `pb.waterFluxMMol`
-	 *
-	 * It then commits the root candidate with
-	 * `rb.commitXylemWaterPotentialCandidate(pb.waterFlux_optimized, rb.f_flux)`,
-	 * refreshes root-derived `weightedMeanWaterPotential` and `meanABA`,
-	 * re-evaluates and commits each active leaf candidate, calls
-	 * `updatePlantWaterPotential(pb)`, updates root water uptake through
-	 * `rb.updateWaterUptake(...)`, stores `pb.waterFlux_optimized_pre`, and refreshes
-	 * the rolling `pb.waterFluxReductionBuffer` / `pb.daily_waterFluxReduction`.
-	 *
-	 * This method is allowed to mutate plant, root, and leaf state.
-	 */
+    /** Commit the already qualified root inputs, shoot and leaf snapshots once.
+     * No post-solve clamping, re-evaluation, or best-residual continuation is permitted.
+     * Preparation/geometry refresh is not rolled back if a run is rejected.
+     */
 	private static void commitPlantWaterCandidate(PlantBase pb, PlantWaterCandidate accepted) {
-		if (accepted == null) accepted = evalPlantWaterFluxCandidate(pb, 0.0);
-		pb.waterFlux_optimized = Math.max(0.0, Math.min(pb.waterFluxPotential, accepted.requestedPlantWaterFlux));
+        if (accepted==null || !accepted.valid || accepted.requestedPlantWaterFlux<0
+            || accepted.requestedPlantWaterFlux>pb.waterFluxPotential
+            || !closesWaterFlux(accepted.requestedPlantWaterFlux,accepted.summedLeafWaterFlux,
+                pb.fruitWaterLoad,accepted.leafCount)) rejectWaterFlux(pb,"UNQUALIFIED_CANDIDATE_COMMIT");
+		pb.waterFlux_optimized = accepted.requestedPlantWaterFlux;
 		pb.f_waterFlux = (pb.waterFluxPotential > 0.0) ? pb.waterFlux_optimized / pb.waterFluxPotential : 0.0;
 		pb.xylemWaterPotential = accepted.xylemWaterPotential;
-		pb.ABA = (float) accepted.ABA;
+		pb.ABA = accepted.ABA;
 		pb.waterFluxMMol = pb.leafArea > 0 ? pb.waterFlux_optimized / pb.leafArea / 18 : 0;
 
 		RootBase rb = resolveRootBaseForWaterFlux(pb);
 		if (rb != null) {
-			rb.commitXylemWaterPotentialCandidate(pb.waterFlux_optimized, rb.f_flux);
+			System.arraycopy(accepted.rootFractions,0,rb.f_flux,0,accepted.rootFractions.length);
+            rb.lastCollarPotential=accepted.rootCollarPotential;
+			rb.commitXylemWaterPotentialCandidate(totalRootWaterFlux(pb, pb.waterFlux_optimized), rb.f_flux);
+			if (rb.rootClampedLayers > 0 && outputWaterFluxSolverDebug) {
+				println("[root-supply-limit] step=" + step + " plant=" + pb.plantNumber
+					+ " clampedLayers=" + rb.rootClampedLayers + " unmetSupply_mgPerS=" + rb.rootUnmetSupplyMgPerS
+					+ " collarPotential_MPa=" + rb.lastCollarPotential);
+			}
 			pb.xylemWaterPotential = rb.weightedMeanWaterPotential;
-			pb.ABA = (float) rb.meanABA;
+			pb.ABA = rb.meanABA;
+            double psiAllowance=32*Math.ulp(Math.max(Math.abs(accepted.xylemWaterPotential),Math.abs(pb.xylemWaterPotential)));
+            if (rb.rootClampedLayers>0 || !finiteWaterValue(pb.xylemWaterPotential)
+                || Math.abs(pb.xylemWaterPotential-accepted.xylemWaterPotential)>psiAllowance
+                || pb.ABA!=accepted.ABA) rejectWaterFlux(pb,"ROOT_CANDIDATE_STATE_MISMATCH");
 		}
 
-		for (Leaf l : (* lf:Leaf, (lf.shouldContributeToActualWaterFlux() && lf.plantNumber == pb.plantNumber) *)) {
-			LeafWaterCandidate lc = l.evalActualTranspirationCandidate(pb.f_waterFlux, pb.xylemWaterPotential, pb.ABA);
-			l.commitActualTranspirationCandidate(lc);
-		}
+        commitShootWaterCandidate(pb,accepted.shoot);
+        // Commit the exact leaf states that qualified, once. Root commit must not cause
+        // a second evaluation with different live ABA, parent potentials or history.
+        for (int i=0;i<accepted.leafNodes.size();i++) {
+            Leaf l=(Leaf)accepted.leafNodes.get(i);
+            l.commitActualTranspirationCandidate((LeafWaterCandidate)accepted.leafStates.get(i));
+        }
 
-		updatePlantWaterPotential(pb);
-		if (rb != null) rb.updateWaterUptake(pb.waterFlux_optimized, rb.f_flux);
+		pb.rootWaterFluxCommitted = totalRootWaterFlux(pb, pb.waterFlux_optimized);
+		if (rb != null) rb.updateWaterUptake(pb.rootWaterFluxCommitted, rb.f_flux);
+        validateCommittedRootUptake(pb);
 		pb.waterFlux_optimized_pre = pb.waterFlux_optimized;
 
 		pb.waterFluxReductionBuffer[pb.bufferIndex] = pb.f_waterFlux;
@@ -997,190 +1614,342 @@ public static void updatePlantWaterPotential(PlantBase pb) {
 		pb.daily_waterFluxReduction = daily_accReduction / timeStep;
 	}
 	
-/**
- * Calculates the actual whole-plant water flux for the current time step.
- *
- * The method solves the hydraulic closure condition between a requested
- * whole-plant water flux and the summed actual transpiration of the active
- * leaves. The solved residual is:
- *
- * `requestedPlantWaterFlux - summedLeafWaterFlux`
- *
- * Solver workflow:
- * - Reset plant-level solver diagnostics.
- * - Create the residual function and solve it with a `BisectionSolver`.
- * - Guard invalid or non-finite `pb.waterFluxPotential`.
- * - Guard missing root information or missing `rb.f_flux`.
- * - Guard the no-active-leaf case.
- * - Evaluate the same test candidate twice and record
- *   `pb.waterFluxSolverRepeatedResidualDelta` to detect hidden side effects in
- *   candidate evaluation.
- * - If the root system reports waterlogging, use the root waterlogging
- *   reduction factor instead of numerical solving.
- * - Otherwise solve the whole-plant water-flux residual inside
- *   soil-water-dependent lower and upper bounds.
- * - If bracketing fails, retry with the wider current interval and then fall
- *   back to `fallbackWaterFluxCandidate(pb, ...)` when needed.
- * - Clamp the accepted flux to `[0, pb.waterFluxPotential]`.
- * - Re-evaluate, commit, and diagnose the accepted candidate.
- *
- * The numerical search may use trial upper bounds above `pb.waterFluxPotential`
- * for bracketing robustness. That does not change the committed plant state:
- * the accepted value is clamped before commit in this implementation.
- *
- * The method catches `TooManyEvaluationsException`,
- * `NumberIsTooLargeException`, and a final generic exception path.
- *
- * @return Accepted actual whole-plant water flux for the current step.
- */	 
+/** Solve unchanged leaf/root equations inside the hard canopy cap. The Feddes
+ * waterlogging target remains the documented equality L=alpha*P; waterlogged hours
+ * solve the canopy-common stomatal factor that meets it (evalWaterloggedCandidate).
+ * Failure stops the current run before hydraulic commit; preparation is not an
+ * hour-level rollback.
+ */
 public static float calcActualWaterFlux(PlantBase pb) {
-	    try {
-	        // Reset diagnostics.
-	        pb.waterFluxSolverResidual = 0.0;
-	        pb.waterFluxSolverLowerBound = 0.0;
-	        pb.waterFluxSolverUpperBound = 0.0;
-	        pb.waterFluxSolverLeafSum = 0.0;
-	        pb.waterFluxSolverRepeatedResidualDelta = 0.0;
-	        pb.waterFluxSolverEvalCount = 0;
-	        pb.waterFluxSolverFallbackUsed = 0;
-	        pb.waterFluxSolverAccepted = 0;
-	        pb.meanLeafWaterPotential_solver = 0.0;
-	        pb.minLeafWaterPotential_solver = 0.0;
-	        pb.maxLeafWaterPotential_solver = 0.0;
-	        pb.meanPLC_leaf_solver = 0.0;
-	        pb.meanGs_solver = 0.0;
-
-	        // Create residual function and solver.
-	        UnivariateFunction function = new PlantWaterFluxResidualFunction(pb);
-
-        // Solver parameters
-        int maxEval = 100;
-        double relativeAccuracy = 1.0e-8;
-        double absoluteAccuracy = 1.0e-6;
-        UnivariateSolver solver = new BisectionSolver(relativeAccuracy);
-
-	        // Resolve root and guard invalid setup.
-	        RootBase rb = resolveRootBaseForWaterFlux(pb);
-	        if (pb.waterFluxPotential <= 0.0 || Double.isNaN(pb.waterFluxPotential) || Double.isInfinite(pb.waterFluxPotential)) {
-	        	pb.waterFlux_optimized = 0.0;
-	        	pb.f_waterFlux = 0.0;
-	        	pb.WUE = 0.0;
-	        	PlantWaterCandidate zeroCandidate = evalPlantWaterFluxCandidate(pb, 0.0);
-	        	commitPlantWaterCandidate(pb, zeroCandidate);
-	        	applyWaterSolverDiagnostics(pb, zeroCandidate);
-	        	return pb.waterFlux_optimized;
-	        }
-	        if (rb == null || rb.f_flux == null) {
-	        	pb.waterFlux_optimized = 0.0;
-	        	pb.f_waterFlux = 0.0;
-	        	pb.WUE = 0.0;
-	        	PlantWaterCandidate zeroCandidate = evalPlantWaterFluxCandidate(pb, 0.0);
-	        	commitPlantWaterCandidate(pb, zeroCandidate);
-	        	applyWaterSolverDiagnostics(pb, zeroCandidate);
-	        	return pb.waterFlux_optimized;
-	        }
-
-	        // Check active leaf availability.
-	        PlantWaterCandidate leafCheck = evalPlantWaterFluxCandidate(pb, Math.min(pb.waterFluxPotential, Math.max(1e-6, pb.waterFlux_optimized_pre)));
-	        if (leafCheck.leafCount <= 0) {
-	        	pb.waterFlux_optimized = 0.0;
-	        	pb.f_waterFlux = 0.0;
-	        	pb.WUE = 0.0;
-	        	PlantWaterCandidate zeroCandidate = evalPlantWaterFluxCandidate(pb, 0.0);
-	        	commitPlantWaterCandidate(pb, zeroCandidate);
-	        	applyWaterSolverDiagnostics(pb, zeroCandidate);
-	        	pb.waterFluxSolverAccepted = 0;
-	        	return pb.waterFlux_optimized;
-	        }
-
-	        // Check candidate-evaluation repeatability.
-	        double testJ = Math.max(0.0, Math.min(pb.waterFluxPotential, Math.max(1e-6, 0.5 * pb.waterFluxPotential)));
-	        double r1 = evalPlantWaterFluxCandidate(pb, testJ).residual;
-	        double r2 = evalPlantWaterFluxCandidate(pb, testJ).residual;
-	        pb.waterFluxSolverRepeatedResidualDelta = Math.abs(r2 - r1);
-
-	        // Handle waterlogging.
-	        if (rb.isWaterLogging()) {
-	            pb.waterLogging = true;
-	            pb.f_waterFlux = rb.calcmeanAlpha();
-	            pb.waterFlux_optimized = pb.f_waterFlux * pb.waterFluxPotential;
-	            pb.waterFluxSolverAccepted = 1;
-	        } else {
-	            // Select bounds and solve water-flux residual.
-            double lowerBound, upperBound;
-            
-				if (rb.meanSoilWaterPotential >= -0.05) {
-					lowerBound = 0.2 * pb.waterFluxPotential;
-					upperBound = 1.3 * pb.waterFluxPotential;
-				} else if (rb.meanSoilWaterPotential >= -0.15) {
-					lowerBound = 0.01 * pb.waterFluxPotential;
-					upperBound = 1.2 * pb.waterFluxPotential;
-				} else {
-					lowerBound = 1e-4 * pb.waterFluxPotential;
-					upperBound = 1.2 * pb.waterFluxPotential;
-				}
-				
-				// Trial upper bounds may exceed potential flux for bracketing robustness.
-				// The accepted value is clamped before commit. If this policy changes,
-				// update solver documentation and diagnostics together.
-	            pb.waterFluxSolverLowerBound = lowerBound;
-	            pb.waterFluxSolverUpperBound = upperBound;
-	
-	            try {
-	                pb.waterFlux_optimized = solver.solve(maxEval, function, lowerBound, upperBound);
-	                pb.waterFluxSolverAccepted = 1;
-	            } catch (NoBracketingException e) {
-	                // Retry or fallback after bracketing failure.
-	                try {
-	                	pb.waterFluxSolverLowerBound = 1e-6;
-	                	pb.waterFluxSolverUpperBound = 1.4 * pb.waterFluxPotential;
-	                    pb.waterFlux_optimized = solver.solve(maxEval, function, pb.waterFluxSolverLowerBound, pb.waterFluxSolverUpperBound);
-	                    pb.waterFluxSolverAccepted = 1;
-	                } catch (NoBracketingException ex) {
-	                    println("Error -- plantBase: NoBracketingException still persists, using best residual fallback.");
-	                    PlantWaterCandidate fallbackCandidate = fallbackWaterFluxCandidate(pb, 0.0, pb.waterFluxPotential);
-	                    pb.waterFlux_optimized = fallbackCandidate.requestedPlantWaterFlux;
-	                }
-	            }
-	        }
-	
-	        // Clamp and commit accepted candidate.
-	        pb.waterFlux_optimized = Math.max(0.0, Math.min(pb.waterFluxPotential, pb.waterFlux_optimized));
-	        pb.f_waterFlux = pb.waterFluxPotential > 0.0 ? pb.waterFlux_optimized / pb.waterFluxPotential : 0.0;
-	
-	        PlantWaterCandidate accepted = evalPlantWaterFluxCandidate(pb, pb.waterFlux_optimized);
-	        commitPlantWaterCandidate(pb, accepted);
-	        applyWaterSolverDiagnostics(pb, accepted);
-	
-	    // Handle solver exceptions.
-	    } catch (TooManyEvaluationsException e) {
-        println("plantBase: TooManyEvaluationsException! \n" + e);
-        continueRunning = true;
-    } catch (NumberIsTooLargeException e) {
-        println("plantBase: NumberIsTooLargeException! \n" + e);
-        if (shouldContinue) {
-            continueRunning = true;
-        } else {
-            throw new RuntimeException("plantBase: Exception encountered and shouldContinue is false", e);
-        }
-    } catch (Exception e) {
-        println("Error in calcActualWaterFlux: " + e.getMessage());
-        throw new RuntimeException("Exception encountered in calcActualWaterFlux", e);
+    resetWaterSolverDiagnostics(pb);
+    pb.waterFluxCommittedThisStep=false;
+    RootBase rb=resolveRootBaseForWaterFlux(pb);
+    if (rb==null || rb.f_flux==null || !finiteWaterValue(pb.waterFluxPotential)
+        || pb.waterFluxPotential<0) rejectWaterFlux(pb,"INVALID_HYDRAULIC_SETUP");
+    boolean wet=rb.isWaterLogging();pb.waterLogging=wet;
+    double lower=Math.max(0.0,-pb.fruitWaterLoad);
+    if (lower>pb.waterFluxPotential) rejectWaterFlux(pb,"INFEASIBLE_SIGNED_LOAD");
+    if (wet) return commitWaterloggedWaterFlux(pb,rb,lower);
+    double testL=lower+0.5*(pb.waterFluxPotential-lower);
+    PlantWaterCandidate leafCheck=evalPlantWaterFluxCandidate(pb,testL);
+    if (!leafCheck.valid && "ROOT_SUPPLY_LIMIT".equals(leafCheck.invalidReason)) {
+        // The midpoint lies beyond root supply; that alone does not make the hour infeasible.
+        testL=lower;leafCheck=evalPlantWaterFluxCandidate(pb,testL);
     }
+    if (!leafCheck.valid) rejectWaterFlux(pb,leafCheck.invalidReason);
+    double r1=evalPlantWaterFluxCandidate(pb,testL).residual;
+    double r2=evalPlantWaterFluxCandidate(pb,testL).residual;
+    pb.waterFluxSolverRepeatedResidualDelta=Math.abs(r2-r1);
+    if (r1!=r2) rejectWaterFlux(pb,"NONDETERMINISTIC_CANDIDATE");
+    pb.waterFluxSolverLowerBound=Math.max(0.0,-pb.fruitWaterLoad);
+    pb.waterFluxSolverUpperBound=pb.waterFluxPotential;
+    PlantWaterFluxResidualFunction residualFunction=new PlantWaterFluxResidualFunction(pb);
+    WaterFluxSolveResult solution=solveBoundedWaterFlux(residualFunction,
+        pb.waterFluxPotential,pb.fruitWaterLoad,leafCheck.leafCount,false,0.0);
+    pb.waterFluxSolverFallbackUsed=solution.recoveryEvaluations>0 ? 1 : 0;
+    if (finiteWaterValue(solution.bracketLower)) {
+        println("[water-flux-search] step="+step+" plant="+pb.plantNumber+" status="+solution.status
+            +" bracketLower_mgPerS="+solution.bracketLower+" bracketUpper_mgPerS="+solution.bracketUpper
+            +" bracketLowerResidual_mgPerS="+solution.bracketLowerResidual
+            +" bracketUpperResidual_mgPerS="+solution.bracketUpperResidual
+            +" leafTerms="+leafCheck.leafCount+" frozenFruit_mgPerS="+pb.fruitWaterLoad
+            +" recoveryEvaluations="+solution.recoveryEvaluations+" evaluations="+solution.evaluations
+            +" trial_mgPerS="+solution.flux+" trialResidual_mgPerS="+solution.residual
+            +" closureBound_mgPerS="+waterFluxRoundoffBound(solution.flux,solution.flux-solution.residual,0,leafCheck.leafCount));
+    }
+    if (!"ACCEPTED".equals(solution.status)) {
+        if (outputWaterFluxSolverDebug) captureRejectedWaterCandidates(pb,solution);
+        if (finiteWaterValue(solution.flux)) applyWaterSolverDiagnostics(pb,evalPlantWaterFluxCandidate(pb,solution.flux));
+        rejectWaterFlux(pb,"INVALID_CANDIDATE".equals(solution.status) ? residualFunction.invalidReason : solution.status);
+    }
+    PlantWaterCandidate accepted=evalPlantWaterFluxCandidate(pb,solution.flux);
+    applyWaterSolverDiagnostics(pb,accepted);
+    commitPlantWaterCandidate(pb,accepted);
+    return finishCommittedWaterFlux(pb);
+}
 
+/** Waterlogged daytime hour: Feddes target, solved stomata (or the bounded endpoint),
+ * A/B repeatability, one commit, Feddes record. */
+private static float commitWaterloggedWaterFlux(PlantBase pb,RootBase rb,double lower) {
+    boolean bounded="bounded".equals(waterloggingContinuationPolicy);
+    double alpha=rb.calcmeanAlpha();
+    double target=alpha*pb.waterFluxPotential;
+    pb.waterFluxSolverLowerBound=target;pb.waterFluxSolverUpperBound=target;
+    pb.feddesTargetMgPerS=target;
+    if (!finiteWaterValue(target) || target<lower || target>pb.waterFluxPotential)
+        rejectWaterFlux(pb,"INFEASIBLE_PRESCRIBED_TARGET");
+    PlantWaterCandidate a=evalWaterloggedCandidate(pb,rb,alpha,bounded);
+    pb.waterFluxSolverEvalCount=a.stomatalEvaluations;
+    pb.waterLoggingStomatalFactor=a.stomatalFactor;
+    if (!a.valid) {
+        pb.waterFluxSolverLeafSum=a.summedLeafWaterFlux;pb.waterFluxSolverResidual=a.residual;
+        if (outputWaterFluxSolverDebug) println("[waterlogged-stomata] step="+step+" plant="+pb.plantNumber
+            +" alpha="+alpha+" target_mgPerS="+target+" phi="+a.stomatalFactor+" reason="+a.invalidReason);
+        rejectWaterFlux(pb,a.invalidReason);
+    }
+    PlantWaterCandidate b=evalWaterloggedCandidate(pb,rb,alpha,bounded);
+    pb.waterFluxSolverRepeatedResidualDelta=Math.abs(b.residual-a.residual);
+    if (!b.valid || b.summedLeafWaterFlux!=a.summedLeafWaterFlux || b.stomatalFactor!=a.stomatalFactor
+        || b.requestedPlantWaterFlux!=a.requestedPlantWaterFlux || !b.continuation.equals(a.continuation))
+        rejectWaterFlux(pb,"NONDETERMINISTIC_CANDIDATE");
+    applyWaterSolverDiagnostics(pb,a);
+    commitPlantWaterCandidate(pb,a);
+    recordFeddesOutcome(pb,target,pb.waterFlux_optimized,a.continuation);
+    if (outputWaterFluxSolverDebug) println("[waterlogged-stomata] step="+step+" plant="+pb.plantNumber
+        +" alpha="+alpha+" target_mgPerS="+target+" phi="+a.stomatalFactor+" leafSum_mgPerS="+a.summedLeafWaterFlux
+        +" evaluations="+a.stomatalEvaluations+" reason=ACCEPTED continuation="+a.continuation);
+    return finishCommittedWaterFlux(pb);
+}
+
+/** Record the committed waterlogged hour against its Feddes target (mg s-1). A non-EXACT
+ * continuation adds its departure, over one hourly step, to the run totals and is always logged. */
+private static void recordFeddesOutcome(PlantBase pb,double target,double actual,String reason) {
+    pb.feddesTargetMgPerS=target;
+    pb.feddesDeviationMgPerS="EXACT".equals(reason) ? 0.0 : actual-target;
+    pb.feddesContinuationReason=reason;
+    if ("EXACT".equals(reason)) return;
+    pb.feddesDeviationSignedMg+=pb.feddesDeviationMgPerS*3600.0;
+    pb.feddesDeviationAbsMg+=Math.abs(pb.feddesDeviationMgPerS)*3600.0;
+    pb.feddesDeviationHours++;
+    println("[feddes-deviation] step="+step+" plant="+pb.plantNumber+" reason="+reason
+        +" target_mgPerS="+target+" actual_mgPerS="+actual+" deviation_mgPerS="+pb.feddesDeviationMgPerS
+        +" phi="+pb.waterLoggingStomatalFactor+" cumulativeSigned_mg="+pb.feddesDeviationSignedMg
+        +" cumulativeAbs_mg="+pb.feddesDeviationAbsMg+" hours="+pb.feddesDeviationHours);
+}
+
+/** Post-commit identity shared by both daytime branches. */
+private static float finishCommittedWaterFlux(PlantBase pb) {
+    // All committed leaves (including non-source leaves) belong to this boundary.
+    double E=sum((* ce:PhotosynthateOrgan, (ce.plantNumber==pb.plantNumber) *)[waterFlux]);
+    long n=count((* cn:PhotosynthateOrgan, (cn.plantNumber==pb.plantNumber) *));
+    pb.waterFluxSolverResidual=pb.rootWaterFluxCommitted-E-pb.fruitWaterLoad;
+    pb.waterFluxSolverLeafSum=E;
+    if (!closesWaterFlux(pb.waterFlux_optimized,E,pb.fruitWaterLoad,n))
+        rejectWaterFlux(pb,"COMMITTED_STATE_MISMATCH");
+    pb.waterFluxCommittedThisStep=true;
+    pb.waterFluxSolverAccepted=pb.waterFluxPotential>0.0 ? 1 : 0;
     return pb.waterFlux_optimized;
 }
 
 /**
- * Re-evaluates and re-commits the current `pb.waterFlux_optimized` state.
+ * Measure the lagged fruit-water coupling after this step's fruit growth has been accepted.
  *
- * This helper evaluates the current optimized flux as a fresh candidate,
- * commits that candidate, and refreshes solver diagnostics. It should not
- * normally be called again after `calcActualWaterFlux()` in the same time step
- * unless an intentional re-commit of hydraulic state is required.
+ * Three quantities stay separate (all mg H2O plant-1 over the hour, hour = 3600 s):
+ * - hydraulic residual: committed total root flux minus the committed leaf fluxes minus the
+ *   frozen fruit load (zero when the leaf solve closed; a post-hydraulic leaf-flux change
+ *   shows up here rather than being hidden);
+ * - realised fruit transfer: this hour's accepted xylem + phloem uptake of the fruit
+ *   (an ODE endpoint rate times one hour, see the limits in the model documentation);
+ * - coupling mismatch: frozen lagged load minus the realised transfer. Fruit without a
+ *   previous record contribute to the realised side only, so new fruit are counted honestly.
+ * The signed sum, sum of absolute values and maximum absolute value are all retained,
+ * because a small signed total can hide large alternating hourly errors.
  */
-private static void updateWaterFluxVariables(PlantBase pb) {
-    PlantWaterCandidate accepted = evalPlantWaterFluxCandidate(pb, pb.waterFlux_optimized);
-    commitPlantWaterCandidate(pb, accepted);
-    applyWaterSolverDiagnostics(pb, accepted);
+public static void measureFruitWaterCoupling(PlantBase pb) {
+    if (pb.waterFluxCommittedThisStep) {
+        validateCommittedRootUptake(pb);
+        double expectedRoot=rootWaterFluxFor(pb.waterFlux_optimized,pb.fruitWaterLoad);
+        if (!finiteWaterValue(pb.rootWaterFluxCommitted)
+            || Math.abs(pb.rootWaterFluxCommitted-expectedRoot)>
+                waterFluxRoundoffBound(pb.waterFlux_optimized,pb.waterFluxSolverLeafSum,pb.fruitWaterLoad,1))
+            rejectWaterFlux(pb,"COMMITTED_ROOT_STATE_MISMATCH");
+    }
+    double finalLeaves=sum((* fl:PhotosynthateOrgan, (fl.plantNumber==pb.plantNumber) *)[waterFlux]);
+    if (pb.waterFluxCommittedThisStep && !closesWaterFlux(pb.waterFlux_optimized,finalLeaves,pb.fruitWaterLoad,
+        count((* hc:PhotosynthateOrgan, (hc.plantNumber==pb.plantNumber) *))))
+        rejectWaterFlux(pb,"POST_HYDRAULIC_LEAF_CHANGE");
+	boolean coupled = "laggedPrevious".equals(fruitWaterCouplingMode);
+	if (!coupled) {
+		// Coupling off: only the baseline hydraulic residual, and only when explicitly requested.
+		if (outputWaterFluxSolverDebug) {
+			double leafOnly = sum((* v:PhotosynthateOrgan, (v.plantNumber == pb.plantNumber) *)[waterFlux]);
+			println("[fruit-water-coupling] step=" + step + " plant=" + pb.plantNumber + " mode=none"
+				+ " leafCommitted_mgPerS=" + leafOnly + " rootCommitted_mgPerS=" + pb.rootWaterFluxCommitted
+				+ " canopyFlow_mgPerS=" + pb.waterFlux_optimized
+				+ " hydraulicResidual_mg=" + ((pb.rootWaterFluxCommitted - leafOnly) * 3600.0));
+		}
+		return;
+	}
+	double realisedMgPerS = 0.0;
+	int realisedFruit = 0, stale = 0;
+	for (FruitService fruitWater : (* fw:FruitService, (fw.plantNumber == pb.plantNumber && fw.age >= 0 && !fw.fruitServicePending) *)) {
+		if (fruitWater.acceptedWaterExchangeStep != step) { stale++; continue; }
+		realisedMgPerS += fruitWater.acceptedWaterExchangeGPerH * 1000.0 / 3600.0;
+		realisedFruit++;
+	}
+	double leafCommitted = sum((* v:PhotosynthateOrgan, (v.plantNumber == pb.plantNumber) *)[waterFlux]);
+	double hydraulicResidualMg = (pb.rootWaterFluxCommitted - leafCommitted - pb.fruitWaterLoad) * 3600.0;
+	double mismatchMg = (pb.fruitWaterLoad - realisedMgPerS) * 3600.0;
+	pb.fruitWaterMismatchLastMg = mismatchMg;
+	pb.fruitWaterMismatchSignedMg += mismatchMg;
+	pb.fruitWaterMismatchAbsMg += Math.abs(mismatchMg);
+	pb.fruitWaterMismatchMaxAbsMg = Math.max(pb.fruitWaterMismatchMaxAbsMg, Math.abs(mismatchMg));
+	pb.fruitWaterMismatchHours++;
+	if (outputWaterFluxSolverDebug) {
+		println("[fruit-water-coupling] step=" + step + " plant=" + pb.plantNumber
+			+ " fruitWithRecord=" + pb.fruitWaterLoadFruitCount + " bootstrapFruit=" + pb.fruitWaterBootstrapCount
+			+ " realisedFruit=" + realisedFruit + " staleFruit=" + stale
+			+ " appliedLoad_mgPerS=" + pb.fruitWaterLoad + " unassignedToShoot_mgPerS=" + pb.fruitWaterUnassignedLoad
+			+ " canopyFlow_mgPerS=" + pb.waterFlux_optimized
+			+ " leafCommitted_mgPerS=" + leafCommitted + " rootCommitted_mgPerS=" + pb.rootWaterFluxCommitted
+			+ " hydraulicResidual_mg=" + hydraulicResidualMg
+			+ " realisedTransfer_mg=" + (realisedMgPerS * 3600.0)
+			+ " mismatch_mg=" + mismatchMg + " mismatchSigned_mg=" + pb.fruitWaterMismatchSignedMg
+			+ " mismatchAbs_mg=" + pb.fruitWaterMismatchAbsMg + " mismatchMaxAbs_mg=" + pb.fruitWaterMismatchMaxAbsMg);
+	}
+}
+
+/** Diagnostic-only primitive snapshot, including private histories and transient fields.
+ * Never restores a graph or commits a candidate. Nonprimitive/framework fields are
+ * explicitly omitted, so this is candidate provenance, NOT a whole-hour checkpoint.
+ */
+private static Object waterDiagnosticPrimitive(Object value) {
+    if(value==null) return null;
+    if(value.getClass().isArray()) {
+        ArrayList out=new ArrayList();
+        for(int i=0;i<java.lang.reflect.Array.getLength(value);i++)
+            out.add(waterDiagnosticPrimitive(java.lang.reflect.Array.get(value,i)));
+        return out;
+    }
+    java.util.LinkedHashMap out=new java.util.LinkedHashMap();
+    out.put("decimal",String.valueOf(value));out.put("type",value.getClass().getName());
+    if(value instanceof Double) {
+        double d=((Double)value).doubleValue();
+        out.put("hex",Double.toHexString(d));out.put("bits",Long.toHexString(Double.doubleToRawLongBits(d)));
+    } else if(value instanceof Float) {
+        float f=((Float)value).floatValue();
+        out.put("hex",Float.toHexString(f));out.put("bits",Integer.toHexString(Float.floatToRawIntBits(f)));
+    }
+    return out;
+}
+public static java.util.Map diagnosticWaterPrimitiveState(Object object) {
+    java.util.LinkedHashMap out=new java.util.LinkedHashMap();TreeMap fields=new TreeMap();ArrayList omitted=new ArrayList();
+    out.put("class",object.getClass().getName());out.put("fields",fields);out.put("omitted",omitted);
+    for(Class type=object.getClass();type!=null && !type.getName().startsWith("de.grogra.")
+            && !type.getName().startsWith("java.");type=type.getSuperclass()) {
+        java.lang.reflect.Field[] declared=type.getDeclaredFields();
+        for(int i=0;i<declared.length;i++) {
+            java.lang.reflect.Field field=declared[i];Class ft=field.getType();String key=type.getName()+"."+field.getName();
+            if(!ft.isPrimitive() && !(ft.isArray() && ft.getComponentType().isPrimitive())) {omitted.add(key);continue;}
+            try {
+                field.setAccessible(true);fields.put(key,waterDiagnosticPrimitive(field.get(object)));
+            } catch(IllegalAccessException e) {fields.put(key,"UNAVAILABLE: "+e.toString());}
+              catch(SecurityException e) {fields.put(key,"UNAVAILABLE: "+e.toString());}
+        }
+    }
+    return out;
+}
+private static java.util.Map waterDiagnosticNumberMap(java.util.Map source) {
+    TreeMap out=new TreeMap();
+    if(source!=null) for(Object key : source.keySet())
+        out.put(String.valueOf(key),waterDiagnosticPrimitive(source.get(key)));
+    return out;
+}
+private static ArrayList waterDiagnosticRootLayers(RootBase rb) {
+    ArrayList layers=new ArrayList();
+    for(int i=0;rb.frIDs!=null && i<rb.frIDs.length;i++) {
+        java.util.LinkedHashMap layer=new java.util.LinkedHashMap();FineRoot root=rb.getFineRootAt(i);Soil soil=rb.getSoilAt(i);
+        if(root!=null) layer.put("fineRoot",diagnosticWaterPrimitiveState(root));
+        if(soil!=null) layer.put("soil",diagnosticWaterPrimitiveState(soil));layers.add(layer);
+    }
+    return layers;
+}
+private static java.util.Map waterDiagnosticLeafCandidate(Leaf leaf,LeafWaterCandidate c) {
+    java.util.LinkedHashMap out=new java.util.LinkedHashMap();out.put("leafId",Long.valueOf(leaf.getId()));
+    out.put("candidate",diagnosticWaterPrimitiveState(c));
+    // Counterfactual observation only: never fed into E, hydraulics or a commit.
+    if(stomataWaterResFunction==WATER_POTENTIAL_ONLY && c.valid) {
+        double rawGs=1.6*c.g0_leaf+c.eq1_alpha*waterPotentialRes(c.waterPotential,PhotosynthateOrgan.eq1_a,PhotosynthateOrgan.eq1_b);
+        out.put("recomputedUnroundedGs",waterDiagnosticPrimitive(Double.valueOf(rawGs)));
+        out.put("unroundedGsCastsToStoredGs",Boolean.valueOf((float)rawGs==c.gs));
+    }
+    return out;
+}
+private static java.util.Map waterDiagnosticHeader(String scope) {
+    java.util.LinkedHashMap out=new java.util.LinkedHashMap();out.put("recordType","WaterCandidateDiagnosticV1");
+    out.put("scope",scope);out.put("wholeHourCheckpoint",Boolean.FALSE);out.put("automaticRestoreSupported",Boolean.FALSE);
+    out.put("step",Integer.valueOf(step));out.put("year",Integer.valueOf(year));
+    out.put("dayOfYear",Integer.valueOf(dayOfYear));out.put("hourOfDay",Integer.valueOf(hourOfDay));
+    out.put("rootCircadianHours",waterDiagnosticPrimitive(Double.valueOf(hoursSinceContinuousSunrise())));
+    out.put("globalRadiation",waterDiagnosticPrimitive(Double.valueOf(globalRadiation)));
+    out.put("Ta",waterDiagnosticPrimitive(Float.valueOf(Ta)));
+    out.put("rh",waterDiagnosticPrimitive(Float.valueOf(rh)));out.put("stomataMode",Integer.valueOf(stomataWaterResFunction));
+    out.put("g0",waterDiagnosticPrimitive(Float.valueOf(g0)));
+    out.put("stomatalUnitConversion",waterDiagnosticPrimitive(Float.valueOf(UNIT_CONVERSION_STOMATA)));
+    out.put("stomatalUnitConversionIsLegacy",Boolean.TRUE);
+    out.put("activeStomatalConversionConvention","Per-leaf candidate.stomatalConversion = stomatalMolarDensity(candidate.thermalReference); thermalReferenceStep binds the hour");
+    return out;
+}
+/** Controlled single-leaf native-kernel A/B/A; not a reconstruction of a saved season. */
+public static String diagnosticLeafWaterPair(Leaf leaf,double rootPsi,double aba,double parentPsi,double a,double b)
+        throws java.io.IOException {
+    java.util.Map out=waterDiagnosticHeader("controlled_single_leaf_native_fixture");
+    out.put("inputBefore",diagnosticWaterPrimitiveState(leaf));ArrayList samples=new ArrayList();
+    double[] trial=new double[] {a,b,a};
+    for(int i=0;i<trial.length;i++) {
+        LeafWaterCandidate c=leaf.evalActualTranspirationCandidate(trial[i]/leaf.waterFluxPotential,rootPsi,aba,parentPsi);
+        java.util.Map row=waterDiagnosticLeafCandidate(leaf,c);
+        row.put("trial",waterDiagnosticPrimitive(Double.valueOf(trial[i])));
+        row.put("residual",waterDiagnosticPrimitive(Double.valueOf(trial[i]-c.waterFlux)));
+        row.put("closesSingleLeafFixedPoint",Boolean.valueOf(c.valid && closesWaterFlux(trial[i],c.waterFlux,0,1)));samples.add(row);
+    }
+    out.put("samples",samples);out.put("inputAfter",diagnosticWaterPrimitiveState(leaf));
+    return new com.fasterxml.jackson.databind.ObjectMapper().writeValueAsString(out);
+}
+/** Explicit capture of LIVE plant candidate inputs and full candidate DTOs at A/B/A.
+ * No default hook, exception continuation, file writer, solver or commit is enabled.
+ */
+public static String diagnosticPlantWaterPair(PlantBase pb,double a,double b) throws java.io.IOException {
+    java.util.Map out=waterDiagnosticHeader("live_plant_candidates_no_commit");
+    out.put("plantInput",diagnosticWaterPrimitiveState(pb));RootBase rb=resolveRootBaseForWaterFlux(pb);
+    if(rb!=null) {
+        out.put("rootInput",diagnosticWaterPrimitiveState(rb));out.put("rootLayers",waterDiagnosticRootLayers(rb));
+    }
+    ArrayList inputs=new ArrayList();
+    for(Leaf leaf : (* dc:Leaf, (dc.plantNumber==pb.plantNumber) *)) inputs.add(diagnosticWaterPrimitiveState(leaf));
+    out.put("leafInputs",inputs);ArrayList stems=new ArrayList();
+    for(Internode stem : (* ds:Internode, (ds.plantNumber==pb.plantNumber) *)) stems.add(diagnosticWaterPrimitiveState(stem));
+    out.put("stemInputs",stems);out.put("frozenFruitByOwner",waterDiagnosticNumberMap(pb.fruitWaterLoadByOwner));
+    ArrayList samples=new ArrayList();double[] trial=new double[] {a,b,a};
+    for(int i=0;i<trial.length;i++) {
+        PlantWaterCandidate c=evalPlantWaterFluxCandidate(pb,trial[i]);
+        java.util.LinkedHashMap row=new java.util.LinkedHashMap();row.put("candidate",diagnosticWaterPrimitiveState(c));
+        row.put("closesExistingAggregateFluxGate",Boolean.valueOf(c.valid && closesWaterFlux(trial[i],c.summedLeafWaterFlux,pb.fruitWaterLoad,c.leafCount)));
+        if(rb!=null && c.rootFractions!=null) {
+            RootWaterCandidate rootAgain=rb.evalXylemWaterPotentialCandidate(trial[i]+pb.fruitWaterLoad,c.rootFractions);
+            row.put("unroundedRootCandidateReevaluation",diagnosticWaterPrimitiveState(rootAgain));
+            row.put("rootReevaluationMatchesTrial",Boolean.valueOf(rootAgain.xylemWaterPotential==c.xylemWaterPotential && rootAgain.ABA==c.ABA));
+        }
+        if(c.shoot!=null) {
+            row.put("shootPsi",waterDiagnosticNumberMap(c.shoot.psi));row.put("shootKa",waterDiagnosticNumberMap(c.shoot.ka));
+            row.put("shootBoundary",waterDiagnosticNumberMap(c.shoot.boundary));row.put("shootFlow",waterDiagnosticNumberMap(c.shoot.flux));
+        }
+        ArrayList leaves=new ArrayList();
+        for(int j=0;j<c.leafStates.size();j++) leaves.add(waterDiagnosticLeafCandidate((Leaf)c.leafNodes.get(j),(LeafWaterCandidate)c.leafStates.get(j)));
+        row.put("leaves",leaves);samples.add(row);
+    }
+    out.put("samples",samples);out.put("plantAfter",diagnosticWaterPrimitiveState(pb));
+    if(rb!=null) {out.put("rootAfter",diagnosticWaterPrimitiveState(rb));out.put("rootLayersAfter",waterDiagnosticRootLayers(rb));}
+    out.put("frozenFruitByOwnerAfter",waterDiagnosticNumberMap(pb.fruitWaterLoadByOwner));
+    ArrayList leavesAfter=new ArrayList();
+    for(Leaf leaf : (* da:Leaf, (da.plantNumber==pb.plantNumber) *)) leavesAfter.add(diagnosticWaterPrimitiveState(leaf));
+    out.put("leafInputsAfter",leavesAfter);
+    return new com.fasterxml.jackson.databind.ObjectMapper().writeValueAsString(out);
+}
+
+/** Failure-only diagnostic capture, before fatal guard; never restores or accepts an hour.
+ * Existing explicit solver-debug option controls capture. Capture IO failure does not
+ * bypass the original hydraulic rejection. Private evidence remains in model outputs. */
+public static boolean captureRejectedWaterCandidates(PlantBase pb,WaterFluxSolveResult solution) {
+    try {
+        String text=diagnosticPlantWaterPair(pb,solution.bracketLower,solution.bracketUpper);
+        if(finiteWaterValue(solution.flux)) text += "\n"+diagnosticPlantWaterPair(pb,solution.flux,solution.flux-solution.residual);
+        java.io.File file=new java.io.File(PATH_OUTPUT,"water-rejected-candidates-step-"+step+"-plant-"+pb.plantNumber+".jsonl");
+        java.nio.file.Files.write(file.toPath(),text.getBytes("UTF-8"),java.nio.file.StandardOpenOption.CREATE_NEW,java.nio.file.StandardOpenOption.WRITE);
+        println("[water-candidate-capture] written="+file.getName());return true;
+    } catch(java.io.IOException captureFailure) {
+        println("[water-candidate-capture] IO_FAILURE="+captureFailure.toString());return false;
+    } catch(java.lang.RuntimeException captureFailure) {
+        println("[water-candidate-capture] RUNTIME_FAILURE="+captureFailure.toString());return false;
+    }
 }

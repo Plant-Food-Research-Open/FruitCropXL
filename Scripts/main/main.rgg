@@ -82,6 +82,7 @@ import static simRunBase.*;
 import static updatesBase.*;
 import static initiationBase.*;
 import static developBase.*;
+import static developApple.*;
 import static flowerBase.*;
 import static fruitBase.*;
 import static budBase.*;
@@ -89,6 +90,7 @@ import static rootSystem.*;
 import static soil.*;
 import static twinningPlanner.*;
 import budPlanner.*;
+import budPlannerT0.*;
 import leafPlanner.*;
 import fruitPlanner.*;
 import tests.TestRunner;
@@ -139,6 +141,73 @@ global BasicMinervaHelper minerva = new BasicMinervaHelper("dhs-simulation-artif
 global String scenario_name;
 
 
+/** True once an ambiguous clone plantNumber has been reported (prints once per JVM). */
+static boolean cloneIdentityAmbiguityReported = false;
+
+/**
+ * Give organs emitted after initialization the field identity of their plant instance.
+ *
+ * <p>Kept in main.rgg: the legacy XL compiler cannot call initiationBase module
+ * statics from main. Organ creation copies {@code plantNumber} from the parent but not
+ * {@code fieldInstanceId}/{@code isReportable}, so organs grown on a
+ * {@code cloneFieldBase()} copy keep the reportable defaults (0/true).
+ * {@code initiationBase.finalizeClonedField()} already gives every clone plant a unique
+ * {@code plantNumber}; this pass maps such default-tagged organs back to their
+ * clone {@link PlantBase}. No-op when no non-reportable PlantBase exists, so
+ * single-field scenarios are unchanged. Ambiguous plant numbers are left untouched.</p>
+ */
+public static void syncCloneFieldOrganIdentity() {
+	java.util.HashMap cloneOwners = new java.util.HashMap();
+	for (PlantBase clonePb : (* cp:PlantBase, (cp.isReportable == false) *)) {
+		cloneOwners.put(Integer.valueOf(clonePb.plantNumber), clonePb);
+	}
+	if (cloneOwners.isEmpty()) return;
+
+	for (PlantBase reportPb : (* rp:PlantBase, (rp.isReportable) *)) {
+		Integer key = Integer.valueOf(reportPb.plantNumber);
+		if (cloneOwners.remove(key) != null && !cloneIdentityAmbiguityReported) {
+			cloneIdentityAmbiguityReported = true;
+			println("[clone-identity] plantNumber " + key + " is shared by reportable and clone plants; organs left unchanged.");
+		}
+	}
+	if (cloneOwners.isEmpty()) return;
+
+	for (Organ org : (* og:Organ, (og.isReportable && og.fieldInstanceId == 0) *)) {
+		PlantBase owner = (PlantBase) cloneOwners.get(Integer.valueOf(org.plantNumber));
+		if (owner == null) continue;
+		org.isReportable = false;
+		org.fieldInstanceId = owner.fieldInstanceId;
+	}
+}
+
+/**
+ * Reset all seeded model random streams for one independent run.
+ *
+ * <p>Static streams otherwise continue from an earlier init() in the same JVM (headless
+ * runs call reset() twice), GroIMP library draws ({@code random}/{@code irandom}) were
+ * seeded only in the DHS run phase, and the bud/flower distributions and LeafPlanner
+ * shuffles were clock-seeded. The default seed 12345 makes runs deterministic; it does
+ * not reproduce pre-change stochastic realisations. The DHS library seed stays 12345679.
+ * Not covered: phenology.rgg budburst noise, shootBase.calcPhytomerTypes() and
+ * structuralVariation multivariate draws (still unseeded).</p>
+ *
+ * @param seed run seed (-) from {@code simulation_time.RNG_SEED}
+ */
+public static void resetModelRandomStreams(long seed) {
+	rng.setSeed(seed);
+	budDistributionRng.setSeed(seed);
+	flowerDistributionRng.setSeed(seed + 1L);
+	grapevineDevelopmentRng.setSeed(seed + 2L);
+	phenologyRng.setSeed(seed + 3L);
+	utilityRng.setSeed(seed + 4L);
+	utilityDistributionRng.setSeed(seed + 5L);
+	structuralVariationRng.setSeed(seed + 6L);
+	de.grogra.rgg.Library.setSeed(seed + LIBRARY_SEED_OFFSET);
+	BudPlannerT0.resetRandom(seed);
+	LeafPlanner.resetRandom(seed);
+	if (printFlag) { println("[rng] model random streams reset with RNG_SEED=" + seed); }
+}
+
 /**
  * Initializes the necessary configurations, parameters, and data for the model.
  * 
@@ -160,6 +229,7 @@ global String scenario_name;
 protected void init()
 {
 	resetGraph();
+	Organ.clearPendingVegetativeRegistryCompaction();
 	derive();
 	//mainInstance.reCompile();
 	ModelArgs.init();	
@@ -174,7 +244,19 @@ protected void init()
 	CONFIG.reset();
 
 	/** global settings, MODEL INPUT AND PARAMETER LOAD */
-	SimulationLoader.initSimulationInstance();
+	// A rejected reset must not append a failure to the previous run's output.
+	runProgressOutputFilePath=null;
+	runProgressStartMillis=0L; runProgressHeartbeatMillis=0L;
+	passivePhytomerBirth=false;
+	passiveBudStockConfigurationError="Opening inventory was not loaded for this simulation";
+	boolean configurationError=SimulationLoader.initSimulationInstance();
+	// Reseed every model random stream from the loaded RNG_SEED before any initiation draw.
+	resetModelRandomStreams(RNG_SEED);
+	PassivePhytomerCarbon.reset();
+	CarbonHourIntegrity.reset();
+	// Configuration errors must stop before output clearing or architecture creation.
+	if (configurationError) throw new IllegalArgumentException("Model options failed to load; simulation initialization stopped");
+	PassivePhytomerCarbon.requireFundingPolicy();
 	scenario_name = splitAndCombine(FILE_NAME_MODEL_OPTIONS);
 
 	//update the output settings
@@ -220,7 +302,8 @@ protected void init()
 	DiagnosticTableCoordinator.initialize(
 		PATH_OUTPUT,
 		outputTable_name,
-		outputWaterFluxSolverDebug,
+		// Bounded waterlogging continuation must leave its Feddes departures in an output table.
+		outputWaterFluxSolverDebug || "bounded".equals(waterloggingContinuationPolicy),
 		outputLeafGrowthDiagnostics,
 		outputCarbonTransportDiagnostics,
 		outputAppleDevelopmentDiagnostics);
@@ -275,6 +358,9 @@ protected void init()
 	
 	println("climate_file              : " + climate_file);
 	println("organSize_file            : " + organSize_file);
+	println("rosetteProfileFile        : " + rosetteProfileFile + " [" + rosetteProfileSource + "]");
+	println("bourseProfileFile         : " + bourseProfileFile + " [" + bourseProfileSource + "]");
+	println("vegShootProfileFile       : " + vegShootProfileFile + " [" + vegShootProfileSource + "]");
 	println("shootArchitecture_file    : " + shootArchitecture_file);
 	println("shadingFactor_file        : " + shadingFactor_file);
 	println("berryModelInput_file      : " + berryModelInput_file);
@@ -332,6 +418,7 @@ protected void init()
 	//leafShape.testArea();
 	
 	derive();
+	Organ.compactPendingVegetativeRegistriesAfterGraphFlush();
 	updateEnvironment();
 	updateSolarPosition(year, month, dayOfMonth, hourOfDay,
 						latitude, longitude, elevation, airPressure, Ta); 
@@ -374,7 +461,8 @@ public void run()
 	   under headless mode, derive in init produce errors after resetgraph.
 	*/
 try {
-	// Ensure step progresses even if an exception occurs later
+    CarbonHourIntegrity.requireUsable();
+	// Failed CTRAM hours retain their step identity and cannot be resumed.
 	
     // =====================================================
     // 0. Soft restart requested by TwinningPlanner (T1 LA check)
@@ -403,14 +491,18 @@ try {
 		
 	if(step == 0) 
 	 {
+		startRunPhase("architecture_initialization");
 		//try to find the issues earlier before large initialization of the tree
 		InitArch.checkSoilParams();
 		initiationService.initArchitecture();
 				
 		derive();
+		Organ.compactPendingVegetativeRegistriesAfterGraphFlush();
 		runDeferredPostReadNegativeZFixesStage1();
 		derive();
+		Organ.compactPendingVegetativeRegistriesAfterGraphFlush();
 		InitArch.finalizeIDReference();
+		normalizeApexOwnershipAfterGraphFlush();
 		syncRootBiomassAfterArchitectureRead("step0_after_finalizeIDReference");
 		[ 
 			rb0:RootBase ::> {
@@ -438,11 +530,13 @@ try {
       + " LeafBODY=" + dbgLeafBodyCreated
       + " LeafEND_seen=" + dbgLeafEndNodesSeen);
 		touchRunProgress("architecture_complete");
+		endRunPhase("architecture_initialization");
 				
 		return;
 	 }	
 
 	touchRunProgress("step_start", "started");
+	startRunPhase("step_preparation");
 	
 	
 	 /**
@@ -539,16 +633,32 @@ try {
 /**
  * Update organ states (mass, carbon, water, etc.) using defined physiological rules.
  */
-   	updatesService.updates();
+	// Retag organs flushed since the last develop() (pending rewrites, planners) before physiology.
+	syncCloneFieldOrganIdentity();
+	PassivePhytomerCarbon.initializeOpening();
+	endRunPhase("step_preparation");
+    for(PlantBase ctBalanceStart : (* ctBalanceStartPlant:PlantBase *)) CarbonHourIntegrity.beginBalance(ctBalanceStart);
+	updatesService.updates();
+    for(PlantBase ctBalanceGrowth : (* ctBalanceGrowthPlant:PlantBase *)) CarbonHourIntegrity.recordGrowth(ctBalanceGrowth);
+	startRunPhase("post_update_sync");
 	syncRootBiomassAfterArchitectureRead("step1_after_updates");
+	endRunPhase("post_update_sync");
 	touchRunProgress("carbon_complete");
         
 /**
  * Trigger development (organogenesis, elongation, etc.) unless using static architecture.
  */
 	if(!useStaticArc && !(step <= 2 && addBuds == true)) {
+		startRunPhase("development");
 		developService.develop();
+        PassivePhytomerCarbon.reconcileRemoved();
+		// Organs already visible after develop() take their clone field identity before output;
+		// rewrites still pending until the next derive() are retagged at the next step start.
+		syncCloneFieldOrganIdentity();
+		endRunPhase("development");
  	}
+	else skipRunPhase("development");
+	startRunPhase("output_generation");
 	
 /**
  * Periodic recomputation of derived traits (e.g., canopy geometry, biomass).
@@ -557,6 +667,7 @@ try {
 	if(step % 10 == 0 ) 
 	{	
 		derive();
+		Organ.compactPendingVegetativeRegistriesAfterGraphFlush();
 		System.gc();
 	}
 /**
@@ -569,6 +680,8 @@ try {
  * Output table update (e.g., for writing simulation variables to memory structure).
  */
  
+    for(PlantBase ctBalanceEnd : (* ctBalanceEndPlant:PlantBase *)) CarbonHourIntegrity.finishBalance(ctBalanceEnd);
+	for (PlantBase apexDiagnosticPlant : (* apexDiagnosticPlantNode:PlantBase *)) PassivePhytomerCarbon.report(apexDiagnosticPlant);
 	if(useOutputTable == true) {
 		updateTables();
 		//outputTables(outputTable_name);
@@ -742,6 +855,7 @@ if (printFlag && step >= 1) {
     }
 }
 
+	endRunPhase("output_generation");
 	touchRunProgress("step_complete");
   calcSimTime();
   step++;
@@ -749,8 +863,16 @@ if (printFlag && step >= 1) {
 } catch (Exception e) {
         System.out.println("⚠️ Exception in run(): " + e.getMessage());
         e.printStackTrace();
+		failRunPhase();
 		touchRunProgress("run_exception", "failed");
-        // Step will still increment to avoid infinite loops
+        // A failed funded construction/transfer cannot be treated as an accepted
+        // hour. Preserve the diagnostic state and stop before another transaction.
+        if (CarbonHourIntegrity.required() || CarbonHourIntegrity.hasFailed() || passivePhytomerBirth) {
+            if(!CarbonHourIntegrity.hasFailed()) CarbonHourIntegrity.fail(null,"run_exception");
+            continueRunning=false;
+            return;
+        }
+        // Preserve legacy bypass-mode exception handling.
         step++;
     }
 }
@@ -778,7 +900,7 @@ public void runEnd() {
     if (expected <= 0) expected = 1;
     final int ABS_CAP   = (expected < (Integer.MAX_VALUE / 10)) ? (expected * 10) : 100000;
     final int STALL_CAP = 20000;                  // no-step-advance for this many run() calls → hard exit
-    final long STALL_MS = 10L * 60L * 1000L;     // 10 min since last heartbeat → hard exit (watchdog)
+    final long STALL_MS = configuredWatchdogStallMillis();
     final long[] lastBeat = new long[] { System.currentTimeMillis() };
     final boolean[] done  = new boolean[] { false };
 
@@ -818,7 +940,7 @@ public void runEnd() {
         return; // unreachable
     }
 
-    saveGsz();
+    if(!CarbonHourIntegrity.hasFailed()) saveGsz();
 }
 
 
@@ -837,7 +959,7 @@ public void runEnd(int maxSteps) {
 
     final int ABS_CAP   = (maxSteps < (Integer.MAX_VALUE / 10)) ? (maxSteps * 10) : 100000;
     final int STALL_CAP = 200000;                  // no-step-advance for this many run() calls → hard exit
-    final long STALL_MS = 10L * 60L * 1000L;      // 10 min watchdog
+    final long STALL_MS = configuredWatchdogStallMillis();
     final long[] lastBeat = new long[] { System.currentTimeMillis() };
     final boolean[] done  = new boolean[] { false };
 
@@ -871,7 +993,7 @@ public void runEnd(int maxSteps) {
         return;
     }
 
-   saveGsz();
+   if(!CarbonHourIntegrity.hasFailed()) saveGsz();
 }
 
 void saveGsz() {
@@ -1090,6 +1212,13 @@ public class ModelArgs implements Serializable {
 	 * If set, the simulation will be initialized from the given dataset.
 	 */
 	public static String fromDataset;
+
+	/** Run the deterministic Step-0 FruitCropXL/analysis thermal-clock comparison. */
+	public static String thermalClockAudit;
+	/** Analysis-produced reference CSV consumed by the thermal-clock audit. */
+	public static String thermalClockReferencePath;
+	/** FruitCropXL comparison CSV written by the thermal-clock audit. */
+	public static String thermalClockOutputPath;
 	
 
 	/**
@@ -1144,6 +1273,9 @@ public class ModelArgs implements Serializable {
 		ModelArgs.validationMode = commandLineArgs.getRawProperty("runValidationTests");
 		ModelArgs.serverMode = commandLineArgs.getRawProperty("server");
 		ModelArgs.fromDataset = commandLineArgs.getRawProperty("fromDataset");
+		ModelArgs.thermalClockAudit = commandLineArgs.getRawProperty("thermalClockAudit");
+		ModelArgs.thermalClockReferencePath = commandLineArgs.getRawProperty("thermalClockReferencePath");
+		ModelArgs.thermalClockOutputPath = commandLineArgs.getRawProperty("thermalClockOutputPath");
 		
 		//dhs arguments
 		ModelArgs.phase = commandLineArgs.getRawProperty("phase");
@@ -1241,7 +1373,19 @@ protected void run(Object info) {
 			System.exit(1); // TODO: check if this exit code is a correct error code for the DHS Platform
 		}
 	} else { // Default case as existing scripts calling the model do not pass a phase or request
-		runStandalone();
+		// An XL callback can unwind past the hourly run() catch into GroIMP's job manager.
+		// At the standalone command boundary, retain the cause and exit before the stall watchdog.
+		boolean headlessScenario = Boolean.parseBoolean(ModelArgs.headless)
+			&& ModelArgs.testMode == null && ModelArgs.validationMode == null
+			&& ModelArgs.fromDataset == null && ModelArgs.serverMode == null;
+		try {
+			runStandalone();
+		} catch (RuntimeException failure) {
+			if (!headlessScenario || !CarbonHourIntegrity.hasFailed()) throw failure;
+			failure.printStackTrace(System.err);
+			System.exit(1);
+		}
+		if (headlessScenario && CarbonHourIntegrity.hasFailed()) System.exit(1);
 	}
 
 	println("Ending the model execution");
@@ -1423,9 +1567,15 @@ protected void runStandalone() {
 
 	if (ModelArgs.modelOptions != null) {
 		FILE_NAME_MODEL_OPTIONS = ModelArgs.modelOptions;
-		if("true".equalsIgnoreCase(ModelArgs.reset)) {
-		  reset();
-		}
+	}
+
+	if (ModelArgs.thermalClockAudit != null) {
+		runThermalClockAudit();
+		return;
+	}
+
+	if (ModelArgs.modelOptions != null && "true".equalsIgnoreCase(ModelArgs.reset)) {
+		reset();
 	}
 	
 	Integer endSteps = parseIntOrNull(ModelArgs.runEndSteps);
@@ -1471,6 +1621,107 @@ protected void runStandalone() {
 		  reset();
 		}
 		simRunService.simRun();
+	}
+}
+
+/**
+ * Load the selected scenario through the active JSON loader, evaluate the real
+ * five-argument FruitCropXL Wang--Engel function for every analysis reference
+ * row, and fail if either hourly or cumulative clocks diverge.
+ */
+protected void runThermalClockAudit() {
+	if (ModelArgs.thermalClockReferencePath == null || ModelArgs.thermalClockOutputPath == null) {
+		throw new IllegalArgumentException(
+			"thermalClockReferencePath and thermalClockOutputPath are required");
+	}
+	CONFIG.reset();
+	if (SimulationLoader.initSimulationInstance()) {
+		throw new IllegalStateException("Thermal-clock audit could not load " + FILE_NAME_MODEL_OPTIONS);
+	}
+	if (!"thermalDay".equals(thermalUnit)) {
+		throw new IllegalStateException("Expected thermalUnit=thermalDay, got " + thermalUnit);
+	}
+
+	BufferedReader reader = null;
+	PrintWriter writer = null;
+	double modelCumulative = 0.0;
+	double maxResponseDifference = 0.0;
+	double maxDeltaDifference = 0.0;
+	double maxCumulativeDifference = 0.0;
+	int rows = 0;
+	try {
+		File outputFile = new File(ModelArgs.thermalClockOutputPath);
+		File parent = outputFile.getParentFile();
+		if (parent != null && !parent.isDirectory() && !parent.mkdirs()) {
+			throw new IOException("Cannot create output directory " + parent);
+		}
+		reader = new BufferedReader(new FileReader(ModelArgs.thermalClockReferencePath));
+		writer = new PrintWriter(new FileWriter(outputFile, false));
+		writer.println("record_type,timestamp,temperature,FruitCropXL_response,analysis_response,absolute_difference,FruitCropXL_deltaThermalDay,analysis_deltaThermalDay,FruitCropXL_cumulativeThermalDay,analysis_cumulativeThermalDay,cumulative_absolute_difference");
+		String header = reader.readLine();
+		if (header == null) throw new IOException("Empty thermal-clock reference CSV");
+		String line;
+		while ((line = reader.readLine()) != null) {
+			if (line.trim().length() == 0) continue;
+			String[] fields = line.split(",", -1);
+			if (fields.length != 6) {
+				throw new IOException("Expected 6 reference columns, got " + fields.length + ": " + line);
+			}
+			String recordType = fields[0];
+			String recordTimestamp = fields[1];
+			float temperature = Float.parseFloat(fields[2]);
+			double analysisResponse = Double.parseDouble(fields[3]);
+			double analysisDelta = fields[4].length() == 0 ? Double.NaN : Double.parseDouble(fields[4]);
+			double analysisCumulative = fields[5].length() == 0 ? Double.NaN : Double.parseDouble(fields[5]);
+			double modelResponse = wangEngelTempFunction(
+				temperature, MIN_TEMP, OPT_TEMP, MAX_TEMP, REFTMP);
+			double responseDifference = Math.abs(modelResponse - analysisResponse);
+			maxResponseDifference = Math.max(maxResponseDifference, responseDifference);
+
+			double modelDelta = Double.NaN;
+			double cumulativeDifference = Double.NaN;
+			if ("climate".equals(recordType)) {
+				modelDelta = modelResponse * DT;
+				modelCumulative += modelDelta;
+				maxDeltaDifference = Math.max(maxDeltaDifference, Math.abs(modelDelta - analysisDelta));
+				cumulativeDifference = Math.abs(modelCumulative - analysisCumulative);
+				maxCumulativeDifference = Math.max(maxCumulativeDifference, cumulativeDifference);
+			}
+			writer.println(recordType + "," + recordTimestamp + "," + temperature + ","
+				+ modelResponse + "," + analysisResponse + "," + responseDifference + ","
+				+ (Double.isNaN(modelDelta) ? "" : Double.toString(modelDelta)) + ","
+				+ (Double.isNaN(analysisDelta) ? "" : Double.toString(analysisDelta)) + ","
+				+ ("climate".equals(recordType) ? Double.toString(modelCumulative) : "") + ","
+				+ (Double.isNaN(analysisCumulative) ? "" : Double.toString(analysisCumulative)) + ","
+				+ (Double.isNaN(cumulativeDifference) ? "" : Double.toString(cumulativeDifference)));
+			rows++;
+		}
+	} catch (IOException e) {
+		throw new RuntimeException("Thermal-clock audit I/O failed", e);
+	} finally {
+		if (reader != null) try { reader.close(); } catch (IOException ignored) { }
+		if (writer != null) writer.close();
+	}
+
+	println("[thermal-clock-audit] modelOptions=" + FILE_NAME_MODEL_OPTIONS
+		+ " plantParameters=" + FILE_NAME_PLANT_PARAMETERS
+		+ " thermalUnit=" + thermalUnit
+		+ " variety=" + variety
+		+ " MIN_TEMP=" + MIN_TEMP
+		+ " OPT_TEMP=" + OPT_TEMP
+		+ " MAX_TEMP=" + MAX_TEMP
+		+ " REFTMP=" + REFTMP
+		+ " plastochron=" + plastochron
+		+ " phyllochron=" + phyllochron
+		+ " baseT=" + baseT
+		+ " rows=" + rows
+		+ " maxResponseDifference=" + maxResponseDifference
+		+ " maxDeltaDifference=" + maxDeltaDifference
+		+ " maxCumulativeDifference=" + maxCumulativeDifference);
+	double tolerance = 1.0e-12;
+	if (maxResponseDifference > tolerance || maxDeltaDifference > tolerance
+		|| maxCumulativeDifference > tolerance) {
+		throw new IllegalStateException("Thermal-clock equivalence failed tolerance " + tolerance);
 	}
 }
 
@@ -1638,6 +1889,77 @@ private void hardExitNow(int code, String reason, boolean trySave) {
 }
 
 /** Start a watchdog that hard-exits if no progress heartbeat occurs within stallMs. */
+private long configuredWatchdogStallMillis() {
+    // Optional JVM property; invalid or nonpositive values retain the finite ten-minute default.
+    try {
+        long configured = Long.parseLong(System.getProperty("fruitcropxl.watchdog.stallMs", "600000"));
+        if (configured >= 1000L) return configured;
+    } catch (NumberFormatException ignored) { }
+    return 600000L;
+}
+
+/** Optional external attach; capture before System.exit so the dump survives the JVM. */
+private void captureWatchdogThreadDump() {
+    if (!Boolean.parseBoolean(System.getProperty("fruitcropxl.watchdog.threadDump", "false"))) return;
+    if (PATH_OUTPUT == null) return;
+    // Java 1.5-compatible fallback is written first, even if external attach stalls.
+    java.io.PrintWriter fallback = null;
+    try {
+        fallback = new java.io.PrintWriter(new java.io.FileWriter(
+            new java.io.File(PATH_OUTPUT + "run-watchdog-thread-dump.txt"), false));
+        java.util.Map traces = Thread.getAllStackTraces();
+        for (java.util.Iterator it = traces.keySet().iterator(); it.hasNext();) {
+            Thread thread = (Thread) it.next();
+            fallback.println("Thread " + thread.getName() + " state=" + thread.getState());
+            StackTraceElement[] frames = (StackTraceElement[]) traces.get(thread);
+            for (int i = 0; i < frames.length; i++) fallback.println("  at " + frames[i]);
+        }
+        fallback.flush();
+    } catch (Throwable error) {
+        System.err.println("Watchdog thread snapshot failed: " + error);
+    } finally {
+        if (fallback != null) fallback.close();
+    }
+    Thread collector = new Thread(new Runnable() {
+        public void run() {
+            java.io.PrintWriter writer = null;
+            try {
+                String runtimeName = java.lang.management.ManagementFactory.getRuntimeMXBean().getName();
+                String pid = runtimeName.substring(0, runtimeName.indexOf('@'));
+                // The PID is numeric; no shell command is involved.
+                Long.parseLong(pid);
+                java.io.File file = new java.io.File(PATH_OUTPUT + "run-watchdog-jcmd.txt");
+                writer = new java.io.PrintWriter(new java.io.FileWriter(file, false));
+                Process process = new ProcessBuilder("jcmd", pid, "Thread.print", "-l")
+                    .redirectErrorStream(true).start();
+                java.io.BufferedReader reader = new java.io.BufferedReader(
+                    new java.io.InputStreamReader(process.getInputStream()));
+                String line;
+                while ((line = reader.readLine()) != null) {
+                    writer.println(line);
+                    writer.flush();
+                }
+                writer.println("jcmd exit=" + process.waitFor());
+            } catch (Throwable error) {
+                if (writer != null) writer.println("jcmd failed: " + error);
+                System.err.println("Watchdog jcmd capture failed: " + error);
+            } finally {
+                if (writer != null) writer.close();
+            }
+        }
+    }, "runEnd-watchdog-jcmd");
+    collector.setDaemon(true);
+    collector.start();
+    try { collector.join(3000L); } catch (InterruptedException ignored) { }
+    // Some attach implementations leave their trigger in the target working directory.
+    try {
+        String runtimeName = java.lang.management.ManagementFactory.getRuntimeMXBean().getName();
+        String pid = runtimeName.substring(0, runtimeName.indexOf('@'));
+        Long.parseLong(pid);
+        new java.io.File(".attach_pid" + pid).delete();
+    } catch (Throwable ignored) { }
+}
+
 private Thread startWatchdog(final long stallMs, final int exitCode, final String tag,
                              final boolean[] doneFlag, final long[] lastBeatRef) {
     if (stallMs <= 0L) return null;
@@ -1648,7 +1970,9 @@ private Thread startWatchdog(final long stallMs, final int exitCode, final Strin
                 long now = System.currentTimeMillis();
                 long last = Math.max(lastBeatRef[0], getRunProgressHeartbeatMillis());
                 if (!doneFlag[0] && (now - last) > stallMs) {
-                    hardExitNow(exitCode, "Watchdog("+tag+"): no progress for "+(now-last)+" ms", true);
+                    captureWatchdogThreadDump();
+                    hardExitNow(exitCode, "Watchdog("+tag+"): no progress for "+(now-last)
+                        +" ms; "+runPhaseWatchdogSummary(now), true);
                     return;
                 }
             }

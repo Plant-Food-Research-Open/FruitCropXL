@@ -1,3 +1,6 @@
+// Time contract: timestamp is interval end minus 30 minutes (physical date).
+// year/dayOfYear/hourOfDay retain raw forcing end labels for joins and management.
+// In particular, label D,00 has timestamp (D-1)T23:30; column order/units are unchanged.
 
 //java packages
 import java.util.Arrays;
@@ -5,6 +8,8 @@ import java.util.ArrayList;
 import java.util.List;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.dataformat.csv.CsvMapper;
+import com.fasterxml.jackson.dataformat.csv.CsvSchema;
+import com.fasterxml.jackson.core.JsonGenerator;
 import com.fasterxml.jackson.annotation.PropertyAccessor;
 import com.fasterxml.jackson.annotation.JsonAutoDetect.Visibility;
 import io.github.fruitcropxl.output.util.StepwiseCsvWriter;
@@ -20,6 +25,7 @@ import static globalParameters.*;
 import static modelOptions.*;
 import static initialConditions.*;
 import static environment.*;
+import static lightInterception.*;
 import static carbonTransport.*;
 import static rootSystem.*;
 import static soil.*;
@@ -88,6 +94,25 @@ static void addFieldBase(FieldBase f) {
  * A static reference ID to the PlantBase object.
  */
 global long pbID;
+
+
+/**
+ * Count and area (m2) of the reportable leaves of one plant instance, taken together
+ * from a single post-development pass so plant-level leafNumber and leafArea always
+ * describe the same leaves (plantNumber + fieldInstanceId + isReportable).
+ *
+ * @return {count, area_m2}
+ */
+public static double[] reportableLeafCountAndArea(PlantBase owner) {
+	double[] result = new double[] { 0.0, 0.0 };
+	if (owner == null) return result;
+	for (Leaf reportLeaf : (* rl:Leaf, (rl.plantNumber == owner.plantNumber
+			&& rl.fieldInstanceId == owner.fieldInstanceId && rl.isReportable == owner.isReportable) *)) {
+		result[0] += 1.0;
+		result[1] += reportLeaf.area;
+	}
+	return result;
+}
 
 static PlantBase getPlantBase() {
     return (PlantBase) graph().getNodeForId(pbID);
@@ -401,7 +426,7 @@ public static double[][] calculateCanopyZonePhysiology(Leaf[] focalLeaves, doubl
 
 /** Writes the optional plant hydraulic-solver diagnostics to one fixed stream. */
 protected static void writeWaterFluxSolverDebug(PlantBase pb) {
-	if (!outputWaterFluxSolverDebug || pb == null) return;
+	if (!(outputWaterFluxSolverDebug || "bounded".equals(waterloggingContinuationPolicy)) || pb == null) return;
 
 	PlantWaterFluxSolverDebugOutputData debugRow = new PlantWaterFluxSolverDebugOutputData();
 	debugRow.timestamp = timestamp;
@@ -425,6 +450,14 @@ protected static void writeWaterFluxSolverDebug(PlantBase pb) {
 	debugRow.waterFluxSolverLeafSum = pb.waterFluxSolverLeafSum;
 	debugRow.waterFluxSolverRepeatedResidualDelta = pb.waterFluxSolverRepeatedResidualDelta;
 	debugRow.waterFluxSolverEvalCount = pb.waterFluxSolverEvalCount;
+	debugRow.waterLoggingActive = pb.waterLogging ? 1 : 0;
+	debugRow.waterLoggingStomatalFactor = pb.waterLoggingStomatalFactor;
+	debugRow.feddesTarget = pb.feddesTargetMgPerS;
+	debugRow.feddesDeviation = pb.feddesDeviationMgPerS;
+	debugRow.feddesContinuationReason = pb.feddesContinuationReason;
+	debugRow.feddesDeviationSignedCumulative = pb.feddesDeviationSignedMg;
+	debugRow.feddesDeviationAbsCumulative = pb.feddesDeviationAbsMg;
+	debugRow.feddesDeviationHours = pb.feddesDeviationHours;
 
 	DiagnosticTableCoordinator.writeWaterFluxSolver(debugRow);
 }
@@ -601,6 +634,9 @@ protected static void writeTablesToDataModels(int table, PlantBase pb) {
 		// Preinitialize cumulative LAI and water potential values
 		double[] cumLAI_ = new double[output_height.length];		
 		int leafNumber = 0;
+		// Reported plant leaf area (m2): same post-development reportable leaf set as leafNumber.
+		// PlantBase.leafArea stays the update-phase value used by physiology in this step.
+		double reportedLeafArea = 0.0;
 		double leaf_waterPotential = Double.NaN; 
 		if(pb != null) totalFruitNum = Math.toIntExact(count((*b:FruitService,(
 			b.plantNumber == pb.plantNumber &&
@@ -610,6 +646,10 @@ protected static void writeTablesToDataModels(int table, PlantBase pb) {
 		
 		// List to store fPAR_ values dynamically (Java 5 compatible)
 		List fPAR_ = new ArrayList();
+		// Parallel far-red profile uses the same output_height bands as fPAR_.
+		List fFarRed_ = new ArrayList();
+		// Red profile uses the same output_height bands as fPAR_.
+		List fRed_ = new ArrayList();
 		// Ensure calculations are only performed if valid data exists
 		if (pb != null && count((*l:Leaf, (
 			l.plantNumber == pb.plantNumber &&
@@ -639,6 +679,8 @@ protected static void writeTablesToDataModels(int table, PlantBase pb) {
 			// Loop through all output_height values
 			for (int i = 0; i < output_height.length; i++) {
 				double fPAR_value = 0;
+				double fFarRed_value = 0;
+				double fRed_value = 0;
 				if(i < output_height.length-1) {
 					fPAR_value = mean((* l:Leaf, (
 							l.plantNumber == pb.plantNumber &&
@@ -647,15 +689,45 @@ protected static void writeTablesToDataModels(int table, PlantBase pb) {
 							l.z >= output_height[i] &&
 							l.z < output_height[i+1]
 					)*).incPARm2) / (fPAR * globalRadiation);
+					fFarRed_value = normalizeFarRedByAboveCanopy(mean((* l:Leaf, (
+							l.plantNumber == pb.plantNumber &&
+							l.fieldInstanceId == pb.fieldInstanceId &&
+							l.isReportable == pb.isReportable &&
+							l.z >= output_height[i] &&
+							l.z < output_height[i+1]
+					)*).incFarRedm2), fPAR, globalRadiation);
+					fRed_value = normalizeRedByAboveCanopy(mean((* l:Leaf, (
+							l.plantNumber == pb.plantNumber &&
+							l.fieldInstanceId == pb.fieldInstanceId &&
+							l.isReportable == pb.isReportable &&
+							l.z >= output_height[i] &&
+							l.z < output_height[i+1]
+					)*).incRedm2), fPAR, globalRadiation);
 				} else {
 					fPAR_value = mean((* l:Leaf, (
 							l.plantNumber == pb.plantNumber &&
 							l.fieldInstanceId == pb.fieldInstanceId &&
 							l.isReportable == pb.isReportable &&
 							l.z >= output_height[i])*).incPARm2) / (fPAR * globalRadiation);
+					fFarRed_value = normalizeFarRedByAboveCanopy(mean((* l:Leaf, (
+							l.plantNumber == pb.plantNumber &&
+							l.fieldInstanceId == pb.fieldInstanceId &&
+							l.isReportable == pb.isReportable &&
+							l.z >= output_height[i]
+					)*).incFarRedm2), fPAR, globalRadiation);
+					fRed_value = normalizeRedByAboveCanopy(mean((* l:Leaf, (
+							l.plantNumber == pb.plantNumber &&
+							l.fieldInstanceId == pb.fieldInstanceId &&
+							l.isReportable == pb.isReportable &&
+							l.z >= output_height[i]
+					)*).incRedm2), fPAR, globalRadiation);
 				} 
 				if (Double.isNaN(fPAR_value) || Double.isInfinite(fPAR_value)) fPAR_value = 0.0;
+				if (Double.isNaN(fFarRed_value) || Double.isInfinite(fFarRed_value)) fFarRed_value = 0.0;
+				if (Double.isNaN(fRed_value) || Double.isInfinite(fRed_value)) fRed_value = 0.0;
 				fPAR_.add(Double.valueOf(fPAR_value));  // Use valueOf() to avoid deprecation
+				fFarRed_.add(Double.valueOf(fFarRed_value));
+				fRed_.add(Double.valueOf(fRed_value));
 				if(debug & printFlag) {
 					println("output_height[i]: " + output_height[i] + " value: " + fPAR_value);
 				}
@@ -688,11 +760,9 @@ protected static void writeTablesToDataModels(int table, PlantBase pb) {
 			}
 		
 			// Ensure leafNumber calculation is safe
-			leafNumber = Math.toIntExact(count((*l:Leaf, (
-				l.plantNumber == pb.plantNumber &&
-				l.fieldInstanceId == pb.fieldInstanceId &&
-				l.isReportable == pb.isReportable
-			)*)));
+			double[] reportableLeaves = reportableLeafCountAndArea(pb);
+			leafNumber = (int) reportableLeaves[0];
+			reportedLeafArea = reportableLeaves[1];
 
 			if (outputLeafGrowthDiagnostics) {
 				int actualLeafCount = 0;
@@ -899,6 +969,8 @@ protected static void writeTablesToDataModels(int table, PlantBase pb) {
 		plantLevel_out.Ta                               = Ta;		
 		plantLevel_out.rh                               = rh;
 		plantLevel_out.incomingRadiation                = globalRadiation;
+		// Environmental spectral PAR fraction, not a canopy-interception index.
+		plantLevel_out.fPAR_global                      = fPAR;
 		plantLevel_out.cca                              = cca;
 		plantLevel_out.wind                             = wind;
 		plantLevel_out.rainfall                         = rainfall;
@@ -919,7 +991,7 @@ protected static void writeTablesToDataModels(int table, PlantBase pb) {
      	the actual height of the calculation changes with canopy height*/ 
       
 		if (pb != null) {
-			plantLevel_out.leafArea                         = (pb!= null)? pb.leafArea:0;
+			plantLevel_out.leafArea                         = reportedLeafArea;
 			plantLevel_out.leafNumber                       = leafNumber;
 			plantLevel_out.totalFruitNumber                 = totalFruitNum;
 			plantLevel_out.AbsorbedTotRad                   = pb.leafRad;
@@ -1027,6 +1099,7 @@ protected static void writeTablesToDataModels(int table, PlantBase pb) {
 			/** Photosynthesis and Water Flux */
 			plantLevel_out.meanPAnet                        = pb.meanPAnet;
 			plantLevel_out.meanAnet                         = pb.meanAnet;
+			plantLevel_out.photosynthesisContributorCount   = pb.photosynthesisContributorCount;
 			plantLevel_out.carbonAssimilation               = pb.carbonAssimilation;
 			plantLevel_out.waterFlux_optimized              = pb.waterFlux_optimized;
 			plantLevel_out.WUE                              = pb.WUE;
@@ -1252,6 +1325,14 @@ protected static void writeTablesToDataModels(int table, PlantBase pb) {
 		plantLevel_out.fPAR_2 = (fPAR_.size() > 1) ? ((Double) fPAR_.get(1)).doubleValue() : 0.0;
 		plantLevel_out.fPAR_3 = (fPAR_.size() > 2) ? ((Double) fPAR_.get(2)).doubleValue() : 0.0;
 		plantLevel_out.fPAR_4 = (fPAR_.size() > 3) ? ((Double) fPAR_.get(3)).doubleValue() : 0.0;
+		plantLevel_out.fFarRed_1 = (fFarRed_.size() > 0) ? ((Double) fFarRed_.get(0)).doubleValue() : 0.0;
+		plantLevel_out.fFarRed_2 = (fFarRed_.size() > 1) ? ((Double) fFarRed_.get(1)).doubleValue() : 0.0;
+		plantLevel_out.fFarRed_3 = (fFarRed_.size() > 2) ? ((Double) fFarRed_.get(2)).doubleValue() : 0.0;
+		plantLevel_out.fFarRed_4 = (fFarRed_.size() > 3) ? ((Double) fFarRed_.get(3)).doubleValue() : 0.0;
+		plantLevel_out.fRed_1 = (fRed_.size() > 0) ? ((Double) fRed_.get(0)).doubleValue() : 0.0;
+		plantLevel_out.fRed_2 = (fRed_.size() > 1) ? ((Double) fRed_.get(1)).doubleValue() : 0.0;
+		plantLevel_out.fRed_3 = (fRed_.size() > 2) ? ((Double) fRed_.get(2)).doubleValue() : 0.0;
+		plantLevel_out.fRed_4 = (fRed_.size() > 3) ? ((Double) fRed_.get(3)).doubleValue() : 0.0;
 
 		//cumulative leaf area above a certain height
 		plantLevel_out.cumLAI_1 = (cumLAI_.length > 0) ? cumLAI_[0] : 0.0;
@@ -1412,17 +1493,18 @@ protected static void writeTablesToDataModels(int table, PlantBase pb) {
 			if (Double.isNaN(fpar_ground) || Double.isInfinite(fpar_ground)) fpar_ground = 0.0;
 			if (Double.isNaN(fparSoil) || Double.isInfinite(fparSoil)) fparSoil = 0.0;
 			if (Double.isNaN(fabsSoil) || Double.isInfinite(fabsSoil)) fabsSoil = 0.0;
-			// leaf coextinction coefficient
-			// Compute mean fpar_ground safely
-			//fpar_ground = mean((* t:Tile*)[fabs]);
+			// fpar_ground is a ground PAR-transmission estimate. With Tile output
+			// it is the absorbed PAR fraction of the opaque ground target; with the
+			// shading-factor approximation it is estimated canopy transmission.
 			
 			// Ensure fb and fb.lai are not null before accessing
 			if (fbID > 0) {
 				
 				if (fpar_ground > 0 && fb.lai > 0) {
-					// Additional check: Prevent Math.log(0) or negative values
-					if (fpar_ground < 1) {
-						k_ground = - Math.log(1 - fpar_ground) / fb.lai;
+					// Beer-Lambert transmission is T = exp(-k * LAI), where
+					// fpar_ground is T rather than canopy interception (1 - T).
+					if (fpar_ground <= 1) {
+						k_ground = - Math.log(fpar_ground) / fb.lai;
 					} else {
 						//println("Warning: fpar_ground is 1 or greater, setting k_ground to a default safe value.");
 						k_ground = 0; // Assigning a safe default value
@@ -1880,6 +1962,80 @@ protected static void writeTablesToDataModels(int table, PlantBase pb) {
 	}
 }
 
+/** Last organ-array column selection that was reported as partly unmatched (avoids hourly repeats). */
+private static String lastUnmatchedOrganArrayColumns = "";
+
+/*
+ * Built-in organ-array column lists, selected with the option value "default" (or a list that
+ * contains "default", e.g. "default,Tleaf"). They keep identity and topology, position
+ * (x,y,z = base, endX,endY,endZ = tip; m), size, and the light, water and carbon state.
+ * Units are listed in leaf.metadata.json, internode.metadata.json and fruit.metadata.json.
+ */
+/** Default leaf-array columns: geometry, light (incPARm2 umol m-2 s-1, absPAR umol s-1), gas exchange, water, carbon. */
+static final String DEFAULT_LEAF_ARRAY_COLUMNS =
+	"timestamp,simuuid,plantNumber,nodeID,parentID,organType,rank,order,nodeNumber,"
+	+ "x,y,z,endX,endY,endZ,length,area,"
+	+ "incPARm2,absPAR,fpar,fabs,PAnet,Anet,gs,"
+	+ "waterPotential,waterFlux,"
+	+ "biomass,structuralBiomass,structuralLMA,totalBiomass,totalLMA";
+/** Default internode-array columns: geometry, age, dry matter and water state. */
+static final String DEFAULT_INTERNODE_ARRAY_COLUMNS =
+	"timestamp,simuuid,plantNumber,nodeID,parentID,organType,rank,order,nodeNumber,cordonNumber,"
+	+ "x,y,z,endX,endY,endZ,length,diameter,area,ageD,"
+	+ "biomass,structureDM,reserveDM,carbon_total,"
+	+ "waterPotential,waterFlux";
+/** Default fruit-array columns: geometry, age, size, sugars, water relations and fruit light. */
+static final String DEFAULT_FRUIT_ARRAY_COLUMNS =
+	"timestamp,simuuid,plantNumber,nodeID,parentID,organType,rank,order,nodeNumber,"
+	+ "x,y,z,endX,endY,endZ,ageD,length,diameter,vol,"
+	+ "biomass,structuralBiomass,waterMass,solubleSugar,sugarConcentration_fruit,mFru,mGlu,mSor,mSta,mSuc,"
+	+ "waterPotential_fruit,osmoticWaterPotential_fruit,turgorPressure_fruit,transpirationMass,waterFlux,"
+	+ "fruitIncidentPAR,fruitAbsorbedPAR,fruitLightArea_m2,unloadingPerFruit";
+
+/**
+ * Writes one organ array to its CSV file. columnList holds comma- or semicolon-separated
+ * column names; only those columns are written, in their serialized order. An empty list writes
+ * every serialized column (legacy behaviour).
+ */
+protected static void writeOrganArrayCsv(String filePath, boolean deleteFirst, Object[] organs,
+		CsvMapper csvMapper, String columnList, String defaultColumns) {
+	if (columnList == null || columnList.trim().length() == 0) {
+		(new StepwiseCsvWriter(filePath, csvMapper)).deleteFileIf(deleteFirst).writeArray(organs);
+		return;
+	}
+	CsvMapper selectMapper = new CsvMapper();
+	selectMapper.setVisibility(PropertyAccessor.ALL, Visibility.NONE);
+	selectMapper.setVisibility(PropertyAccessor.FIELD, Visibility.DEFAULT);
+	// Serialized properties outside the selected schema are skipped instead of failing the write.
+	selectMapper.configure(JsonGenerator.Feature.IGNORE_UNKNOWN, true);
+
+	List keep = new ArrayList();
+	String[] tokens = columnList.trim().split("\\s*[,;]\\s*");
+	for (int t = 0; t < tokens.length; t++) {
+		if ("default".equalsIgnoreCase(tokens[t])) {
+			keep.addAll(Arrays.asList(defaultColumns.split(",")));
+		} else if (tokens[t].length() > 0) {
+			keep.add(tokens[t]);
+		}
+	}
+	CsvSchema full = selectMapper.schemaFor(organs[0].getClass());
+	CsvSchema.Builder builder = CsvSchema.builder();
+	for (int i = 0; i < full.size(); i++) {
+		CsvSchema.Column column = full.column(i);
+		if (keep.contains(column.getName())) {
+			builder.addColumn(column.getName(), column.getType());
+		}
+	}
+	CsvSchema selected = builder.build();
+	if (selected.size() < (new java.util.HashSet(keep)).size() && !columnList.equals(lastUnmatchedOrganArrayColumns)) {
+		lastUnmatchedOrganArrayColumns = columnList;
+		println("[output] WARN: " + ((new java.util.HashSet(keep)).size() - selected.size()) + " requested column(s) are not serialized for "
+			+ organs[0].getClass().getSimpleName() + " and are skipped: " + columnList);
+	}
+	(new StepwiseCsvWriter(filePath, selectMapper)).setSchema(selected).deleteFileIf(deleteFirst)
+		.write(Arrays.asList(organs));
+}
+
 /**
  * Returns true when organ-level array outputs should be written at this step.
  *
@@ -1905,7 +2061,7 @@ protected static boolean shouldWriteOrganArrayOutput() {
 
 	boolean isTargetHour = (hourForOutput == targetHour);
 	boolean isOutputDay = (((int) daysSinceWinterSolstice) % everyNDays == 0);
-	boolean isScheduledOutput = isTargetHour && isOutputDay;
+	boolean isScheduledOutput = isOutputDay && (outputOrganArrayHourly || isTargetHour);
 
 	boolean isFinalHarvestOutput = false;
 	if (outputOrganArrayAtHarvest) {
@@ -2024,19 +2180,15 @@ protected static void writeOutputToCsv() {
 				// }
 
 				// Print out leafArray entirely
-				// Keep schema metadata synchronized with the scheduled leaf-array
-				// export. The default array hour is 12, so a step-1-only write
-				// would never create this file.
+				// Keep metadata available even when the first scheduled write follows step 1.
 				(new SchemaMetadataWriter(PATH_OUTPUT + "leaf.metadata.json", Leaf.class, objectMapper)).writeMetadata();
 				
 				if (!stepwiseOutput) {
-					(new StepwiseCsvWriter(PATH_OUTPUT + "leafArray_" + outputTable_name +".csv", csvMapper))
-						.deleteFileIf(step == 1)
-						.writeArray(leafArray);
+					writeOrganArrayCsv(PATH_OUTPUT + "leafArray_" + outputTable_name + ".csv", step == 1,
+						leafArray, csvMapper, outputLeafArrayColumns, DEFAULT_LEAF_ARRAY_COLUMNS);
 				} else {
-					(new StepwiseCsvWriter(PATH_OUTPUT + "leafArray_" + outputTable_name + "-step-" + step +".csv", csvMapper))
-						.deleteFileIf(true)
-						.writeArray(leafArray);
+					writeOrganArrayCsv(PATH_OUTPUT + "leafArray_" + outputTable_name + "-step-" + step + ".csv", true,
+						leafArray, csvMapper, outputLeafArrayColumns, DEFAULT_LEAF_ARRAY_COLUMNS);
 				}
 		
 				} else {
@@ -2077,18 +2229,14 @@ protected static void writeOutputToCsv() {
 				// }
 
 				// Print out internodeArray entirely
-				if (step == 1) {
-					(new SchemaMetadataWriter(PATH_OUTPUT + "internode.metadata.json", Internode.class, objectMapper)).writeMetadata();
-				}
+				(new SchemaMetadataWriter(PATH_OUTPUT + "internode.metadata.json", Internode.class, objectMapper)).writeMetadata();
 				
 				if (!stepwiseOutput) {
-					(new StepwiseCsvWriter(PATH_OUTPUT + "internodeArray_" + outputTable_name + ".csv", csvMapper))
-						.deleteFileIf(step == 1)
-						.writeArray(internodeArray);
+					writeOrganArrayCsv(PATH_OUTPUT + "internodeArray_" + outputTable_name + ".csv", step == 1,
+						internodeArray, csvMapper, outputInternodeArrayColumns, DEFAULT_INTERNODE_ARRAY_COLUMNS);
 				} else {
-					(new StepwiseCsvWriter(PATH_OUTPUT + "internodeArray_" + outputTable_name + "-step-" + step + ".csv", csvMapper))
-						.deleteFileIf(true)
-						.writeArray(internodeArray);
+					writeOrganArrayCsv(PATH_OUTPUT + "internodeArray_" + outputTable_name + "-step-" + step + ".csv", true,
+						internodeArray, csvMapper, outputInternodeArrayColumns, DEFAULT_INTERNODE_ARRAY_COLUMNS);
 				}
 				
 				
@@ -2125,13 +2273,10 @@ protected static void writeOutputToCsv() {
 				// Safely access the first element and print its length
 
 				// Print out fruitArray entirely
-				if (step == 1) {
-					(new SchemaMetadataWriter(PATH_OUTPUT + "fruit.metadata.json", FruitService.class, objectMapper)).writeMetadata();
-				}
+				(new SchemaMetadataWriter(PATH_OUTPUT + "fruit.metadata.json", FruitService.class, objectMapper)).writeMetadata();
 				
-				(new StepwiseCsvWriter(PATH_OUTPUT + "fruitArray_" + outputTable_name + ".csv", csvMapper))
-						.deleteFileIf(step == 1)
-						.writeArray(fruitArray);
+				writeOrganArrayCsv(PATH_OUTPUT + "fruitArray_" + outputTable_name + ".csv", step == 1,
+					fruitArray, csvMapper, outputFruitArrayColumns, DEFAULT_FRUIT_ARRAY_COLUMNS);
 			} else {
 				if (printFlag) { println("fruit array is empty or null."); }
 		}

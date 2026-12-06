@@ -19,12 +19,612 @@ import static flowerBase.*;
 import static phenology.*;
 import static developBase.*;
 import static fruitBase.*;
+import static virtualFruit.*;
 import static budBase.*;
 import static budApple.*;
 import static fieldBase.*;
 import static shootBase.*;
 import static diagnosticTables.*;
 import java.util.ArrayList;
+import java.util.IdentityHashMap;
+import static budGrapevine.*;
+import static developGrapevine.*;
+
+/** Opt-in, run-local construction NSC accounts. Every stock/flux is mg C per step.
+ * The existing parent Internode is the transport node; no Apex enters GrowingOrgan.
+ */
+public class PassivePhytomerCarbon {
+    public static class Stock {
+        public double structure; // Legacy input adapter only; never spendable structure.
+        public double nsc;
+        public boolean used;
+        public int firstRank = 1;
+        public Birth claimant;
+        public BudService bud;
+        public Stock(double sc, double nc) { nsc = validAmount(sc) + validAmount(nc); }
+    }
+    public static class ApexAccount {
+        public ApexService apex;
+        public PlantBase plant;
+        public Internode relayOwner;
+        public double nsc;
+        public double capacity;
+        public double allowance;
+        public double imported;
+        public double opening;
+        public boolean due;
+        public boolean retired;
+        public int preparedStep = -1;
+    }
+    public static class Ledger {
+        public java.util.HashMap stocks = new java.util.HashMap();
+        public ArrayList births = new ArrayList();
+        public ArrayList accounts = new ArrayList();
+        /** Finite NSC returned by terminated apices, local to its live internode. */
+        public IdentityHashMap returned = new IdentityHashMap();
+        public double settlementRemainder, stepSettlementRemainder;
+        public double constructionRespiration, stepRespiration;
+        public double transferred, imported, removedCarbon, openingCarbon, startPlantCarbon;
+        public Internode marginOwner;
+        public double numericalMargin;
+        public double escrow; // Legacy diagnostic adapter; funding now belongs to apices.
+        public double request, maintenanceScale = 1.0;
+        public boolean maintenanceOnly;
+        public int respirationStep = -1, allocationStep = -1, preparedStep = -1;
+        public boolean relayEnabled = true;
+        public double remaining() {
+            double result = 0.0;
+            for (Object value : stocks.values()) result += ((Stock)value).nsc;
+            for (int k=0; k<accounts.size(); k++) result += ((ApexAccount)accounts.get(k)).nsc;
+            for (Object value : returned.values()) result += ((Double)value).doubleValue();
+            return result;
+        }
+    }
+    public static class Birth {
+        public ApexService apex;
+        public int rank;
+        public Stock stock;
+        public Internode internode;
+        public Petiole petiole;
+        public ArrayList leaves = new ArrayList();
+        public ArrayList flowers = new ArrayList();
+        public FruitService bunch;
+        public ArrayList components = new ArrayList();
+        public ArrayList weights = new ArrayList();
+        public IdentityHashMap visibleComponents = new IdentityHashMap();
+        public double structure, nsc, cost, respiration;
+        public double transferStructure, transferNSC, funded; // Legacy diagnostics only.
+        public boolean selected, committed;
+        public int commitStep = -1;
+        public Birth(ApexService a, Stock s, GrowingOrgan[] organs) {
+            apex=a; rank=a.rank; stock=s;
+            for (int k=0; k<organs.length; k++) add(organs[k], 1.0);
+        }
+        public void add(GrowingOrgan organ, double weight) {
+            components.add(organ); weights.add(Double.valueOf(weight));
+            double sc = retainedStructure(organ), nc = retainedNSC(organ);
+            structure += weight*sc; nsc += weight*nc;
+            respiration += weight*sc*(organ.effectiveGrowthRQ()-1.0);
+            cost = validAmount(structure+nsc+respiration);
+        }
+    }
+    private static IdentityHashMap ledgers = new IdentityHashMap();
+    private static IdentityHashMap apexAccounts = new IdentityHashMap();
+    private static IdentityHashMap pending = new IdentityHashMap();
+    private static IdentityHashMap grapevineEmissionClaims = new IdentityHashMap();
+    private static IdentityHashMap grapevineBudClaims = new IdentityHashMap();
+    private static IdentityHashMap relayTaylor = new IdentityHashMap();
+    private static IdentityHashMap relayAccounts = new IdentityHashMap();
+    private static int relayIndexStep = -1;
+    private static IdentityHashMap previousRelayFlux = new IdentityHashMap();
+    private static boolean initialized = false;
+    private static boolean quoting = false;
+    public static boolean isQuoting() { return passivePhytomerBirth && quoting; }
+    /** Dynamic WC organogenesis cannot bypass its finite construction budget.
+     * The requirement comes from the growth mode, not from allocation switches.
+     * P/W reference runs and static architecture retain their native behavior.
+     */
+    public static void requireFundingPolicy() {
+        if (!initialConditions.requiresFundedPhytomerBirth()) return;
+        CarbonHourIntegrity.requireUsable();
+        String invalid=initialConditions.passiveBudStockConfigurationError;
+        if (invalid==null && initialConditions.passiveBudFundingExplicitlyDisabled)
+            invalid="passive_bud_stock.enabled=false is unsupported for dynamic Apple/grapevine WC; use useStaticArc=true to disable development";
+        if (invalid==null && (!calcPotential_PT || !calcActual_PT || !calcCarbonAllocation))
+            invalid="Mandatory apex funding requires potential/actual gas exchange and real carbon allocation";
+        if (invalid==null && "singleLeaf".equals(special_scenario) && singleLeafCarbonTest && imposePhloemSugar)
+            invalid="Mandatory apex funding does not support an imposed single-leaf sugar boundary";
+        if (invalid==null && enablePotentialGrowthBeforeT1)
+            invalid="Mandatory apex funding requires funded growth; disable enablePotentialGrowthBeforeT1";
+        if (invalid!=null) {
+            CarbonHourIntegrity.fail(null,"mandatory_apex_funding_configuration");
+            throw new IllegalArgumentException("[APEX-FUNDING-REQUIRED] "+invalid);
+        }
+        if (!passivePhytomerBirth) {
+            CarbonHourIntegrity.fail(null,"mandatory_apex_funding_disabled");
+            throw new IllegalStateException("[APEX-FUNDING-REQUIRED] Dynamic WC funding was disabled after configuration");
+        }
+    }
+    /** In funded mode, emission helpers only expose a fully paid prepared package. */
+    public static void requireFundedBirthForEmission(ApexService apex) {
+        requireFundingPolicy();
+        if (passivePhytomerBirth && !funded(apex)) {
+            CarbonHourIntegrity.fail(null,"unfunded_apex_emission");
+            throw new IllegalStateException("[APEX-FUNDING-REQUIRED] Unfunded apex birth");
+        }
+    }
+    public static void reset() {
+        ledgers.clear(); apexAccounts.clear(); pending.clear();
+        grapevineEmissionClaims.clear(); grapevineBudClaims.clear();
+        relayTaylor.clear(); relayAccounts.clear(); relayIndexStep=-1; previousRelayFlux.clear(); initialized=false; quoting=false;
+    }
+    public static double validAmount(double v) {
+        if (Double.isNaN(v) || Double.isInfinite(v) || v<0.0)
+            throw new IllegalArgumentException("Invalid apex construction NSC amount");
+        return v;
+    }
+    public static Ledger ledger(PlantBase plant) {
+        Ledger result=(Ledger)ledgers.get(plant);
+        if (result==null) { result=new Ledger(); ledgers.put(plant,result); }
+        return result;
+    }
+    public static PlantBase owner(ApexService apex) {
+        PlantBase plant=apex.getPlantBase();
+        if (plant==null || plant.plantNumber!=apex.plantNumber)
+            throw new IllegalStateException("Apex construction account has no unique PlantBase");
+        return plant;
+    }
+    public static ApexAccount account(ApexService apex) {
+        ApexAccount result=(ApexAccount)apexAccounts.get(apex);
+        if (result!=null) return result;
+        result=new ApexAccount(); result.apex=apex; result.plant=owner(apex);
+        Ledger plant=ledger(result.plant);
+        Stock opening=(Stock)plant.stocks.get(Long.valueOf(sourceBudId(apex)));
+        if (opening!=null && !opening.used) {
+            result.nsc=opening.nsc; result.opening=opening.nsc;
+            opening.nsc=0.0; opening.used=true;
+            plant.transferred+=result.opening;
+            println("[apex-opening-transfer] step="+step+" plant="+result.plant.plantNumber+" sourceBud="+sourceBudId(apex)+" apex="+apex.getId()+" C_mg="+result.opening);
+        }
+        apexAccounts.put(apex,result); plant.accounts.add(result);
+        return result;
+    }
+    public static void initializeOpening() {
+        requireFundingPolicy();
+        if (!passivePhytomerBirth || initialized) return;
+        double opening=validAmount(openingBudStructuralC_mg)+validAmount(openingBudNSC_mg);
+        if ((!"apple".equals(species) && !"grapevine".equals(species)) || useStaticArc
+            || !"TempWaterCarbonLimited".equals(organGrowthMethod)
+            || !calcPotential_PT || !calcActual_PT || !calcCarbonAllocation
+            || ("singleLeaf".equals(special_scenario) && singleLeafCarbonTest && imposePhloemSugar))
+            throw new IllegalArgumentException("passive_bud_stock requires dynamic Apple/grapevine WC with real carbon allocation");
+        if ("false".equalsIgnoreCase(main.ModelArgs.reset))
+            throw new IllegalArgumentException("Apex construction NSC saved-ledger restart is unsupported; initialize with reset=true");
+        if (enablePotentialGrowthBeforeT1)
+            throw new IllegalArgumentException("passive_bud_stock requires funded growth; disable enablePotentialGrowthBeforeT1");
+        for (PlantBase plant : (* apexOpeningPlant:PlantBase *)) {
+            if (count((* apexSameNumberPlant:PlantBase, (apexSameNumberPlant.plantNumber==plant.plantNumber) *))!=1)
+                throw new IllegalArgumentException("Apex funding requires unique biological plant numbers");
+            if (opening>0.0 && count((* apexOpeningLeaf:Leaf, (apexOpeningLeaf.plantNumber==plant.plantNumber) *))>0)
+                throw new IllegalArgumentException("Opening leaves already explicit: partition inventory before assigning bud NSC");
+            for (BudService bud : (* apexOpeningBud:BudService, (apexOpeningBud.plantNumber==plant.plantNumber) *)) {
+                if (bud.getId()<=0L) throw new IllegalStateException("Opening bud requires stable source ID");
+                Stock stock=new Stock(0.0,opening); stock.bud=bud;
+                ledger(plant).stocks.put(Long.valueOf(bud.getId()),stock);
+                ledger(plant).openingCarbon+=opening;
+            }
+        }
+        initialized=true;
+        println("[apex-opening-inventory] step="+step+" species="+species+" perBudC_mg="+opening);
+    }
+    public static double inventory(PlantBase plant) {
+        if (!passivePhytomerBirth) return 0.0;
+        return ledger(plant).remaining()+ledger(plant).settlementRemainder;
+    }
+    public static double constructionRespiration(PlantBase plant) {
+        Ledger book=(Ledger)ledgers.get(plant); return book==null ? 0.0 : book.constructionRespiration;
+    }
+    public static double removedCarbon(PlantBase plant) {
+        Ledger book=(Ledger)ledgers.get(plant); return book==null ? 0.0 : book.removedCarbon;
+    }
+    public static boolean isFundedComponent(GrowingOrgan organ) {
+        if(!passivePhytomerBirth) return false;
+        for(Object value : ledgers.values()) for(Object item : ((Ledger)value).births) {
+            Birth birth=(Birth)item;
+            if(birth.committed && birth.components.contains(organ)) return true;
+        }
+        return false;
+    }
+    /** Queued funded objects already own carbon before typed graph queries see them. */
+    public static void addPendingInventory(PlantBase plant,IdentityHashMap visible) {
+        Ledger book=(Ledger)ledgers.get(plant);
+        if(!passivePhytomerBirth || book==null) return;
+        for(Object item : book.births) {
+            Birth birth=(Birth)item; if(!birth.committed) continue;
+            for(int k=0;k<birth.components.size();k++) {
+                GrowingOrgan organ=(GrowingOrgan)birth.components.get(k);
+                if(visible.containsKey(organ)) birth.visibleComponents.put(organ,Boolean.TRUE);
+                else if(!birth.visibleComponents.containsKey(organ))
+                    visible.put(organ,Double.valueOf(((Double)birth.weights.get(k)).doubleValue()*organ.carbon_total));
+            }
+        }
+    }
+    /** Living inventory including fruit multiplicity and apex NSC, mg C. */
+    public static double plantCarbon(PlantBase plant) {
+        double total=inventory(plant)+CarbonHourIntegrity.inventory(plant);
+        IdentityHashMap organs=new IdentityHashMap();
+        for (GrowingOrgan organ : (* apexInventoryOrgan:GrowingOrgan, (apexInventoryOrgan.plantNumber==plant.plantNumber) *))
+            organs.put(organ,Double.valueOf((organ instanceof FruitService ? berryNumPerBunch*organ.carbon_total : organ.carbon_structure+organ.carbon_nonStructure)));
+        addPendingInventory(plant,organs);
+        CarbonHourIntegrity.addReplacementInventory(plant,organs);
+        for(Object value : organs.values()) total+=((Double)value).doubleValue();
+        return total;
+    }
+    /** Optional per-step evidence; funding closure is distinct from whole-model conservation. */
+    public static void report(PlantBase plant) {
+        if (!passivePhytomerBirth || !outputCarbonTransportDiagnostics) return;
+        Ledger book=ledger(plant); double spent=0.0,maintenance=0.0,growth=0.0,mobilization=0.0,netFlux=0.0;
+        int due=0; double live=0.0;
+        for (Object value : book.births) {Birth b=(Birth)value;if (b.committed) spent+=b.cost;}
+        for (Object value : book.accounts) {ApexAccount a=(ApexAccount)value;if (!a.retired) {live+=a.nsc;if (a.due && !funded(a.apex)) due++;}}
+        for (GrowingOrgan organ : (* apexBudgetOrgan:GrowingOrgan, (apexBudgetOrgan.plantNumber==plant.plantNumber) *)) {
+            double weight=organ instanceof FruitService ? berryNumPerBunch : 1.0;
+            maintenance+=weight*organ.maintenanceDM_PT;growth+=weight*organ.growthCost;mobilization+=weight*organ.carbonMobilizationCost;
+            netFlux+=organ.loading-organ.leakage-organ.unloading;
+        }
+        double current=plantCarbon(plant);
+        double fundingResidual=book.openingCarbon+book.imported-book.remaining()-book.removedCarbon-spent;
+        // This screening residual omits native turnover and other existing adjustments.
+        // Report it explicitly; do not interpret it as verified whole-plant closure.
+        double screening=current-book.startPlantCarbon-plant.carbonAssimilation+maintenance+growth+mobilization
+            +(book.respirationStep==step ? book.stepRespiration : 0.0);
+        println("[apex-ledger] step="+step+" plant="+plant.plantNumber+" liveNSC_mgC="+live+" inventory_mgC="+inventory(plant)
+            +" imported_mgC="+book.imported+" spent_mgC="+spent+" removed_mgC="+book.removedCarbon+" respiration_mgC="+book.constructionRespiration
+            +" fundingResidual_mgC="+fundingResidual+" settlement_mgC="+book.settlementRemainder+" pendingDue="+due
+            +" plantCarbon_mgC="+current+" screeningResidual_mgC="+screening+" networkResidual_mgC="+netFlux+" sugar="+plant.sugarConcentration_phloem);
+    }
+    public static Birth birth(ApexService apex) { return (Birth)pending.get(apex); }
+    public static long sourceBudId(ApexService apex) { return apex.sourceBudID; }
+    public static boolean dueWithoutClaim(ApexService apex) {
+        requireFundingPolicy();
+        if (apex instanceof ApexApple) return ((ApexApple)apex).phytomerDueWithoutClaim();
+        if (apex instanceof ApexGrapevine) return GrapevinePhytomerBirth.isDue((ApexGrapevine)apex);
+        throw new IllegalStateException("Unsupported Apex for construction NSC");
+    }
+    public static boolean pendingDue(ApexService apex) {
+        ApexAccount a=(ApexAccount)apexAccounts.get(apex);
+        Birth b=birth(apex);
+        return a!=null && a.due && !a.retired && b!=null && !b.committed && b.rank==apex.rank;
+    }
+    public static void latchDue(ApexService apex,boolean due) {
+        if (passivePhytomerBirth && due) account(apex).due=true;
+    }
+    public static boolean grapevineEmissionClaimed(ApexService apex) {
+        Integer old=(Integer)grapevineEmissionClaims.get(apex);
+        return old!=null && old.intValue()==step;
+    }
+    public static boolean claimGrapevineEmission(ApexService apex) {
+        if (grapevineEmissionClaimed(apex)) return false;
+        grapevineEmissionClaims.put(apex,Integer.valueOf(step)); return true;
+    }
+    public static boolean claimGrapevineBud(BudService bud) {
+        Integer old=(Integer)grapevineBudClaims.get(bud);
+        if (old!=null && old.intValue()==step) return false;
+        for (ApexGrapevine a : (* existingApexForBud:ApexGrapevine, (existingApexForBud.plantNumber==bud.plantNumber) *))
+            if (a.sourceBudID==bud.getId()) return false;
+        grapevineBudClaims.put(bud,Integer.valueOf(step)); return true;
+    }
+    public static boolean isPreparedInternode(Internode organ) {
+        if (!passivePhytomerBirth) return false;
+        for (Object value : pending.values()) {
+            Birth b=(Birth)value;
+            if (b.internode==organ && (!b.committed || b.commitStep==step)) return true;
+        }
+        return false;
+    }
+    /** Fruit uses its native dry-mass/glucose convention and plant aggregation weight. */
+    public static double retainedStructure(GrowingOrgan organ) {
+        if (organ instanceof berryComplex.BerryComplex) {
+            berryComplex.BerryComplex fruit=(berryComplex.BerryComplex)organ;
+            return Math.min(validAmount(fruit.carbon_total),
+                validAmount(fruit.structuralBiomass)*CARBON_FRACTION_GLUCOSE);
+        }
+        return validAmount(organ.carbon_structure);
+    }
+    public static double retainedNSC(GrowingOrgan organ) {
+        if (organ instanceof berryComplex.BerryComplex)
+            return validAmount(organ.carbon_total)-retainedStructure(organ);
+        return validAmount(organ.carbon_nonStructure);
+    }
+    private static boolean eligible(ApexService apex) {
+        if (apex instanceof ApexApple) return ((ApexApple)apex).hasCarbonBirthEvent();
+        if (apex.shouldTerminate()) return false;
+        return useTrophicCompetition || apex.rank<=MAX_PHYTOMER_NUM;
+    }
+    public static void requireSupportedBirthMultiplicity(FruitService fruit) {
+        if(fruit instanceof berryComplex.BerryComplex
+                && ((berryComplex.BerryComplex)fruit).berryNum!=berryNumPerBunch)
+            throw new IllegalStateException("[APEX-CARBON-UNSUPPORTED-MULTIPLICITY] nativeCount="
+                +((berryComplex.BerryComplex)fruit).berryNum+" inventoryCount="+berryNumPerBunch);
+    }
+    /** Prepare once, without consuming a scheduler decision or drawing random geometry. */
+    public static Birth prepareBirth(ApexService apex) {
+        requireFundingPolicy();
+        Birth b=birth(apex);
+        if (b!=null && !b.committed && b.rank==apex.rank) return b;
+        ApexAccount a=account(apex);
+        boolean previousVeraison=FruitService.veraison;
+        quoting=true;
+        try {
+            b=(apex instanceof ApexApple)
+                ? DevelopApple.prepareCarbonBirth((ApexApple)apex,null)
+                : DevelopGrapevine.prepareCarbonBirth((ApexGrapevine)apex,null);
+            if (apex instanceof ApexApple && ((ApexApple)apex).shouldCreateFlowerAtCurrentRosetteRank(apex.rank)) {
+                int flowers=Math.min(Math.max(1,FLOWERS_PER_FLORAL),apex.flowerNumber>0 ? apex.flowerNumber : Math.max(1,FLOWERS_PER_FLORAL));
+                for (int k=0; k<flowers; k++) {
+                    Flower flower=new FlowerCreator(species).createFlower();
+                    flower.initiate(apex,0,0f,0f); b.flowers.add(flower); b.add(flower,1.0);
+                }
+            }
+            if (apex instanceof ApexGrapevine && apex.shouldProduceBunch()) {
+                FruitService fruit=main.FRUIT_CREATOR.createFruit();
+                fruit.plantBaseID=a.plant.getId(); fruit.initiate_apex(apex);
+                if (!(fruit instanceof berryComplex.BerryComplex))
+                    throw new IllegalStateException("Unsupported funded bunch composition");
+                requireSupportedBirthMultiplicity(fruit);
+                b.bunch=fruit; b.add(fruit,berryNumPerBunch);
+            }
+        } finally { FruitService.veraison=previousVeraison; quoting=false; }
+        pending.put(apex,b); ledger(a.plant).births.add(b); return b;
+    }
+    public static boolean selectZeroCostGrapevineBirth(ApexGrapevine apex) {
+        prepareBirth(apex); return funded(apex);
+    }
+    private static double increment(ApexService apex) {
+        if ("day".equals(thermalUnit)) return DT;
+        if ("growingDegreeDay".equals(thermalUnit)) return Math.max(0.0,Ta-baseT)*DT;
+        if ("turgorTime".equals(thermalUnit)) return Math.max(0.0,apex.calcTurgor(apex.waterPotential));
+        return Math.max(0.0,wangEngelTempFunction(Ta,MIN_TEMP,OPT_TEMP,MAX_TEMP,REFTMP)*DT);
+    }
+    private static double cadence(ApexService apex) {
+        if (apex instanceof ApexApple) return ((ApexApple)apex).carbonBirthCadence();
+        return Math.max(0.05,useTrophicCompetition ? apex.gcDuration : plastochron);
+    }
+    /** Freeze allowances and parent identity before either coupled solve. */
+    public static void prepare(PlantBase plant) {
+        requireFundingPolicy();
+        if (!passivePhytomerBirth) return;
+        reconcileRemoved();
+        Ledger book=ledger(plant);
+        if (book.preparedStep==step) return;
+        book.startPlantCarbon=plantCarbon(plant);
+        if (relayIndexStep!=step) {relayAccounts.clear();relayTaylor.clear();relayIndexStep=step;}
+        book.preparedStep=step; book.relayEnabled=true; book.request=0.0; book.stepSettlementRemainder=0.0; book.marginOwner=null; book.numericalMargin=0.0;
+        IdentityHashMap visibleOwners=new IdentityHashMap();
+        for (GrowingOrgan visible : (* apexVisibleFundingOrgan:GrowingOrgan, (apexVisibleFundingOrgan.plantNumber==plant.plantNumber) *)) visibleOwners.put(visible,Boolean.TRUE);
+        ArrayList ordered=new ArrayList();
+        for (ApexService apex : (* apexFundingCandidate:ApexService, (apexFundingCandidate.plantNumber==plant.plantNumber) *)) ordered.add(apex);
+        java.util.Collections.sort(ordered,new java.util.Comparator() {
+            public int compare(Object x,Object y) {
+                long a=((ApexService)x).getId(), b=((ApexService)y).getId();
+                return a<b ? -1 : (a>b ? 1 : 0);
+            }
+        });
+        for (int k=0; k<ordered.size(); k++) {
+            ApexService apex=(ApexService)ordered.get(k);
+            if (!eligible(apex)) { retire(apex,false); continue; }
+            ApexAccount a=account(apex); if (a.retired) continue;
+            a.relayOwner=apex.resolveLiveApexInternodeOwner();
+            if (a.relayOwner==null || a.relayOwner.getId()<=0L)
+                throw new IllegalStateException("Apex funding requires a live canonical parent Internode: apex="+apex.getId()+" rank="+apex.rank+" source="+apex.sourceBudID+" parent="+apex.getStoredParentId());
+            Birth b=prepareBirth(apex);
+            if (!visibleOwners.containsKey(a.relayOwner)) {
+                // A new tip can have a stable ID before typed transport queries
+                // see it. Preserve its event and stock, but request no ghost flux.
+                a.allowance=0.0;a.capacity=0.0;a.preparedStep=step;
+                a.due=a.due || dueWithoutClaim(apex);
+                continue;
+            }
+            Double returned=(Double)book.returned.get(a.relayOwner);
+            if (returned!=null) {
+                double take=Math.min(returned.doubleValue(),Math.max(0.0,b.cost-a.nsc));
+                a.nsc+=take; book.returned.put(a.relayOwner,Double.valueOf(returned.doubleValue()-take));
+            }
+            a.allowance=Math.max(0.0,b.cost-a.nsc);
+            a.capacity=b.cost*increment(apex)/cadence(apex);
+            a.due=a.due || dueWithoutClaim(apex);
+            a.preparedStep=step;
+            ArrayList attached=(ArrayList)relayAccounts.get(a.relayOwner);
+            if (attached==null) {attached=new ArrayList();relayAccounts.put(a.relayOwner,attached);}
+            attached.add(a);
+            if (book.marginOwner==null && a.capacity>0.0 && a.allowance>0.0) book.marginOwner=a.relayOwner;
+        }
+        if (book.marginOwner!=null) {
+            double scale=0.0;
+            for (GrowingOrgan source : (* apexSettlementScale:GrowingOrgan, (apexSettlementScale.plantNumber==plant.plantNumber) *))
+                scale+=Math.abs(source.loading_PT)+Math.abs(source.maintenanceDM_PT)+Math.abs(source.structureDM_PRI_PT)+Math.abs(source.reserveDM_PT);
+            book.numericalMargin=Math.max(1e-9,8.0*Math.ulp((float)scale));
+        }
+    }
+    public static double relayNumericalMargin(GrowingOrgan organ) {
+        if (!passivePhytomerBirth || !(organ instanceof Internode)) return 0.0;
+        ArrayList attached=(ArrayList)relayAccounts.get(organ);
+        if (attached==null || attached.size()==0) return 0.0;
+        Ledger book=ledger(((ApexAccount)attached.get(0)).plant);
+        return book.relayEnabled && book.marginOwner==organ ? book.numericalMargin : 0.0;
+    }
+    private static double uptake(ApexAccount a,double sugar) {
+        if (a.retired || a.preparedStep!=step || !ledger(a.plant).relayEnabled || sugar<=0.0) return 0.0;
+        double response=sugar/(Math.max(1e-15,KM_MTNCE)+sugar);
+        return Math.min(a.allowance,a.capacity*response);
+    }
+    /** Pure trial flux. Parent retains none of this dedicated allocation. */
+    public static double relayUptake(GrowingOrgan parent,double sugar) {
+        if (!passivePhytomerBirth || !(parent instanceof Internode)) return 0.0;
+        double result=0.0;
+        ArrayList attached=(ArrayList)relayAccounts.get(parent);
+        if (attached==null) return 0.0;
+        for (int k=0;k<attached.size();k++) result+=uptake((ApexAccount)attached.get(k),sugar);
+        return result;
+    }
+    /** d(mg C)/dPhi for the capped relay response at a transport linearization. */
+    public static double relayDerivativePhi(GrowingOrgan parent,double phi) {
+        if (!passivePhytomerBirth || phi<=0.0 || !(parent instanceof Internode)) return 0.0;
+        double sugar=carbonTransport.sugarFromCp(phi), result=0.0;
+        ArrayList attached=(ArrayList)relayAccounts.get(parent);
+        if (attached==null) return 0.0;
+        for (int k=0;k<attached.size();k++) {
+            ApexAccount a=(ApexAccount)attached.get(k);
+            if (a.preparedStep!=step || a.retired || !ledger(a.plant).relayEnabled) continue;
+            if (a.capacity*sugar/(Math.max(1e-15,KM_MTNCE)+sugar)>=a.allowance) continue;
+            result+=a.capacity*carbonTransport.dSinkUnloading_fromSugar_dcp(phi,Math.max(1e-15,KM_MTNCE));
+        }
+        return result;
+    }
+    public static void recordRelayTaylor(GrowingOrgan parent,double phi) {
+        if (!passivePhytomerBirth) return;
+        double b=relayDerivativePhi(parent,phi);
+        relayTaylor.put(parent,new double[] {relayUptake(parent,carbonTransport.sugarFromCp(phi))-phi*b,b});
+    }
+    public static double relayTaylorResidual(GrowingOrgan parent,double phi) {
+        if (!passivePhytomerBirth) return 0.0;
+        double[] coefficients=(double[])relayTaylor.get(parent);
+        if (coefficients==null) return 0.0;
+        return Math.abs(relayUptake(parent,carbonTransport.sugarFromCp(phi))-coefficients[0]-coefficients[1]*phi);
+    }
+    public static double previousRelay(GrowingOrgan organ) {
+        Double result=(Double)previousRelayFlux.get(organ); return result==null ? 0.0 : result.doubleValue();
+    }
+    /** Restored unloading contains no relay; later snapshots must not subtract it again. */
+    public static void clearPreviousRelay(GrowingOrgan organ) { previousRelayFlux.remove(organ); }
+    /** Check actual source/sink rates before accepting a spatial relay. Floors are not supply. */
+    public static boolean spatialFundingAvailable(PlantBase plant) {
+        return CarbonHourIntegrity.sourceAffordable(plant);
+    }
+    public static void acceptFunding(PlantBase plant) { acceptFunding(plant,plant.sugarConcentration_phloem,false); }
+    public static void acceptFunding(PlantBase plant,double commonSugar,boolean spatial) {
+        if (!passivePhytomerBirth) return;
+        Ledger book=ledger(plant);
+        if (book.allocationStep==step || !book.relayEnabled) return;
+        if(spatial && !CarbonHourIntegrity.sourceAffordable(plant))
+            throw new IllegalStateException("Unfunded spatial settlement before credit");
+        IdentityHashMap acceptedByOwner=new IdentityHashMap();
+        for (int k=0; k<book.accounts.size(); k++) {
+            ApexAccount a=(ApexAccount)book.accounts.get(k);
+            if (a.preparedStep!=step || a.retired) continue;
+            double sugar=spatial ? carbonTransport.sugarFromCp(a.relayOwner.cpt) : commonSugar;
+            double accepted=validAmount(uptake(a,sugar));
+            if (accepted>a.allowance) throw new IllegalStateException("Apex storage allowance exceeded");
+            a.nsc+=accepted; a.imported+=accepted; book.imported+=accepted;
+            Double old=(Double)acceptedByOwner.get(a.relayOwner);
+            acceptedByOwner.put(a.relayOwner,Double.valueOf((old==null ? 0.0 : old.doubleValue())+accepted));
+            if (accepted>0.0) println("[apex-import] step="+step+" plant="+plant.plantNumber+" apex="+a.apex.getId()+" parent="+a.relayOwner.getId()+" acceptedC_mg="+accepted+" stockC_mg="+a.nsc);
+        }
+        // The new accepted rates replace the entire plant's previous relay
+        // history, including parents whose apex advanced or retired this hour.
+        for (java.util.Iterator it=previousRelayFlux.keySet().iterator();it.hasNext();) {
+            GrowingOrgan oldOwner=(GrowingOrgan)it.next();
+            if (oldOwner.plantNumber==plant.plantNumber) it.remove();
+        }
+        for (Object value : acceptedByOwner.entrySet()) {
+            java.util.Map.Entry entry=(java.util.Map.Entry)value;
+            previousRelayFlux.put(entry.getKey(),entry.getValue());
+        }
+        book.allocationStep=step;
+    }
+    public static void rejectFunding(PlantBase plant) {
+        if (passivePhytomerBirth) ledger(plant).relayEnabled=false;
+    }
+    public static boolean funded(ApexService apex) {
+        requireFundingPolicy();
+        if (!passivePhytomerBirth) return true;
+        Birth b=birth(apex); ApexAccount a=(ApexAccount)apexAccounts.get(apex);
+        return b!=null && !b.committed && b.rank==apex.rank && a!=null && !a.retired && a.nsc>=b.cost;
+    }
+    public static void commit(ApexService apex) {
+        requireFundedBirthForEmission(apex);
+        if (!passivePhytomerBirth) return;
+        Birth b=birth(apex); ApexAccount a=account(apex);
+        if (!funded(apex)) throw new IllegalStateException("Unfunded apex birth");
+        double sc=0.0,nc=0.0,leafMass=0.0;
+        for (int k=0; k<b.leaves.size(); k++) leafMass+=((Leaf)b.leaves.get(k)).biomass;
+        if (b.internode!=null && apex instanceof ApexApple) b.internode.syncAnnualInternodeBiomassForBirthLeafTotal(leafMass);
+        for (int k=0; k<b.components.size(); k++) {
+            GrowingOrgan organ=(GrowingOrgan)b.components.get(k); double weight=((Double)b.weights.get(k)).doubleValue();
+            sc+=weight*retainedStructure(organ); nc+=weight*retainedNSC(organ);
+        }
+        if (Math.abs(sc-b.structure)>1e-9 || Math.abs(nc-b.nsc)>1e-9)
+            throw new IllegalStateException("Birth initialization differs from funded complete package");
+        for (int k=0; k<b.components.size(); k++) {
+            GrowingOrgan organ=(GrowingOrgan)b.components.get(k);
+            if (!(organ instanceof FruitService)) organ.carbon_total=organ.carbon_structure+organ.carbon_nonStructure;
+            if (organ instanceof Flower) ((Flower)organ).initialCarbonTotal=organ.carbon_total;
+        }
+        a.nsc-=b.cost; a.due=false; b.committed=true; b.commitStep=step;
+        Ledger book=ledger(a.plant); book.constructionRespiration+=b.respiration;
+        if (book.respirationStep!=step) {book.stepRespiration=0.0;book.respirationStep=step;}
+        book.stepRespiration+=b.respiration;
+        if (apex instanceof ApexGrapevine && useTrophicCompetition) apex.shouldProducePhytomer=false;
+        a.plant.carbon_total-=b.respiration; a.plant.growthCost+=b.respiration;
+        // Apple daily accounting is accumulated in updates(), before develop().
+        // Include this later construction cost exactly once in the same day.
+        if (apex instanceof ApexApple) {
+            try { a.plant.dailyGrowthCostAccum+=b.respiration; }
+            catch (NoSuchFieldError legacyDailyAccounting) { /* Exact apex ledger remains authoritative. */ }
+        }
+        println("[phytomer-birth] step="+step+" plant="+a.plant.plantNumber+" apex="+apex.getId()+" rank="+b.rank+" initialC_mg="+(sc+nc)+" constructionDebitC_mg="+b.cost+" respirationC_mg="+b.respiration+" remainingStockC_mg="+a.nsc);
+    }
+    /** Return NSC to a finite local reserve account, or record physically removed C. */
+    public static void retire(ApexService apex,boolean removed) {
+        if (!passivePhytomerBirth) return;
+        ApexAccount a=(ApexAccount)apexAccounts.get(apex);
+        if (a==null || a.retired) return;
+        Ledger book=ledger(a.plant);
+        Internode parent=a.relayOwner;
+        if (parent==null && apex.getId()>0L) parent=apex.resolveLiveApexInternodeOwner();
+        if (!removed && parent!=null && parent.getId()>0L) {
+            Double old=(Double)book.returned.get(parent);
+            book.returned.put(parent,Double.valueOf((old==null ? 0.0 : old.doubleValue())+a.nsc));
+        } else book.removedCarbon+=a.nsc;
+        println("[apex-retire] step="+step+" apex="+apex.getId()+" C_mg="+a.nsc+" destination="+(!removed && parent!=null && parent.getId()>0L ? "local-reserve" : "removal-ledger"));
+        a.nsc=0.0; a.retired=true; a.capacity=0.0; a.allowance=0.0;
+    }
+    public static void passToSuccessors(ApexService parent,ArrayList children) {
+        if (!passivePhytomerBirth) return;
+        ApexAccount a=account(parent);
+        if (children==null || children.size()==0) {retire(parent,false);return;}
+        for (int k=0; k<children.size(); k++) {
+            double share=a.nsc/(children.size()-k);
+            account((ApexService)children.get(k)).nsc+=share; a.nsc-=share;
+        }
+        retire(parent,false);
+    }
+    public static void reconcileRemoved() {
+        if (!passivePhytomerBirth) return;
+        // A bud can be replaced by its apex during the preceding graph flush.
+        // Transfer its finite opening inventory before classifying removed buds.
+        for (ApexService live : (* apexOpeningSuccessor:ApexService *)) {
+            PlantBase pb=live.getPlantBase();
+            if (pb!=null && ledger(pb).stocks.containsKey(Long.valueOf(sourceBudId(live)))) account(live);
+        }
+        for (Object value : apexAccounts.values()) {
+            ApexAccount a=(ApexAccount)value;
+            if (!a.retired && a.apex.getId()<=0L) retire(a.apex,true);
+        }
+        for (Object value : ledgers.values()) {
+            Ledger book=(Ledger)value;
+            for (Object entry : book.stocks.values()) {
+                Stock s=(Stock)entry;
+                if (!s.used && s.bud!=null && s.bud.getId()<=0L) {book.removedCarbon+=s.nsc;s.nsc=0.0;s.used=true;}
+            }
+            for (Object entry : book.returned.entrySet()) {
+                java.util.Map.Entry e=(java.util.Map.Entry)entry;
+                if (((Internode)e.getKey()).getId()<=0L) {book.removedCarbon+=((Double)e.getValue()).doubleValue();e.setValue(Double.valueOf(0.0));}
+            }
+        }
+    }
+}
+
 
 /**
  * Apple dynamic-growth rewrite stage.
@@ -55,6 +655,70 @@ import java.util.ArrayList;
 public class DevelopApple extends DevelopService {
 	/** Keep deserialization compatibility with previously saved graphs. */
 	private static final long serialVersionUID = -1849543602051133894L;
+	/** Explicit owners captured at production, before GroIMP assigns new node IDs. */
+	private static transient IdentityHashMap pendingAppleOrganOwners = new IdentityHashMap();
+	private static transient IdentityHashMap pendingAppleOrganOrigins = new IdentityHashMap();
+	private static transient IdentityHashMap pendingAppleOrganRanks = new IdentityHashMap();
+	private static transient IdentityHashMap pendingAppleApexTips = new IdentityHashMap();
+
+	/** Prepare the actual emergence objects once; the production emits these same objects. */
+	public static PassivePhytomerCarbon.Birth prepareCarbonBirth(ApexApple apex, PassivePhytomerCarbon.Stock stock) {
+		PassivePhytomerCarbon.requireFundingPolicy();
+		Internode internode = null;
+		if (!apex.shouldProduceFlower) {
+			internode = new Internode(); internode.initiate_apex(apex);
+			double[][] profile = "bourseShoot".equals(apex.shootType) ? bourseInternodeProfile : vegShootInternodeProfile;
+			if (hasOrganSizeInput() && profile != null)
+				Organ.applyInternodeTargetLengthAtInit(internode,
+					Math.max(0.001, Organ.actualToPotentialSize(Organ.profileValueAtRank(profile, apex.rank))));
+		}
+		Petiole petiole = new Petiole(); petiole.initiate_apex(apex);
+		double[][] petioleProfile = apex.shouldProduceFlower ? rosettePetioleProfile
+			: ("bourseShoot".equals(apex.shootType) ? boursePetioleProfile : vegShootPetioleProfile);
+		double[][] lengthProfile = apex.shouldProduceFlower ? rosetteLeafLengthProfile
+			: ("bourseShoot".equals(apex.shootType) ? bourseLeafLengthProfile : vegShootLeafLengthProfile);
+		double potentialLength = Double.NaN;
+		if (hasOrganSizeInput() && lengthProfile != null)
+			potentialLength = Organ.actualToPotentialSize(Organ.profileValueAtRank(lengthProfile, apex.rank));
+		double targetLength = resolvePotentialPetioleLength(hasOrganSizeInput() ? petioleProfile : null,
+			apex.rank, potentialLength, petiole.fpetio);
+		if (!Double.isNaN(targetLength) && !Double.isInfinite(targetLength) && targetLength > 0.0)
+			Organ.applyPetioleTargetLengthAtInit(petiole, targetLength);
+		int facets = leafShape.polyleaf[0].length;
+		GrowingOrgan[] organs = new GrowingOrgan[facets + (internode == null ? 1 : 2)];
+		int index = 0;
+		if (internode != null) organs[index++] = internode;
+		organs[index++] = petiole;
+		ArrayList leaves = new ArrayList();
+		for (int facet = 0; facet < facets; facet++) {
+			Leaf leaf = new Leaf(); leaf.initiate_apex(apex);
+			organs[index++] = leaf; leaves.add(leaf);
+		}
+		if (internode != null) {
+			double leafBiomass = 0.0;
+			for (int k = 0; k < leaves.size(); k++) leafBiomass += ((Leaf)leaves.get(k)).biomass;
+			internode.syncAnnualInternodeBiomassForBirthLeafTotal(leafBiomass);
+		}
+		PassivePhytomerCarbon.Birth result = new PassivePhytomerCarbon.Birth(apex, stock, organs);
+		result.internode = internode; result.petiole = petiole; result.leaves = leaves;
+		return result;
+	}
+	public static Internode birthInternode(ApexService apex) {
+		PassivePhytomerCarbon.requireFundedBirthForEmission(apex);
+		return passivePhytomerBirth ? PassivePhytomerCarbon.birth(apex).internode : new Internode();
+	}
+	public static Petiole birthPetiole(ApexService apex) {
+		PassivePhytomerCarbon.requireFundedBirthForEmission(apex);
+		return passivePhytomerBirth ? PassivePhytomerCarbon.birth(apex).petiole : new Petiole();
+	}
+	public static FruitService birthBunch(ApexService apex) {
+		PassivePhytomerCarbon.requireFundedBirthForEmission(apex);
+        return passivePhytomerBirth ? PassivePhytomerCarbon.birth(apex).bunch : main.FRUIT_CREATOR.createFruit();
+    }
+	public static Leaf birthLeaf(ApexService apex, int facet) {
+		PassivePhytomerCarbon.requireFundedBirthForEmission(apex);
+		return passivePhytomerBirth ? (Leaf) PassivePhytomerCarbon.birth(apex).leaves.get(facet) : new Leaf();
+	}
 
 
 
@@ -62,6 +726,13 @@ public class DevelopApple extends DevelopService {
 	/** Main apple develop pass; see class-level workflow summary for stage ordering. */
 	public void develop() {
 		boolean newShootAppeared = false;
+		verifyPendingFlowerRemovalDiagnostics();
+		activatePendingFruitsAtInputEvent();
+		if (outputAppleDevelopmentDiagnostics && hourOfDay == 0) appendAppleLifecycleSummary();
+		pendingAppleOrganOwners.clear();
+		pendingAppleOrganOrigins.clear();
+		pendingAppleOrganRanks.clear();
+		pendingAppleApexTips.clear();
 		resetLateralAttachClaimCacheIfNeeded();
 		reportAppleIdempotencyStatsIfDebug();
 		[
@@ -150,6 +821,7 @@ public class DevelopApple extends DevelopService {
 						a.shouldProducePhytomer() == true &&
 						a.rank <= ((a instanceof ApexApple) ? ((ApexApple)a).floralRosetteLeafCount : 5)) ==>
 			{
+				Petiole preparedPetiole = birthPetiole(a);
 				ShootBase sb1 = first((* s:ShootBase, (s.isBaseOf(a)) *));
 				// Keep raw collections here; RGG action blocks do not parse generic declarations reliably.
 				ArrayList bourseApexes = new ArrayList();
@@ -299,9 +971,10 @@ public class DevelopApple extends DevelopService {
 					float rosetteRollDeg = JMidrib.sampleLeafRollDeg();
 				}
 				// keep the original rosette placement style, but emit one rosette leaf per phytomer event
-				RH(rosetteRankIndex0 * rH) RL(rL) pt:Petiole
+				RH(rosetteRankIndex0 * rH) RL(rL) pt:preparedPetiole
 				{
-					pt.initiate_apex(a);
+					if (!passivePhytomerBirth) pt.initiate_apex(a);
+					bindDynamicApplePetiole(pt, resolveDynamicAppleInternodeOwner(a), a, "rosette");
 					pt.rank = leafRank;
 					double rosetteShortAxisTarget_m = resolvePotentialPetioleLength(rosettePetioleProfile, profileIndex0 + 1, potentialLeafLength_m, pt.fpetio);
 					if (!(Double.isNaN(rosetteShortAxisTarget_m) || rosetteShortAxisTarget_m <= 0.0)) {
@@ -310,15 +983,18 @@ public class DevelopApple extends DevelopService {
 				}
 				jm:JMidrib(0.0)
 				for (int m = 0; m < leafShape.polyleaf[0].length; m++) (
-					[lf:Leaf]
+					{ Leaf preparedLeaf = birthLeaf(a, m); }
+				[lf:preparedLeaf]
 					{
-						lf.initiate_apex(a);
+						if (!passivePhytomerBirth) lf.initiate_apex(a); else {lf.calcLeafRH(); lf.TT_birth=lf.getPlantBase().ageGdd;}
+						bindDynamicAppleLeaf(lf, resolveDynamicAppleInternodeOwner(a), a, "rosette");
 							lf.fid = m;
 							lf.organType = "rosetteLeaf";
 							lf.markFastEarlyExpansionLeaf("rosette");
 							lf.rank = leafRank;
 							lf.rosetteRankIndex = profileIndex0;
 							lf.rosetteLeafCount = nRosetteLeaf;
+							lf.initializePPFDHistoryFromPrecedingLeaf();
 						if (hasOrganSizeInput() && rosetteLeafProfile != null) {
 							lf.rosetteRankScale = Organ.actualToPotentialSize(1.0);
 						}
@@ -360,7 +1036,8 @@ public class DevelopApple extends DevelopService {
 			}
 			if (flowerAppearanceNow && flowerCreator != null) (
 				for (int i = 0; i < flowerCount; i++) (
-					{flower = flowerCreator.createFlower();}
+					{PassivePhytomerCarbon.requireFundedBirthForEmission(a);
+                        flower = passivePhytomerBirth ? (Flower)PassivePhytomerCarbon.birth(a).flowers.get(i) : flowerCreator.createFlower();}
 					[ f:flower {
 						f.initiate(a, flowerColor, i*irandom(69,85), flowerRL);
 						configureMixedBudFlowerFromApex(f, a, i == 0);
@@ -375,6 +1052,7 @@ public class DevelopApple extends DevelopService {
 			{
 				if (a instanceof ApexApple) {
 					// Block same-step recursive derive() from letting one apex emit twice in one external pass.
+					PassivePhytomerCarbon.commit(a);
 					((ApexApple) a).markPhytomerProducedThisStep();
 				}
 				a.increment();
@@ -388,7 +1066,9 @@ public class DevelopApple extends DevelopService {
 					// floral apex remains eligible on later steps and can emit a duplicate leaf at this rank.
 					if (a instanceof ApexApple) {
 						// Block same-step recursive derive() from letting one apex emit twice in one external pass.
-						((ApexApple) a).markPhytomerProducedThisStep();
+						PassivePhytomerCarbon.commit(a);
+                        PassivePhytomerCarbon.passToSuccessors(a,bourseApexes);
+					((ApexApple) a).markPhytomerProducedThisStep();
 					}
 					a.increment();
 					derive();
@@ -431,6 +1111,8 @@ public class DevelopApple extends DevelopService {
 						a.shouldProducePhytomer() == true && 
 						a.shouldProduceFlower == false) ==>
 		{	
+			Internode preparedInternode = birthInternode(a);
+			Petiole preparedPetiole = birthPetiole(a);
 			ShootBase sb1 = first((* s:ShootBase, (s.isBaseOf(a)) *));			
 		}
 			if (sb1 == null) (
@@ -458,9 +1140,10 @@ public class DevelopApple extends DevelopService {
 				}
 			) 	
 			RH(phyllotaxis) 
-			i:Internode jt:Joint {
+			i:preparedInternode jt:Joint {
 			if (printFlag || debug) println("new internode");
-			i.initiate_apex(a);
+			if (!passivePhytomerBirth) i.initiate_apex(a);
+			bindDynamicAppleInternode(i, a);
 		if (hasOrganSizeInput() && "bourseShoot".equals(a.shootType) && bourseInternodeProfile != null) {
 			double actualI = Organ.profileValueAtRank(bourseInternodeProfile, a.rank);
 			double potI = Organ.actualToPotentialSize(actualI);
@@ -586,10 +1269,11 @@ public class DevelopApple extends DevelopService {
 			  	}
 			  }
 			}
-		RU(-petDecl) AdjustLU pt:Petiole
+		RU(-petDecl) AdjustLU pt:preparedPetiole
 		//AdjustLU make the rotated local x-axis (the turtle's left axis) is horizontal
 		{
-			pt.initiate_apex(a);
+			if (!passivePhytomerBirth) pt.initiate_apex(a);
+			bindDynamicApplePetiole(pt, i, a, "phytomer");
 			pt.rank = a.rank;
 			double potentialPetioleLength_m = resolvePotentialPetioleLength(petioleProfile, a.rank, potentialLeafLength_m, pt.fpetio);
 			if (!(Double.isNaN(potentialPetioleLength_m) || Double.isInfinite(potentialPetioleLength_m) || potentialPetioleLength_m <= 0.0)) {
@@ -602,20 +1286,28 @@ public class DevelopApple extends DevelopService {
 		jm:JMidrib(JMidrib.calcLeafDeclination(pt.rank, pt.order, 0.1))
 		
 		for (int m = 0; m < leafShape.polyleaf[0].length; m++) (
-				[lf:Leaf]
+				{ Leaf preparedLeaf = birthLeaf(a, m); }
+				[lf:preparedLeaf]
 					{
 						if (printFlag || debug) println("new leaf");
-							lf.initiate_apex(a);
+							if (!passivePhytomerBirth) lf.initiate_apex(a); else {lf.calcLeafRH(); lf.TT_birth=lf.getPlantBase().ageGdd;}
+							bindDynamicAppleLeaf(lf, i, a, "phytomer");
 						lf.fid = m;
 						lf.rank = pt.rank;
 							if ("bourseShoot".equals(a.shootType)) {
 								lf.organType = "bourseLeaf";
+								lf.appleLeafDevelopmentClass = (a instanceof ApexApple)
+									? ((ApexApple) a).appleDevelopmentClassForRank(a.rank)
+									: "bourseLegacy";
 							} else {
 								lf.organType = "vegetativeLeaf";
+								if (a.rank <= earlyVegetativeLeafCount) {
+									lf.markFastEarlyExpansionLeaf("earlyVegetative");
+								} else {
+									lf.appleLeafDevelopmentClass = "normalVegetative";
+								}
 							}
-							if (a.rank <= earlyVegetativeLeafCount) {
-								lf.markFastEarlyExpansionLeaf("earlyVegetative");
-							}
+							lf.initializePPFDHistoryFromPrecedingLeaf();
 							if (hasOrganSizeInput() && "bourseShoot".equals(a.shootType) && bourseLeafProfile != null) {
 							double actualA = Organ.profileValueAtRank(bourseLeafProfile, a.rank);
 							double actualL = Double.NaN;
@@ -700,7 +1392,8 @@ public class DevelopApple extends DevelopService {
 		{
 			if (a instanceof ApexApple) {
 				// Block same-step recursive derive() from letting one apex emit twice in one external pass.
-				((ApexApple) a).markPhytomerProducedThisStep();
+				PassivePhytomerCarbon.commit(a);
+					((ApexApple) a).markPhytomerProducedThisStep();
 			}
 			a.increment();
 			//if (printFlag) { println("New Phytomer"); }
@@ -717,12 +1410,17 @@ public class DevelopApple extends DevelopService {
 			if (floweredNow && outputAppleDevelopmentDiagnostics) {
 				appendFlowerTimingDebug("bloom", f, resolveMixedBudFlowerSourceApex(f));
 			}
+			if (outputAppleDevelopmentDiagnostics && hourOfDay == 0 && !f.convertedToFruit) {
+				appendFlowerTimingDebug("growthDaily", f, resolveMixedBudFlowerSourceApex(f));
+			}
 		}
 		
 		
 		f:Flower,(f.shouldProduceFruit()) ==> 
 					[	
 								{
+									// Mark before graph work so a still-queued rewrite cannot convert this flower again.
+									f.convertedToFruit = true;
 									if (outputAppleDevelopmentDiagnostics) {
 										appendFlowerTimingDebug("fruitConversion", f, resolveMixedBudFlowerSourceApex(f));
 									}
@@ -734,18 +1432,56 @@ public class DevelopApple extends DevelopService {
 											+ " ageDAtFlowering=" + f.ageDAtFlowering
 											+ " daysAfterBloom=" + (f.ageD - f.ageDAtFlowering)
 											+ " threshold=" + f.fruitingDaysAfterBloom
+											+ " fruitingTimeMode=" + f.fruitingTimeMode
+											+ " thermalDaysAfterBloom=" + f.thermalDaysAfterBloom()
+											+ " thermalThreshold=" + f.fruitingThermalDaysAfterBloom
 											+ " biomass=" + f.biomass
 											+ " freshWeight=" + f.freshWeight);
 									}
-									PlantBase pb = first((* p:PlantBase, (p.plantNumber == f.plantNumber)*));	
-								Internode itn = first((*f (<--)+ i:Internode, (i.ID > 1)*));
-									if ((pb == null || itn == null) && (printFlag || debug)) {
-										println("[flower-to-fruit] skipped"
-											+ " flowerId=" + f.getId()
-											+ " plant=" + f.plantNumber
-											+ " pbNull=" + (pb == null)
-											+ " internodeNull=" + (itn == null));
+								PlantBase pb = first((* p:PlantBase, (p.plantNumber == f.plantNumber)*));
+								Internode itn = null;
+								if (f.parentID > 0L) {
+									Organ storedFlowerOwner = null;
+									try {
+										storedFlowerOwner = f.getParent();
+									} catch (RuntimeException e) {
+										// A positive but unresolved stored ID is rejected below; do not guess another owner.
 									}
+									if (storedFlowerOwner instanceof Internode) {
+										itn = (Internode) storedFlowerOwner;
+									} else {
+										throw new IllegalStateException("invalid stored Internode owner for Apple Flower id="
+											+ f.getId() + " parentID=" + f.parentID
+											+ " plantNumber=" + f.plantNumber);
+									}
+								} else {
+									// Defensive recovery for legacy flowers; new Apple flowers bind from their source apex.
+									itn = first((*f (<--)+ i:Internode, (i.ID > 1)*));
+									if (itn != null) f.storeReproductiveInternodeOwner(itn, itn.plantBaseID);
+								}
+								if (pb == null || itn == null) {
+									throw new IllegalStateException("unresolved Apple Flower-to-Fruit owner: flowerId="
+										+ f.getId() + " parentID=" + f.parentID
+										+ " plantNumber=" + f.plantNumber
+										+ " plantBaseMissing=" + (pb == null)
+										+ " internodeOwnerMissing=" + (itn == null));
+								}
+								int flowerRegistryCountBefore = itn.getChildFlowerCount();
+								boolean flowerWasRegistered = itn.hasChildFlowerId(f.getId());
+								f.unregisterReproductiveInternodeOwner();
+								int flowerRegistryCountAfter = itn.getChildFlowerCount();
+								f.recordRemovalDiagnostic("Flower", flowerRegistryCountBefore, flowerRegistryCountAfter);
+								if (outputAppleDevelopmentDiagnostics) {
+									println("[organ-lifetime][before-removal] type=Flower"
+										+ " id=" + f.getId()
+										+ " nodeID=" + f.nodeID
+										+ " parentID=" + f.parentID
+										+ " plantBaseID=" + f.plantBaseID
+										+ " queryCount=" + count((* Flower *))
+										+ " registeredBefore=" + flowerWasRegistered
+										+ " registryCountBefore=" + flowerRegistryCountBefore
+										+ " registryCountAfter=" + flowerRegistryCountAfter);
+								}
 								
 							}
 							//adding fruit to the graph
@@ -754,6 +1490,28 @@ public class DevelopApple extends DevelopService {
 									b:main.FRUIT_CREATOR.createFruit(FruitService.originalParametersFactory, FruitService.DELTA)
 									{
 										b.initiate_pb(pb, itn); 
+										if (f.parentID != itn.getId() || f.plantBaseID != pb.getId()
+												|| f.plantNumber != itn.plantNumber
+												|| b.parentID != itn.getId() || b.plantBaseID != pb.getId()
+												|| b.plantNumber != itn.plantNumber) {
+											throw new IllegalStateException("Apple Flower-to-Fruit owner mismatch: flowerId="
+												+ f.getId() + " flowerParentID=" + f.parentID
+												+ " fruitId=" + b.getId() + " fruitParentID=" + b.parentID
+												+ " ownerInternodeId=" + itn.getId()
+												+ " plantBaseID=" + pb.getId()
+												+ " flowerPlant=" + f.plantNumber + " fruitPlant=" + b.plantNumber
+												+ " ownerPlant=" + itn.plantNumber);
+										}
+										if (printFlag || debug) {
+											println("[flower-to-fruit][ownership] flowerId=" + f.getId()
+												+ " fruitId=" + b.getId()
+												+ " internodeId=" + itn.getId()
+												+ " flowerParentID=" + f.parentID
+												+ " fruitParentID=" + b.parentID
+												+ " plantBaseID=" + pb.getId()
+												+ " plantNumber=" + b.plantNumber);
+										}
+										initializeConvertedAppleFruit(f, b);
 										if (outputAppleDevelopmentDiagnostics) {
 											appendFlowerToFruitDebug(f, b, pb, itn);
 										}
@@ -763,7 +1521,7 @@ public class DevelopApple extends DevelopService {
 					]//closing adding fruits
 				;
 		
-	 
+
 		/**
 		 * Conservative duplicate-apex cleanup.
 		 *
@@ -815,7 +1573,7 @@ public class DevelopApple extends DevelopService {
 		 * <p>Structural effect: delete the apex node without creating replacement
 		 * topology.</p>
 		 */
-		a:ApexService, (useStaticArc == false && a.shouldTerminate() == true) ==> ;
+		a:ApexService, (useStaticArc == false && a.shouldTerminate() == true) ==> {PassivePhytomerCarbon.retire(a,false);};
 		
 		// shed flower/fruit
 		//b:FruitService, (b.shouldFall()) ==> cut;
@@ -844,7 +1602,11 @@ public class DevelopApple extends DevelopService {
 			pb.updateOrder();
 		}
 
-		syncInternode:Internode, (newShootAppeared == true) ::>
+		// Funded WC internodes already receive paid growth in updates(). Reapplying
+		// initialization here would reset old SC/NSC pools whenever a new leaf is
+		// born. New components are initialized and paid by the prepared birth.
+		syncInternode:Internode, (newShootAppeared == true && !initialConditions.requiresFundedPhytomerBirth()
+			&& !PassivePhytomerCarbon.isPreparedInternode(syncInternode)) ::>
 		{
 			syncInternode.syncAnnualInternodeBiomassFromLocalOrNearbyLeaf();
 		}
@@ -855,7 +1617,9 @@ public class DevelopApple extends DevelopService {
 		// ignore
 		temp ==> temp;
 
-	]}
+	]
+	finalizeDynamicAppleOwnership();
+	}
 	
 	
 	
@@ -878,7 +1642,67 @@ public class DevelopApple extends DevelopService {
 	
 	
 	
-	
+
+	static void verifyPendingFlowerRemovalDiagnostics() {
+		if (!outputAppleDevelopmentDiagnostics) return;
+		java.util.List records = Organ.takeRemovalDiagnostics("Flower");
+		int removedCount = 0;
+		for (int i = 0; i < records.size(); i++) {
+			Object[] record = (Object[]) records.get(i);
+			Organ oldFlower = (Organ) record[0];
+			long oldId = ((Long) record[2]).longValue();
+			long storedNodeId = ((Long) record[3]).longValue();
+			long parentId = ((Long) record[4]).longValue();
+			int scheduledStep = ((Integer) record[8]).intValue();
+			Object resolved = graph().getNodeForId(oldId);
+			boolean queryVisible = false;
+			for (Flower liveFlower : (* Flower *)) {
+				if (liveFlower == oldFlower || liveFlower.getId() == oldId) queryVisible = true;
+			}
+			Object ownerObject = graph().getNodeForId(parentId);
+			boolean registryContainsOldId = (ownerObject instanceof Internode)
+				&& ((Internode) ownerObject).hasChildFlowerId(oldId);
+			if (oldFlower.getId() != -2L) {
+				println("[organ-lifetime][pending-removal] type=Flower"
+					+ " oldId=" + oldId
+					+ " scheduledStep=" + scheduledStep
+					+ " currentStep=" + step
+					+ " queryVisible=" + queryVisible
+					+ " idResolved=" + (resolved != null)
+					+ " registryContainsOldId=" + registryContainsOldId);
+				if (registryContainsOldId || step - scheduledStep > 12) {
+					throw new IllegalStateException("queued Flower removal did not remain bounded for oldId=" + oldId);
+				}
+				Organ.returnRemovalDiagnostic(record);
+				continue;
+			}
+			println("[organ-lifetime][after-removal] type=Flower"
+				+ " oldId=" + oldId
+				+ " oldReferenceId=" + oldFlower.getId()
+				+ " storedNodeID=" + storedNodeId
+				+ " queryVisible=" + queryVisible
+				+ " idResolved=" + (resolved != null)
+				+ " registryContainsOldId=" + registryContainsOldId
+				+ " queryCount=" + count((* Flower *)));
+			if (oldId <= 0L || storedNodeId != oldId
+					|| resolved != null || queryVisible || registryContainsOldId) {
+				throw new IllegalStateException("Flower removal lifetime invariant failed for oldId=" + oldId);
+			}
+			removedCount++;
+		}
+		if (removedCount > 0) {
+			System.gc();
+			Runtime runtime = Runtime.getRuntime();
+			long usedHeapBytes = runtime.totalMemory() - runtime.freeMemory();
+			println("[organ-lifetime][heap] phase=afterFlowerRemoval"
+				+ " step=" + step
+				+ " usedHeapBytes=" + usedHeapBytes
+				+ " liveFlowerCount=" + count((* Flower *))
+				+ " liveFruitCount=" + count((* FruitService *))
+				+ " pendingObjectReferences=" + Organ.getRemovalDiagnosticCount("Flower"));
+		}
+	}
+
 	/**
 	 * Helper functions used by the develop-stage rewrite rules.
 	 *
@@ -1068,8 +1892,10 @@ public class DevelopApple extends DevelopService {
 		 * For mixed buds, tm records the source-apex thermal threshold from bud burst.
 		 * Local Flower.age is not used to decide bloom for mixed buds.
 		 */
-		f.tm = floweringTD;
+		f.tm = floweringTD + f.resolvedPeakAfterBloomTD();
 		f.te = floweringTD + f.fruitingTD;
+		// Potential growth runs on the same since-bud-burst thermal scale as tm/te.
+		f.alignGrowthClockToBudBurst(aa.thermalTimeSinceBudBurst());
 		f.sourceApexThermalSinceBudBurst = aa.thermalTimeSinceBudBurst();
 		f.sourceApexDaysSinceBudBurst = aa.daysSinceBudBurst();
 		f.mixedBudBloomDelayAfterAppearance = floweringTD;
@@ -1087,7 +1913,13 @@ public class DevelopApple extends DevelopService {
 		if (f == null) return;
 		if (!f.bloomControlledByApexBudBurst) return;
 		ApexApple aa = resolveMixedBudFlowerSourceApex(f);
-		if (aa == null) return;
+		if (aa == null) {
+			// The floral apex terminates soon after the cluster appears. Continue its
+			// since-bud-burst thermal clock from the flower's aligned clock (same
+			// Wang-Engel thermal days) so bloom is not frozen below its threshold.
+			f.sourceApexThermalSinceBudBurst = Math.max(f.sourceApexThermalSinceBudBurst, f.growthClock());
+			return;
+		}
 		f.sourceApexThermalSinceBudBurst = aa.thermalTimeSinceBudBurst();
 		f.sourceApexDaysSinceBudBurst = aa.daysSinceBudBurst();
 		f.sourceApexAppearanceAge = aa.mixedBudFlowerAppearanceAge;
@@ -1128,7 +1960,50 @@ public class DevelopApple extends DevelopService {
 		row.ageDAtFlowering = (f != null) ? f.ageDAtFlowering : Double.NaN;
 		row.daysAfterBloom = (f != null) ? f.ageD - f.ageDAtFlowering : Double.NaN;
 		row.fruitingDaysAfterBloom = (f != null) ? f.fruitingDaysAfterBloom : Double.NaN;
+		row.orchardDAFB = currentOrchardDAFBOrNaN();
+		if (f != null) {
+			row.growthClock = f.growthClock();
+			row.growthClockOffset = f.growthClockOffset;
+			row.growthTm = f.tm;
+			row.growthTe = f.te;
+			row.potentialTerminalBiomass = f.potentialTerminalBiomass;
+			row.potentialBiomass = f.potentialBiomass();
+			row.biomass = f.biomass;
+			row.carbonStructure = f.carbon_structure;
+			row.carbonNonStructure = f.carbon_nonStructure;
+			row.potentialGrowthDM = f.potentialGrowthDM;
+			row.potentialCarbonDemand = f.carbonDemandPotential;
+			row.acceptedPhloemGrowthC = f.structureDM;
+			row.selfAssimC = f.flowerSelfAssimC;
+			row.growthRespC = f.growthCost;
+			row.maintRespC = f.maintenanceDM_PT;
+			row.cumAcceptedPhloemC = f.cumAcceptedPhloemC;
+			row.cumSelfAssimC = f.cumSelfAssimC;
+			row.cumGrowthRespC = f.cumGrowthRespC;
+			row.cumMaintRespC = f.cumMaintRespC;
+			row.cumMaintSuppliedC = f.cumMaintSuppliedC;
+			row.carbonClosureResidual = f.flowerCarbonClosureResidual();
+			row.convertedToFruit = f.convertedToFruit;
+			row.dropped = f.dropped;
+		}
+		row.fruitingTimeMode = (f != null) ? f.fruitingTimeMode : "";
+		row.ageTdAtFlowering = (f != null) ? f.ageTdAtFlowering : Double.NaN;
+		row.thermalDaysAfterBloom = (f != null) ? f.thermalDaysAfterBloom() : Double.NaN;
+		row.fruitingThermalDaysAfterBloom = (f != null) ? f.fruitingThermalDaysAfterBloom : Double.NaN;
+		row.orchardThermalAfterFullBloom = orchardThermalAfterFullBloom;
+		fillInitialBudStockDebug(row, recordType, f);
 		DiagnosticTableCoordinator.writeAppleFlowerTiming(row);
+	}
+
+	/**
+	 * Read-only report of the creation-event bud-stock record (mg DM, mg C per event):
+	 * only appearance rows carry it, so bloom/growth/conversion rows never repeat it.
+	 */
+	static void fillInitialBudStockDebug(AppleFlowerTimingDiagnosticOutputData row, String recordType, Flower f) {
+		boolean creationRow = "appearance".equals(recordType) && f != null && f.initialBudStockRecognized;
+		row.initialStockSource = creationRow ? Flower.INITIAL_STOCK_SOURCE_BUD : "";
+		row.initialBudStockTransferDM_mg = creationRow ? f.initialBudStockTransferDM_mg : 0.0;
+		row.initialBudStockTransferC_mg = creationRow ? f.initialBudStockTransferC_mg : 0.0;
 	}
 
 	static void appendMixedBudDebug(Leaf lf, ApexService a, String budType,
@@ -1165,6 +2040,264 @@ public class DevelopApple extends DevelopService {
 		DiagnosticTableCoordinator.writeAppleSpurBourse(row);
 	}
 
+	/**
+	 * Daily per-plant lifecycle census (hour 0, diagnostics only): graph organ counts
+	 * by stage next to plant-level aggregates (leafArea m2, biomassFruit mg) for cross-checks.
+	 * Biological fruit count includes pending fruits; active fruits have a running service.
+	 */
+	static void appendAppleLifecycleSummary() {
+		for (PlantBase pb : (* PlantBase *)) {
+			int p = pb.plantNumber;
+			int floralBuds = 0, vegetativeBuds = 0, apices = 0, floralApices = 0, bourseApices = 0;
+			int leaves = 0, flowers = 0, bloomed = 0, dropped = 0, queued = 0;
+			int fruits = 0, pending = 0, active = 0, fromFlowers = 0;
+			double leafAreaOrgans = 0.0, fruitDryOrgans = 0.0, activeFruitDry = 0.0, activeDemand = 0.0;
+			for (BudService b : (* BudService *)) {
+				if (b.plantNumber != p) continue;
+				if (b.budType == 2) floralBuds++; else vegetativeBuds++;
+			}
+			for (ApexService a : (* ApexService *)) {
+				if (a.plantNumber != p) continue;
+				apices++;
+				if (a.shouldProduceFlower) floralApices++;
+				if ("bourseShoot".equals(a.shootType)) bourseApices++;
+			}
+			for (Leaf l : (* Leaf *)) {
+				if (l.plantNumber != p) continue;
+				leaves++;
+				leafAreaOrgans += l.area;
+			}
+			for (Flower f : (* Flower *)) {
+				if (f.plantNumber != p) continue;
+				flowers++;
+				if (f.hasFlowered) bloomed++;
+				if (f.dropped) dropped++;
+				if (f.convertedToFruit) queued++;
+			}
+			for (FruitService b : (* FruitService *)) {
+				if (b.plantNumber != p) continue;
+				fruits++;
+				fruitDryOrgans += b.biomass;
+				if (b.sourceFlowerId > 0L) fromFlowers++;
+				if (b.fruitServicePending) {
+					pending++;
+				} else {
+					active++;
+					activeFruitDry += b.biomass;
+					activeDemand += b.unloading;
+				}
+			}
+			println("[apple-lifecycle] date=" + year + "-" + dayOfYear + " step=" + step
+				+ " plant=" + p + " fieldInstanceId=" + pb.fieldInstanceId
+				+ " orchardDAFB=" + currentOrchardDAFBOrNaN()
+				+ " floralBuds=" + floralBuds + " vegetativeBuds=" + vegetativeBuds
+				+ " apices=" + apices + " floralApices=" + floralApices + " bourseApices=" + bourseApices
+				+ " leaves=" + leaves + " leafArea_m2=" + leafAreaOrgans + " plantLeafArea_m2=" + pb.leafArea
+				+ " flowers=" + flowers + " flowersBloomed=" + bloomed + " flowersDropped=" + dropped
+				+ " flowersConvertedQueued=" + queued
+				+ " fruits=" + fruits + " fruitsFromFlowers=" + fromFlowers
+				+ " fruitsPending=" + pending + " fruitsActive=" + active
+				+ " fruitDry_mg=" + fruitDryOrgans + " plantBiomassFruit_mg=" + pb.biomassFruit
+				+ " meanActiveFruitDry_mg=" + ((active > 0) ? activeFruitDry / active : 0.0)
+				+ " activeFruitCarbonDemand_mgC_h=" + activeDemand);
+		}
+	}
+
+	/* ---------------- Apple fruit initialization (model.options fruitInitialization) ---------------- */
+
+	static boolean isFiniteInit(double v) {
+		return !(Double.isNaN(v) || Double.isInfinite(v));
+	}
+
+	private static transient boolean orchardFullBloomLogged = false;
+
+	/** Current orchard DAFB (d); NaN if the full-bloom reference cannot be resolved. */
+	static double currentOrchardDAFBOrNaN() {
+		try {
+			if (!orchardFullBloomLogged) {
+				orchardFullBloomLogged = true;
+				println("[fruit-init] mode=" + fruitInitializationMode
+					+ " orchardFullBloomDate=" + java.time.LocalDate.ofEpochDay(resolveOrchardFullBloomEpochDay())
+					+ (fruitInitFullBloomDOY > 0 ? " (configured)" : " (derived: START date - FRUIT_AGE_AFTER_FULLBLOOM)")
+					+ " inputStartDAFB=" + fruitInitInputStartDAFB
+					+ " activationTimeMode=" + fruitInitActivationTimeMode
+					+ " inputStartThermalAfterFullBloom=" + fruitInitInputStartThermalAfterFullBloom);
+			}
+			return getOrchardDAFB();
+		} catch (RuntimeException e) {
+			// Diagnostic/legacy safety: an unresolvable calendar must not alter legacy conversion.
+			return Double.NaN;
+		}
+	}
+
+	/** Current simulation time as a fractional epoch day (d). */
+	static double currentEpochDay() {
+		return (double) java.time.LocalDate.ofYearDay(year, dayOfYear).toEpochDay() + hourOfDay / 24.0;
+	}
+
+	static String isoDateFromEpochDay(double epochDay) {
+		if (!isFiniteInit(epochDay)) return "";
+		return java.time.LocalDate.ofEpochDay((long) Math.floor(epochDay + 1.0e-9)).toString();
+	}
+
+	/**
+	 * Flower state transferred at the biological conversion (mg). Only dry mass and
+	 * water are carried; no fruit sugar/acid composition is invented here.
+	 */
+	static FruitService.FruitInitState captureFlowerInitState(Flower f) {
+		FruitService.FruitInitState s = new FruitService.FruitInitState();
+		double dry = f.biomass;
+		double fresh = f.freshWeight;
+		s.dryWeight_mg = dry;
+		s.freshWeight_mg = (isFiniteInit(fresh) && fresh >= dry) ? fresh : dry;
+		s.waterMass_mg = Math.max(0.0, s.freshWeight_mg - dry);
+		s.seedDryWeight_mg = 0.0;
+		s.valid = isFiniteInit(dry) && dry > 0.0;
+		return s;
+	}
+
+	static void markFruitServiceActivated(FruitService b, double orchardDAFB) {
+		b.fruitServicePending = false;
+		b.fruitServiceInitialized = true;
+		b.fruitServiceActivationOrchardDAFB = orchardDAFB;
+		b.fruitServiceActivationAgeD = b.ageD;
+		b.fruitServiceActivationStep = step;
+	}
+
+	/** Prescribed observed state (initial.conditions fruit) with the service clock at inputStartDAFB. */
+	static void applyPrescribedFruitInput(FruitService b, double orchardDAFB) {
+		b.applyFruitInitializationState(b.buildConfiguredInitState());
+		b.setServiceClockDays(fruitInitInputStartDAFB);
+		b.fruitInitSource = "input";
+		markFruitServiceActivated(b, orchardDAFB);
+	}
+
+	/**
+	 * Initialize a fruit created by the Apple Flower -> Fruit rewrite.
+	 * legacy: keep initiate_pb seeding (FRUIT_DRY_WEIGHT, FRUIT_AGE_AFTER_FULLBLOOM), active now.
+	 * fromFlower: transfer flower dry mass/water; service clock = flower-local days after flowering.
+	 * fromInputAtDAFB: before the orchard event hold the flower state with no demand (pending);
+	 * at/after the event apply the observed state once with the clock at inputStartDAFB.
+	 */
+	static void initializeConvertedAppleFruit(Flower f, FruitService b) {
+		b.sourceFlowerId = f.getId();
+		double orchardDAFB = currentOrchardDAFBOrNaN();
+		b.fruitConversionOrchardDAFB = orchardDAFB;
+		double flowerLocalDays = f.ageD - f.ageDAtFlowering;
+		if ("fromFlower".equals(fruitInitializationMode)) {
+			FruitService.FruitInitState s = captureFlowerInitState(f);
+			if (!s.valid) {
+				throw new IllegalStateException("fromFlower: invalid flower dry mass for flowerId="
+					+ f.getId() + " biomass=" + f.biomass);
+			}
+			b.applyFruitInitializationState(s);
+			b.setServiceClockDays(flowerLocalDays);
+			b.fruitInitSource = "flower";
+			markFruitServiceActivated(b, orchardDAFB);
+		} else if ("fromInputAtDAFB".equals(fruitInitializationMode)) {
+			if (orchardInputEventReached(orchardDAFB)) {
+				// Late biological conversion: the observed state keeps its own inputStartDAFB age stamp.
+				applyPrescribedFruitInput(b, orchardDAFB);
+			} else {
+				FruitService.FruitInitState s = captureFlowerInitState(f);
+				if (s.valid) b.applyFruitInitializationState(s);
+				b.setServiceClockDays(flowerLocalDays);
+				b.fruitInitSource = "flowerPending";
+				b.fruitServicePending = true;
+			}
+		} else {
+			b.fruitInitSource = "legacyInput";
+			b.fruitServiceInitialized = true;
+			b.fruitServiceActivationOrchardDAFB = orchardDAFB;
+			b.fruitServiceActivationAgeD = b.ageD;
+			b.fruitServiceActivationStep = step;
+		}
+        // Detached initialization/composition fixtures have no plant-hour ledger.
+        if(f.getId()>0L) {
+            // Dry mass/water transfer keeps the existing native composition.
+            // Its measured carbon difference is prescribed, not phloem-funded.
+            String replacementMode=b.fruitInitSource;
+            if("flower".equals(replacementMode) && b instanceof VirtualFruit
+                    && ((VirtualFruit)b).hasNativeCarbonContract())
+                replacementMode="flowerDryMassNativeComposition";
+            CarbonHourIntegrity.registerReplacement(f.getPlantBase(),f,b,replacementMode);
+        }
+	}
+
+	/**
+	 * fromInputAtDAFB event: once orchard DAFB reaches inputStartDAFB, apply the observed
+	 * state exactly once to every pending fruit visible in the graph. Runs each develop()
+	 * so pending fruits whose rewrite flushes after the event are still activated once.
+	 */
+	static void activatePendingFruitsAtInputEvent() {
+		if (!"fromInputAtDAFB".equals(fruitInitializationMode)) return;
+		double orchardDAFB = currentOrchardDAFBOrNaN();
+		if (!orchardInputEventReached(orchardDAFB)) return;
+		int activatedCount = 0;
+		double adjustmentDry = 0.0;
+		double adjustmentCarbon = 0.0;
+		for (FruitService b : (* FruitService *)) {
+			if (!b.fruitServicePending || b.fruitServiceInitialized) continue;
+			double dryBefore = b.biomass;
+			double carbonBefore = b.carbon_total;
+			double freshBefore = b.freshWeight;
+			double waterBefore = b.waterMass;
+			applyPrescribedFruitInput(b, orchardDAFB);
+            CarbonHourIntegrity.recordPrescribedStock(b.getPlantBase(),b,carbonBefore,b.carbon_total,"fruit_input_event");
+			if (printFlag || debug) {
+				println("[fruit-init][input-event] fruitId=" + b.getId()
+					+ " sourceFlowerId=" + b.sourceFlowerId
+					+ " orchardDAFB=" + orchardDAFB
+					+ " serviceAgeD=" + b.ageD
+					+ " dryBefore=" + dryBefore + " dryAfter=" + b.biomass);
+			}
+			if (outputAppleDevelopmentDiagnostics) {
+				appendFruitActivationDebug(b, dryBefore, carbonBefore, freshBefore, waterBefore, orchardDAFB);
+			}
+			activatedCount++;
+			adjustmentDry += b.biomass - dryBefore;
+			adjustmentCarbon += b.carbon_total - carbonBefore;
+		}
+		if (activatedCount > 0) {
+			// Prescribed state boundary: reported, never added to the physiological carbon balance.
+			println("[fruit-init][initial-condition-adjustment] step=" + step
+				+ " orchardDAFB=" + orchardDAFB
+				+ " orchardThermalAfterFullBloom=" + orchardThermalAfterFullBloom
+				+ " activationTimeMode=" + fruitInitActivationTimeMode + " fruits=" + activatedCount
+				+ " dryMass_mg=" + adjustmentDry + " carbonEquivalent_mgC=" + adjustmentCarbon);
+		}
+	}
+
+	static void fillFruitInitializationDebug(AppleFlowerToFruitDiagnosticOutputData row, FruitService b,
+			double orchardDAFB) {
+		double fullBloomEpoch = Double.NaN;
+		try {
+			fullBloomEpoch = (double) resolveOrchardFullBloomEpochDay();
+		} catch (RuntimeException e) {
+			// Diagnostic-only: leave the full-bloom date empty.
+			fullBloomEpoch = Double.NaN;
+		}
+		row.initializationMode = fruitInitializationMode;
+		row.initialStateSource = (b != null) ? b.fruitInitSource : "";
+		row.orchardFullBloomDate = isoDateFromEpochDay(fullBloomEpoch);
+		row.orchardDAFB = orchardDAFB;
+		row.conversionOrchardDAFB = (b != null) ? b.fruitConversionOrchardDAFB : Double.NaN;
+		row.biologicalConversionDate = (b != null) ? isoDateFromEpochDay(fullBloomEpoch + b.fruitConversionOrchardDAFB) : "";
+		boolean active = (b != null) && !b.fruitServicePending;
+		row.fruitDemandActive = active;
+		row.serviceActivationOrchardDAFB = active ? b.fruitServiceActivationOrchardDAFB : Double.NaN;
+		row.serviceActivationDate = active ? isoDateFromEpochDay(currentEpochDay()) : "";
+		row.fruitServiceAgeDAtInit = (b != null) ? b.ageD : Double.NaN;
+		row.fruitCarbonAfterInit = (b != null) ? b.carbon_total : Double.NaN;
+		row.fruitWaterMassAfterInit = (b != null) ? b.waterMass : Double.NaN;
+		row.activationTimeMode = fruitInitActivationTimeMode;
+		row.orchardThermalAfterFullBloom = orchardThermalAfterFullBloom;
+		row.inputStartThermalAfterFullBloom = fruitInitInputStartThermalAfterFullBloom;
+		row.fruitingTimeMode = "";
+		row.thermalDaysAfterBloom = Double.NaN;
+		row.fruitingThermalDaysAfterBloom = Double.NaN;
+	}
+
 	static void appendFlowerToFruitDebug(Flower f, FruitService b, PlantBase pb, Internode itn) {
 		if (!outputAppleDevelopmentDiagnostics) return;
 
@@ -1196,6 +2329,93 @@ public class DevelopApple extends DevelopService {
 		row.FRUIT_AGE_AFTER_FULLBLOOM = FRUIT_AGE_AFTER_FULLBLOOM;
 		row.hasFlowered = (f != null) ? f.hasFlowered : false;
 		row.dropped = (f != null) ? f.dropped : false;
+
+		row.recordType = "conversion";
+		double now = currentEpochDay();
+		fillFruitInitializationDebug(row, b, (b != null) ? b.fruitConversionOrchardDAFB : currentOrchardDAFBOrNaN());
+		row.flowerCreationDate = (f != null) ? isoDateFromEpochDay(now - f.ageD) : "";
+		row.flowerFloweringDate = (f != null) ? isoDateFromEpochDay(now - (f.ageD - f.ageDAtFlowering)) : "";
+		row.stateBiomassBeforeInit = row.flowerBiomass;
+		row.stateCarbonBeforeInit = (f != null) ? f.carbon_total : Double.NaN;
+		row.dryMassDiscontinuity = row.fruitBiomassAfterInit - row.stateBiomassBeforeInit;
+		row.carbonDiscontinuity = row.fruitCarbonAfterInit - row.stateCarbonBeforeInit;
+		classifyStateAdjustment(row, b);
+		row.fruitingTimeMode = (f != null) ? f.fruitingTimeMode : "";
+		row.thermalDaysAfterBloom = (f != null) ? f.thermalDaysAfterBloom() : Double.NaN;
+		row.fruitingThermalDaysAfterBloom = (f != null) ? f.fruitingThermalDaysAfterBloom : Double.NaN;
+		DiagnosticTableCoordinator.writeAppleFlowerToFruit(row);
+	}
+
+	/**
+	 * Separate prescribed initial-condition adjustments from flower-state transfer.
+	 * legacy: the backend is seeded from FRUIT_DRY_WEIGHT even while public fields are 0.
+	 */
+	static void classifyStateAdjustment(AppleFlowerToFruitDiagnosticOutputData row, FruitService b) {
+		String source = (b != null) ? b.fruitInitSource : "";
+		if ("input".equals(source)) {
+			row.stateAdjustmentType = "initialConditionAdjustment";
+			row.initialConditionAdjustmentDryMass = row.dryMassDiscontinuity;
+			row.initialConditionAdjustmentCarbon = row.carbonDiscontinuity;
+			row.carbonConventionChange = 0.0;
+		} else if ("legacyInput".equals(source)) {
+			double seededDry = FRUIT_DRY_WEIGHT;
+			row.stateAdjustmentType = "legacySeeding";
+			row.initialConditionAdjustmentDryMass = seededDry - row.stateBiomassBeforeInit;
+			row.initialConditionAdjustmentCarbon = ((b != null) ? b.serviceCarbonForDryMass(seededDry) : Double.NaN)
+				- row.stateCarbonBeforeInit;
+			row.carbonConventionChange = 0.0;
+		} else {
+			row.stateAdjustmentType = "flowerTransfer";
+			row.initialConditionAdjustmentDryMass = 0.0;
+			row.initialConditionAdjustmentCarbon = 0.0;
+			row.carbonConventionChange = row.carbonDiscontinuity;
+		}
+	}
+
+	/** Service-activation row for fromInputAtDAFB; flowerId carries the lineage to the conversion row. */
+	static void appendFruitActivationDebug(FruitService b, double dryBefore, double carbonBefore,
+			double freshBefore, double waterBefore, double orchardDAFB) {
+		if (!outputAppleDevelopmentDiagnostics || b == null) return;
+
+		AppleFlowerToFruitDiagnosticOutputData row = new AppleFlowerToFruitDiagnosticOutputData();
+		row.timestamp = timestamp;
+		row.step = step;
+		row.year = year;
+		row.dayOfYear = dayOfYear;
+		row.hourOfDay = hourOfDay;
+		row.scenario = scenario;
+		row.simuuid = simUUID;
+		row.plantNumber = b.plantNumber;
+		row.fieldInstanceId = b.fieldInstanceId;
+		row.flowerId = b.sourceFlowerId;
+		row.fruitId = b.getId();
+		row.parentInternodeId = b.parentID;
+		// Pending-fruit state immediately before the prescribed boundary (transferred from the flower).
+		row.flowerBiomass = dryBefore;
+		row.flowerFreshWeight = freshBefore;
+		row.flowerWaterContent = (isFiniteInit(freshBefore) && freshBefore > 0.0) ? waterBefore / freshBefore : Double.NaN;
+		row.fruitBiomassAfterInit = b.biomass;
+		row.fruitFreshWeightAfterInit = b.freshWeight;
+		row.flowerAge = Double.NaN;
+		row.flowerAgeD = Double.NaN;
+		row.ageDAtFlowering = Double.NaN;
+		row.daysAfterBloom = Double.NaN;
+		row.fruitingDaysAfterBloom = Double.NaN;
+		row.FRUIT_DRY_WEIGHT = FRUIT_DRY_WEIGHT;
+		row.FRUIT_FRESH_WEIGHT = FRUIT_FRESH_WEIGHT;
+		row.FRUIT_AGE_AFTER_FULLBLOOM = FRUIT_AGE_AFTER_FULLBLOOM;
+		row.hasFlowered = true;
+		row.dropped = false;
+
+		row.recordType = "serviceActivation";
+		fillFruitInitializationDebug(row, b, orchardDAFB);
+		row.flowerCreationDate = "";
+		row.flowerFloweringDate = "";
+		row.stateBiomassBeforeInit = dryBefore;
+		row.stateCarbonBeforeInit = carbonBefore;
+		row.dryMassDiscontinuity = b.biomass - dryBefore;
+		row.carbonDiscontinuity = b.carbon_total - carbonBefore;
+		classifyStateAdjustment(row, b);
 		DiagnosticTableCoordinator.writeAppleFlowerToFruit(row);
 	}
 
@@ -1208,6 +2428,166 @@ public class DevelopApple extends DevelopService {
 			parentInternode = null;
 		}
 		return (parentInternode != null) ? parentInternode.getId() : 0L;
+	}
+
+	/** Commit the explicit production owner after XL's queue assigns stable IDs. */
+	static void finalizeDynamicAppleOwnership() {
+		for (Object entryObject : pendingAppleOrganOwners.entrySet()) {
+			java.util.Map.Entry entry = (java.util.Map.Entry) entryObject;
+			Organ child = (Organ) entry.getKey();
+			Internode owner = (Internode) entry.getValue();
+			if (child == null || owner == null || child.getId() <= 0L || owner.getId() <= 0L) {
+				throw new IllegalStateException("dynamic Apple owner ID unavailable after XL production");
+			}
+			if (child.parentID > 0L && child.parentID != owner.getId()) {
+				throw new IllegalStateException("conflicting dynamic Apple owner: childId=" + child.getId()
+					+ " storedParentId=" + child.parentID + " expectedParentId=" + owner.getId());
+			}
+			child.plantBaseID = owner.plantBaseID;
+			child.storeParentId(owner);
+			if (child instanceof Internode) owner.addChildInternodeId(child.getId());
+			else if (child instanceof Petiole) owner.addChildPetioleId(child.getId());
+			else if (child instanceof Leaf) owner.addChildLeafId(child.getId());
+			int registrations = 0;
+			if (child instanceof Internode) {
+				for (int idx = 0; idx < owner.getChildInternodeCount(); idx++)
+					if (owner.getChildInternodeIdAt(idx) == child.getId()) registrations++;
+			} else if (child instanceof Petiole) {
+				for (int idx = 0; idx < owner.getChildPetioleCount(); idx++)
+					if (owner.getChildPetioleIdAt(idx) == child.getId()) registrations++;
+			} else if (child instanceof Leaf) {
+				for (int idx = 0; idx < owner.getChildLeafCount(); idx++)
+					if (owner.getChildLeafIdAt(idx) == child.getId()) registrations++;
+			}
+			if (registrations != 1 || child.plantBaseID != owner.plantBaseID
+					|| child.plantNumber != owner.plantNumber) {
+				throw new IllegalStateException("inconsistent dynamic Apple child ownership: childId="
+					+ child.getId() + " ownerId=" + owner.getId() + " registrations=" + registrations);
+			}
+			Internode graphNearest = null;
+			if (child instanceof Leaf) {
+				try {
+					graphNearest = first((* child (<--)+ graphSite:Internode *));
+				} catch (RuntimeException e) {
+					graphNearest = null;
+				}
+				// Some fresh branches are not query-visible until the next graph boundary.
+				// A resolved but different internode is a real storage/topology conflict.
+				if (graphNearest != null && graphNearest.getId() != owner.getId()) {
+					throw new IllegalStateException("dynamic Apple leaf graph/hydraulic owner mismatch: leafId="
+						+ child.getId() + " graphNearestInternodeId="
+						+ ((graphNearest != null) ? graphNearest.getId() : 0L)
+						+ " hydraulicOwnerId=" + owner.getId());
+				}
+			}
+			if (debug || outputAppleDevelopmentDiagnostics || printFlag) {
+				ApexService origin = (ApexService) pendingAppleOrganOrigins.get(child);
+				Integer emittedRank = (Integer) pendingAppleOrganRanks.get(child);
+				println("[apple-ownership][committed] step=" + step + " childId=" + child.getId()
+					+ " childType=" + child.organType + " parentID=" + child.parentID
+					+ " plantBaseID=" + child.plantBaseID + " ownerId=" + owner.getId()
+					+ " graphNearestInternodeId=" + ((graphNearest != null) ? graphNearest.getId() : 0L)
+					+ " apexId=" + ((origin != null) ? origin.getId() : 0L)
+					+ " sourceBudId=" + ((origin != null) ? sourceBudIdForApex(origin) : 0L)
+					+ " shootType=" + ((origin != null) ? origin.shootType : "")
+					+ " rank=" + ((emittedRank != null) ? emittedRank.intValue() : -1));
+			}
+		}
+		for (Object entryObject : pendingAppleApexTips.entrySet()) {
+			java.util.Map.Entry entry = (java.util.Map.Entry) entryObject;
+			ApexService apex = (ApexService) entry.getKey();
+			Internode tip = (Internode) entry.getValue();
+			if (apex != null && tip != null && tip.getId() > 0L) {
+				apex.advanceApexInternodeOwner(tip);
+			}
+		}
+		pendingAppleOrganOwners.clear();
+		pendingAppleOrganOrigins.clear();
+		pendingAppleOrganRanks.clear();
+		pendingAppleApexTips.clear();
+	}
+
+	/** Prefer the apex's persistent attachment; graph ancestry is a legacy fallback. */
+	static Internode resolveDynamicAppleInternodeOwner(ApexService a) {
+		if (a == null) throw new IllegalStateException("null dynamic Apple apex");
+		Internode owner = a.resolveLiveApexInternodeOwner();
+		try {
+			if (owner == null) owner = first((* a (<--)+ fallbackSite:Internode *));
+		} catch (RuntimeException e) {
+			owner = null;
+		}
+		if (owner != null) a.bindApexInternodeOwner(owner);
+		if (owner == null || owner.getId() <= 0L) {
+			throw new IllegalStateException("missing dynamic Apple apex attachment: apexId="
+				+ a.getId() + " sourceBudId=" + sourceBudIdForApex(a));
+		}
+		owner.getPlantBaseID();
+		if (owner.plantBaseID <= 0L || owner.getPlantBase() == null
+				|| owner.plantNumber != a.plantNumber) {
+			throw new IllegalStateException("invalid dynamic Apple apex attachment PlantBase: apexId="
+				+ a.getId() + " ownerInternodeId=" + owner.getId());
+		}
+		return owner;
+	}
+
+	/** Stored parentID is the hydraulic internode, not the immediate XL graph predecessor. */
+	static void bindDynamicAppleInternode(Internode child, ApexService a) {
+		Internode owner = resolveDynamicAppleInternodeOwner(a);
+		child.plantBaseID = owner.plantBaseID;
+		child.storeParentId(owner);
+		pendingAppleOrganOwners.put(child, owner);
+		pendingAppleOrganOrigins.put(child, a);
+		pendingAppleOrganRanks.put(child, Integer.valueOf(a.rank));
+		// The next rank chains to this internode; first ranks retain the bud/spur site.
+		a.plantBaseID = owner.plantBaseID;
+		pendingAppleApexTips.put(a, child);
+		if (debug || outputAppleDevelopmentDiagnostics) {
+			println("[apple-ownership][internode] step=" + step + " apexId=" + a.getId()
+				+ " sourceBudId=" + sourceBudIdForApex(a) + " shootType=" + a.shootType
+				+ " rank=" + a.rank + " newInternodeId=" + child.getId()
+				+ " parentID=" + child.parentID + " plantBaseID=" + child.plantBaseID);
+		}
+	}
+
+	static void bindDynamicApplePetiole(Petiole child, Internode owner, ApexService a, String branch) {
+		if (owner == null || owner.plantBaseID <= 0L) {
+			throw new IllegalStateException("missing dynamic Apple petiole owner: apexId=" + a.getId());
+		}
+		child.plantBaseID = owner.plantBaseID;
+		if (owner.getId() > 0L) child.storeParentId(owner);
+		pendingAppleOrganOwners.put(child, owner);
+		pendingAppleOrganOrigins.put(child, a);
+		pendingAppleOrganRanks.put(child, Integer.valueOf(a.rank));
+		if (debug || outputAppleDevelopmentDiagnostics) {
+			println("[apple-ownership][petiole] step=" + step + " apexId=" + a.getId()
+				+ " sourceBudId=" + sourceBudIdForApex(a) + " shootType=" + a.shootType
+				+ " rank=" + a.rank + " branch=" + branch + " petioleId=" + child.getId()
+				+ " parentID=" + child.parentID + " plantBaseID=" + child.plantBaseID);
+		}
+	}
+
+	static void bindDynamicAppleLeaf(Leaf child, Internode owner, ApexService a, String branch) {
+		// Applied only to committed Apple leaves, after funded/unfunded initialization.
+		// Quotes, existing leaves, other species and axial organ ages are unchanged.
+		if (a instanceof ApexApple) {
+			child.age = ((ApexApple) a).visibleLeafAgeAtBirth();
+			child.age_pre = child.age;
+		}
+
+		if (owner == null || owner.plantBaseID <= 0L) {
+			throw new IllegalStateException("missing dynamic Apple leaf owner: apexId=" + a.getId());
+		}
+		child.plantBaseID = owner.plantBaseID;
+		if (owner.getId() > 0L) child.storeParentId(owner);
+		pendingAppleOrganOwners.put(child, owner);
+		pendingAppleOrganOrigins.put(child, a);
+		pendingAppleOrganRanks.put(child, Integer.valueOf(a.rank));
+		if (debug || outputAppleDevelopmentDiagnostics) {
+			println("[apple-ownership][leaf] step=" + step + " apexId=" + a.getId()
+				+ " sourceBudId=" + sourceBudIdForApex(a) + " shootType=" + a.shootType
+				+ " rank=" + a.rank + " branch=" + branch + " leafId=" + child.getId()
+				+ " parentID=" + child.parentID + " plantBaseID=" + child.plantBaseID);
+		}
 	}
 
 	static Internode resolveBudParentInternode(BudService bud) {
